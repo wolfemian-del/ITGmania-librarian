@@ -30,3 +30,4 @@ line in each file's header is the record; this index summarizes it.
 | [0017](0017-fonts-barlow-wendy.md) | Barlow Condensed body text and Wendy titles, bundled and loaded per-process | Accepted 2026-11-22 | PR #266 (merged 2026-11-22) |
 | [0018](0018-manifest-incremental-refresh.md) | P1 — manifest-based incremental refresh | Accepted 2026-11-22 | PR #269 (proposal #268; merged 2026-11-23) |
 | [0024](0024-clear-column-sort.md) | Clear the column sort back to unsorted | Accepted 2026-11-28 | – |
+| [0025](0025-pack-series-view.md) | Pack and series view | Draft — for review | – |
