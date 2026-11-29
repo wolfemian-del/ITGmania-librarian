@@ -1337,6 +1337,13 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as directory:
                 application = self._make_app(root, directory)
+                # The app schedules its startup snapshot load 50ms
+                # after creation; on a slow machine it fires mid-test
+                # and its no-snapshot repaint clears the selection
+                # this test sets below. A load pressed inside the
+                # deferral window supersedes the startup restore, so
+                # mark one in flight and the callback returns at once.
+                application._loader._load_generation = 1
                 application._filter.set_rows(self._rows(
                     ("One", "P1"), ("Two", "P1"), ("Three", "P2")))
                 self.pump_until(
