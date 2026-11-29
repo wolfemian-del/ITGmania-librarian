@@ -209,19 +209,21 @@ def _install_root_from_registry():
 
     The default value $INSTDIR under the vendor key (HKLM then HKCU),
     then the Uninstall entry's DisplayIcon / UninstallString exe path
-    (HKLM then HKCU). Returns None off Windows.
+    (HKLM then HKCU). A candidate is accepted only if its Songs
+    folder exists, so a stale key never shadows a later candidate
+    that points at a real install. Returns None off Windows.
     """
     if winreg is None:
         return None
     for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
         value = _registry_value(hive, _INSTALL_REGISTRY_KEY, "")
-        if value:
+        if value and (Path(value) / "Songs").is_dir():
             return Path(value)
     for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
         for name in ("DisplayIcon", "UninstallString"):
             value = _registry_value(hive, _UNINSTALL_REGISTRY_KEY, name)
             root = _install_root_from_exe_path(value) if value else None
-            if root is not None:
+            if root is not None and (Path(root) / "Songs").is_dir():
                 return root
     return None
 

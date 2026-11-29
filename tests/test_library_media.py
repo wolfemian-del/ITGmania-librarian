@@ -203,6 +203,27 @@ class FindInstallSongsDirTests(unittest.TestCase):
                     None, common_roots=[other]),
                 other / "Songs")
 
+    def test_stale_hklm_key_does_not_shadow_valid_hkcu_key(self):
+        stale = self.base / "stale-install"
+        stale.mkdir()
+        valid = self._install("valid-install")
+        fake_winreg = SimpleNamespace(
+            HKEY_LOCAL_MACHINE=1, HKEY_CURRENT_USER=2, HKEY_CLASSES_ROOT=3)
+        values = {
+            (1, media._INSTALL_REGISTRY_KEY, ""): str(stale),
+            (2, media._INSTALL_REGISTRY_KEY, ""): str(valid),
+        }
+
+        def _fake_registry(hive, key_path, value_name):
+            return values.get((hive, key_path, value_name))
+
+        with mock.patch.object(media, "winreg", fake_winreg), \
+                mock.patch.object(media, "_registry_value",
+                                  side_effect=_fake_registry):
+            self.assertEqual(
+                media.find_install_songs_dir(None, common_roots=[]),
+                valid / "Songs")
+
     def test_smzip_root_tried_after_registry(self):
         root = self._install("smzip-install")
         with mock.patch.object(
