@@ -210,6 +210,18 @@ class ReadPackDataTests(unittest.TestCase):
             ["Split"], [self.root, second])["Split"]
         self.assertEqual(info.series, "Second")
 
+    def test_lowercase_pack_ini_is_found(self):
+        # The engine matches names case-insensitively, so on a
+        # case-sensitive filesystem a lowercase pack.ini still
+        # counts.
+        folder = self.root / "Lower"
+        folder.mkdir()
+        (folder / "pack.ini").write_text(_pack_ini(Series="S"))
+        info = packs.read_pack_data(["Lower"], [self.root])["Lower"]
+        self.assertEqual(info.series, "S")
+        self.assertTrue(info.pack_ini_found)
+        self.assertFalse(info.pack_ini_ignored)
+
 
 class PackBannerTests(unittest.TestCase):
     """The pack banner resolution (Proposal 0025 §4)."""
@@ -280,6 +292,13 @@ class PackBannerTests(unittest.TestCase):
         self._pack("P", files=["BANNER.PNG"])
         self.assertEqual(self._info("P").banner_path,
                          self.root / "P" / "BANNER.PNG")
+
+    def test_macos_companion_file_does_not_win(self):
+        # A macOS `._banner.png` sorts before `banner.png` but is an
+        # AppleDouble companion, not an image.
+        self._pack("P", files=["._banner.png", "banner.png"])
+        self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "banner.png")
 
 
 class SeriesBannerTests(unittest.TestCase):
@@ -358,6 +377,26 @@ class SeriesBannerTests(unittest.TestCase):
         self.assertEqual(packs.resolve_series_banner("S", infos),
                          self.root / "A" / "series-banner.png")
 
+    def test_a_wildcard_value_skips_a_macos_companion_file(self):
+        self._pack("A", "S", series_banner="*.png")
+        (self.root / "A" / "._banner.png").write_bytes(b"x")
+        (self.root / "A" / "banner.png").write_bytes(b"x")
+        infos = self._infos("A")
+        self.assertEqual(packs.resolve_series_banner("S", infos),
+                         self.root / "A" / "banner.png")
+
+    def test_brackets_in_a_wildcard_pattern_are_literal(self):
+        # The engine's wildcard is `*` only: `series[1]*.png` must
+        # match `series[1]-banner.png` and must NOT match
+        # `series1-banner.png` (fnmatch would treat [1] as a class
+        # matching "1", and the shorter name sorts first).
+        self._pack("A", "S", series_banner="series[1]*.png")
+        (self.root / "A" / "series1-banner.png").write_bytes(b"x")
+        (self.root / "A" / "series[1]-banner.png").write_bytes(b"x")
+        infos = self._infos("A")
+        self.assertEqual(packs.resolve_series_banner("S", infos),
+                         self.root / "A" / "series[1]-banner.png")
+
     def test_a_series_with_no_packs_has_no_banner(self):
         self.assertIsNone(packs.resolve_series_banner("S", []))
 
@@ -419,7 +458,9 @@ class OrderedSongsTests(unittest.TestCase):
     """The ordered-songs seam for Previous/Next (issue #263)."""
 
     def _row(self, pack, folder, title, subtitle=""):
-        return {"Pack": pack, "Course path": f"{pack}/{folder}/song.sm",
+        # "Course path" is the song directory, as the cache reader
+        # stores it — not the .sm file path.
+        return {"Pack": pack, "Course path": f"{pack}/{folder}",
                 "Title": title, "Subtitle": subtitle}
 
     def test_songs_inside_a_pack_sort_by_the_title_rule(self):
@@ -458,6 +499,21 @@ class OrderedSongsTests(unittest.TestCase):
         entries = packs.ordered_songs(rows, data)
         self.assertEqual(len(entries), 1)
         self.assertEqual(len(entries[0].rows), 2)
+
+    def test_three_songs_in_one_pack_stay_separate(self):
+        # Real-shape directory paths: three songs in one pack are
+        # three entries, not one merged entry.
+        data = {
+            "P": packs.PackInfo(pack="P", series="S", sort_title="P",
+                                folder=Path("/Songs/P")),
+        }
+        rows = [self._row("P", "Alpha", "Alpha"),
+                self._row("P", "Beta", "Beta"),
+                self._row("P", "Gamma", "Gamma")]
+        entries = packs.ordered_songs(rows, data)
+        self.assertEqual(len(entries), 3)
+        self.assertEqual([e.song_folder for e in entries],
+                         ["P/Alpha", "P/Beta", "P/Gamma"])
 
     def test_packs_follow_the_group_order(self):
         data = {

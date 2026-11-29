@@ -29,7 +29,7 @@ run.
    distribution_panel.py · data_paths_dialog.py
 2  library_filter.py · course_builder.py · library_sources.py
    library_dialog_query.py · library_distribution.py
-   library_media.py · song_page.py
+   library_media.py · song_page.py · library_packs.py
 1  library_format.py · library_search.py · row_tints.py
    window_placement.py
 0  library_constants.py · library_geometry.py · library_course.py · theme.py · library_fonts.py

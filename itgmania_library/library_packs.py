@@ -20,12 +20,10 @@ Tests: tests/test_library_packs.py.
 """
 
 import dataclasses
-import fnmatch
 import os
 from pathlib import Path
 
 __all__ = [
-    "PackData",
     "PackInfo",
     "SeriesGroup",
     "SongEntry",
@@ -135,13 +133,35 @@ def _find_in_dir(directory, name):
     return None
 
 
+def _star_match(name, mask):
+    """Whether a name matches a mask where only `*` is a wildcard.
+
+    The engine's wildcard is `*` only, one or two of them
+    (SongManager.cpp:407-411); `?` and `[...]` are literal
+    characters, unlike fnmatch. Both sides arrive lower-cased.
+    """
+    parts = mask.split("*")
+    if len(parts) == 1:
+        return name == mask
+    if not name.startswith(parts[0]):
+        return False
+    rest = name[len(parts[0]):]
+    for part in parts[1:-1]:
+        found = rest.find(part)
+        if found < 0:
+            return False
+        rest = rest[found + len(part):]
+    return rest.endswith(parts[-1])
+
+
 def _resolve_in_dir(directory, value):
     """A SeriesBanner value resolved in a directory, or None.
 
     The engine's rule (SongManager.cpp:407-411): a directory listing
     finds an entry with that name, file or folder, matched
-    case-insensitively, with one or two `*` wildcards allowed. The
-    value is relative to the directory; a subfolder such as
+    case-insensitively, with one or two `*` wildcards allowed — and
+    `*` is the only wildcard: `?` and `[...]` are literal characters.
+    The value is relative to the directory; a subfolder such as
     `art/series.png` works, the last element being the mask. Returns
     the matched path, or None when nothing matches.
     """
@@ -167,7 +187,9 @@ def _resolve_in_dir(directory, value):
         return None
     wanted = mask.lower()
     for entry in sorted(entries):
-        if fnmatch.fnmatchcase(entry.lower(), wanted):
+        if entry.startswith("._"):
+            continue
+        if _star_match(entry.lower(), wanted):
             return parent / entry
     return None
 
@@ -212,7 +234,10 @@ def _first_entry_with_ext(directory, ext):
 
     The engine's GetDirListing returns entries in filesystem order;
     sorting by name is the deterministic stand-in. The match is
-    case-insensitive, like the engine's file layer.
+    case-insensitive, like the engine's file layer. Entries starting
+    with `._` are macOS AppleDouble companion files, not images, so
+    they are skipped — otherwise `._banner.png` sorts before
+    `banner.png` and wins.
     """
     try:
         entries = os.listdir(directory)
@@ -220,6 +245,8 @@ def _first_entry_with_ext(directory, ext):
         return None
     wanted = ext.lower()
     for entry in sorted(entries):
+        if entry.startswith("._"):
+            continue
         if entry.lower().endswith(wanted):
             return Path(directory) / entry
     return None
@@ -278,8 +305,8 @@ def _pack_info_for(pack, roots):
     folder = folders[0]
     pack_ini = None
     for candidate in folders:
-        ini = candidate / "Pack.ini"
-        if ini.is_file():
+        ini = _find_in_dir(candidate, "Pack.ini")
+        if ini is not None and ini.is_file():
             pack_ini = ini
             break
     pack_ini_found = pack_ini is not None
@@ -486,7 +513,11 @@ def _song_entries_for_pack(pack, by_pack):
     """A pack's songs as SongEntries, in the game's title order."""
     songs = {}
     for row in by_pack.get(pack, []):
-        folder = (row.get("Course path") or "").rsplit("/", 1)[0]
+        # "Course path" already is the song directory (the cache
+        # reader strips the .sm filename), so it is the song key
+        # as-is — stripping one more component would merge every
+        # song in the pack into one entry.
+        folder = row.get("Course path") or ""
         songs.setdefault(folder, []).append(row)
     return [SongEntry(pack=pack, song_folder=folder,
                       rows=tuple(songs[folder]))
@@ -498,9 +529,10 @@ def _song_sort_key(folder, rows):
     """A song folder's sort key: the game's title rule.
 
     The transliterated main title, then the transliterated subtitle,
-    through MakeSortString, ties by song file path, case-insensitively
-    — using Title/Subtitle as the approximation (the cache keeps no
-    transliterated fields). The first row carries the song's title.
+    through MakeSortString, ties by song folder path,
+    case-insensitively — using Title/Subtitle as the approximation
+    (the cache keeps no transliterated fields). The first row carries
+    the song's title.
     """
     first = rows[0] if rows else {}
     return (make_sort_string(first.get("Title") or ""),
