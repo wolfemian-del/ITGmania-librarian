@@ -482,6 +482,19 @@ class LibraryApp:
         self.root.option_add("*TCombobox*Listbox.selectBackground", theme.ACCENT_BG)
         self.root.option_add("*TCombobox*Listbox.selectForeground", theme.WHITE)
 
+    def _layout_seed(self):
+        """The seed dict the table is built from, read from settings.
+
+        The sort_keys entry is passed through with no default: a missing
+        key reaches the table as None (Pack ascending), while a present-
+        but-empty list reaches it as [] (unsorted, Proposal 0024). A
+        default here would erase that distinction, so there is none —
+        the headless LayoutSeedTests pin this (issue #292).
+        """
+        return {"column_order": self.saved_settings.get("column_order", []),
+                "column_widths": self.saved_settings.get("column_widths", {}),
+                "sort_keys": self.saved_settings.get("sort_keys")}
+
     def _build(self):
         top = tk.Frame(self.root, bg=theme.BG_WINDOW, padx=scale_pixels(18, self._dpi_scale), pady=scale_pixels(14, self._dpi_scale))
         top.pack(fill="x")
@@ -596,9 +609,7 @@ class LibraryApp:
         self._table = LibraryTable(
             self.table_frame, self._filter, self._dpi_scale,
             self.column_visibility, self.group_visibility,
-            {"column_order": self.saved_settings.get("column_order", []),
-             "column_widths": self.saved_settings.get("column_widths", {}),
-             "sort_keys": self.saved_settings.get("sort_keys")},
+            self._layout_seed(),
             self.count_label, self._save_settings,
             self.distribution_panel.show_rows,
             on_open_row=self._open_song_page)
