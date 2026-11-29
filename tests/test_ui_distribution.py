@@ -1144,6 +1144,50 @@ class LiveSortSeedTests(LiveWindowCase):
         self.assertEqual(saved["sort_keys"], [])
 
 
+class LiveResetMenuPlacementTests(LiveWindowCase):
+    """Issue #293: 'Reset column layout' lives in the Columns submenu,
+    not in the View menu beside 'Clear sort', so the two disjoint
+    actions are not adjacent."""
+
+    def test_reset_column_layout_lives_in_the_columns_submenu(self):
+        application = self.make_live_app({})
+        root = application.root
+        root.deiconify()
+        root.update()
+        menubar = root.nametowidget(root.cget("menu"))
+        view_menu = None
+        for i in range(menubar.index("end") + 1):
+            if (menubar.type(i) == "cascade"
+                    and menubar.entrycget(i, "label") == "View"):
+                view_menu = root.nametowidget(menubar.entrycget(i, "menu"))
+                break
+        self.assertIsNotNone(view_menu)
+        view_labels = [view_menu.entrycget(i, "label")
+                       for i in range(view_menu.index("end") + 1)
+                       if view_menu.type(i) == "command"]
+        self.assertNotIn("Reset column layout", view_labels)
+        self.assertIn("Clear sort", view_labels)
+        columns_menu = None
+        for i in range(view_menu.index("end") + 1):
+            if (view_menu.type(i) == "cascade"
+                    and view_menu.entrycget(i, "label") == "Columns"):
+                columns_menu = root.nametowidget(
+                    view_menu.entrycget(i, "menu"))
+                break
+        self.assertIsNotNone(columns_menu)
+        # After the Tech counts group, the last group cascade.
+        self.assertGreater(columns_menu.index("Reset column layout"),
+                           columns_menu.index("Tech counts"))
+        # Invoking it from there resets the layout: hide a column
+        # first, then reset and check it is back.
+        application.column_visibility["Score"].set(False)
+        root.update()
+        self.assertFalse(application.column_visibility["Score"].get())
+        columns_menu.invoke(columns_menu.index("Reset column layout"))
+        root.update()
+        self.assertTrue(application.column_visibility["Score"].get())
+
+
 class LiveDistributionWiringTests(LiveWindowCase):
     """The wiring guard for the component (proposal 0005, step 3): in a real window,
     the component holds the app's own variables, build_panel actually ran, refresh
