@@ -574,6 +574,35 @@ class FilterPersistenceTests(unittest.TestCase):
 
 
 
+class LayoutSeedTests(unittest.TestCase):
+    """Issue #292: the librarian's layout seed must pass sort_keys
+    through with no default, so a missing key and an empty list reach
+    the table differently (Proposal 0024, D2). Headless, so a
+    reintroduced default fails here, not only under live Tk."""
+
+    @staticmethod
+    def make_seed(saved_settings):
+        # A bare app instance, no window: _layout_seed reads only
+        # saved_settings, so nothing else needs building.
+        instance = object.__new__(app.LibraryApp)
+        instance.saved_settings = saved_settings
+        return instance._layout_seed()
+
+    def test_missing_sort_keys_reaches_the_table_as_none(self):
+        seed = self.make_seed({})
+        self.assertIsNone(seed["sort_keys"])
+        self.assertEqual(seed["column_order"], [])
+        self.assertEqual(seed["column_widths"], {})
+
+    def test_empty_sort_keys_reaches_the_table_as_empty(self):
+        seed = self.make_seed({"sort_keys": []})
+        self.assertEqual(seed["sort_keys"], [])
+
+    def test_present_sort_keys_pass_through_unchanged(self):
+        seed = self.make_seed({"sort_keys": [["Title", False]]})
+        self.assertEqual(seed["sort_keys"], [["Title", False]])
+
+
 class _StubStatus:
     """A status line without a window: a str behind get/set, like StringVar."""
 
