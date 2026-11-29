@@ -1002,6 +1002,10 @@ class LiveWindowCase(unittest.TestCase):
         settings_dir = tempfile.TemporaryDirectory()
         self.addCleanup(settings_dir.cleanup)
         settings_path = Path(settings_dir.name) / "settings.json"
+        # Kept on the case so a test can read the file back and assert
+        # what the app actually persisted (Proposal 0024, Revision 1:
+        # the persistence boundary, not just the in-memory state).
+        self.settings_path = settings_path
         if settings is not None:
             settings_path.write_text(json.dumps(settings))
         patcher = patch.object(app.LibraryApp, "_settings_file_path", staticmethod(lambda: settings_path))
@@ -1134,6 +1138,10 @@ class LiveSortSeedTests(LiveWindowCase):
         root.update()
         self.assertEqual(
             application._table.layout_state()["sort_keys"], [])
+        # The cleared sort is written to disk, not just held in memory:
+        # read the settings file back and check the persisted value.
+        saved = json.loads(self.settings_path.read_text())
+        self.assertEqual(saved["sort_keys"], [])
 
 
 class LiveDistributionWiringTests(LiveWindowCase):

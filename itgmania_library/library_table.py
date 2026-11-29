@@ -136,8 +136,9 @@ class LibraryTable:
     saved_layout: the initial column order, widths, and sort keys, read
         from settings at build — a dict with the "column_order",
         "column_widths", and "sort_keys" settings values. An empty
-        "sort_keys" list means unsorted; a missing or non-list value
-        falls back to Pack ascending (Proposal 0024).
+        "sort_keys" list means unsorted; a missing or non-list value,
+        or a non-empty list with no valid item, falls back to Pack
+        ascending (Proposal 0024).
     count_label: the label showing the row count.
     save_settings: callable, invoked when the sort, the columns, or the
         layout change.
