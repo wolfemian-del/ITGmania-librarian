@@ -135,7 +135,9 @@ class LibraryTable:
         rebinds them).
     saved_layout: the initial column order, widths, and sort keys, read
         from settings at build — a dict with the "column_order",
-        "column_widths", and "sort_keys" settings values.
+        "column_widths", and "sort_keys" settings values. An empty
+        "sort_keys" list means unsorted; a missing or non-list value
+        falls back to Pack ascending (Proposal 0024).
     count_label: the label showing the row count.
     save_settings: callable, invoked when the sort, the columns, or the
         layout change.
@@ -241,7 +243,7 @@ class LibraryTable:
             for column in HEADERS
         }
         self._sort_keys = []
-        saved_sort_keys = saved_layout.get("sort_keys", [])
+        saved_sort_keys = saved_layout.get("sort_keys")
         if isinstance(saved_sort_keys, list):
             for item in saved_sort_keys:
                 if (isinstance(item, list) and len(item) == 2
@@ -249,7 +251,13 @@ class LibraryTable:
                         and isinstance(item[1], bool)
                         and item[0] not in {col for col, _ in self._sort_keys}):
                     self._sort_keys.append((item[0], item[1]))
-        if not self._sort_keys:
+            if saved_sort_keys and not self._sort_keys:
+                # Had items, none valid: fall back to the default.
+                self._sort_keys = [("Pack", False)]
+        else:
+            # Missing, None, or not a list: no saved sort, so the
+            # first-launch default. A present-but-empty list stays
+            # empty (unsorted, Proposal 0024).
             self._sort_keys = [("Pack", False)]
 
     def _build_tree(self):
@@ -514,6 +522,21 @@ class LibraryTable:
             else:
                 keys = [(column, False)]
         self._sort_keys = keys
+        # A sort changes order, not data, so no tuple is rebuilt
+        # except the forced ones (Proposal 0022).
+        self.refresh_table(preserve_selection=True, changed_keys=set())
+        self._save_settings()
+
+    def clear_sort(self):
+        """Clear the sort back to load order (Proposal 0024).
+
+        A no-op when already unsorted, so the View-menu item needs no
+        enabled/disabled state and a redundant clear does not redraw
+        the distribution chart for no reason.
+        """
+        if not self._sort_keys:
+            return
+        self._sort_keys = []
         # A sort changes order, not data, so no tuple is rebuilt
         # except the forced ones (Proposal 0022).
         self.refresh_table(preserve_selection=True, changed_keys=set())

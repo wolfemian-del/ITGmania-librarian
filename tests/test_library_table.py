@@ -75,7 +75,14 @@ def make_filter(rows=()):
     return filt
 
 
-def make_table(column_order=None, column_widths=None, sort_keys=None,
+# Sentinel for make_table's sort_keys: "not supplied" means the seed has
+# no sort_keys key at all (the missing-key branch), while an explicit None
+# is passed through as a present None (Proposal 0024).
+_SORT_KEYS_NOT_SUPPLIED = object()
+
+
+def make_table(column_order=None, column_widths=None,
+               sort_keys=_SORT_KEYS_NOT_SUPPLIED,
                visible_columns=None, column_visibility=None,
                group_visibility=None, rows=(), show_rows=None,
                save_settings=None, count_label=None, dpi_scale=1.0,
@@ -91,7 +98,10 @@ def make_table(column_order=None, column_widths=None, sort_keys=None,
     the app's shared dicts (the save tests do, so _save_settings reads
     the same objects the table mutates). Pass a tree to build the table
     on it instead of a Mock — the diff tests pass a FakeTreeview, which
-    keeps the tree's state the way a real Treeview does.
+    keeps the tree's state the way a real Treeview does. sort_keys
+    defaults to not supplied (no key in the seed); an explicit None or
+    non-list value is passed through unchanged, so the seed parse's
+    missing/None/non-list branch is actually reached (Proposal 0024).
     """
     parent = Mock()
     if tree is None:
@@ -110,8 +120,16 @@ def make_table(column_order=None, column_widths=None, sort_keys=None,
     seed = {
         "column_order": list(column_order) if column_order is not None else list(app.HEADERS),
         "column_widths": dict(column_widths) if column_widths is not None else {},
-        "sort_keys": [list(item) for item in sort_keys] if sort_keys is not None else [],
     }
+    if sort_keys is not _SORT_KEYS_NOT_SUPPLIED:
+        # Only add the key when a test supplies one, and pass non-list
+        # and None values through unchanged, so the missing/None/
+        # non-list branch of the seed parse is actually reached
+        # (Proposal 0024).
+        if isinstance(sort_keys, list):
+            seed["sort_keys"] = [list(item) for item in sort_keys]
+        else:
+            seed["sort_keys"] = sort_keys
     # The table calls only ttk.Treeview and ttk.Scrollbar, so a stand-in with just
     # those needs no Tkinter. Anything else a future table change asks of ttk
     # raises AttributeError here, as real ttk would without a display.
@@ -1052,6 +1070,95 @@ class SavedLayoutSeedTests(unittest.TestCase):
         self.assertEqual(table.layout_state()["column_order"], list(app.HEADERS))
         self.assertEqual(table.layout_state()["sort_keys"], [["Pack", False]])
         self.assertIsNone(table._column_widths["Title"])
+
+    def test_empty_sort_keys_seed_is_unsorted_with_no_heading_marker(self):
+        table, tree = make_table(sort_keys=[])
+        self.assertEqual(table.layout_state()["sort_keys"], [])
+        # _build_tree already ran _update_sort_headings, so every
+        # heading text is the plain column name, with no sort marker.
+        texts = [kwargs["text"]
+                 for _args, kwargs in tree.heading.call_args_list
+                 if "text" in kwargs]
+        self.assertEqual(set(texts), set(app.HEADERS))
+        self.assertFalse(any("↑" in text or "↓" in text for text in texts))
+
+    def test_seed_sort_key_cases_side_by_side(self):
+        # Proposal 0024, D2: a present-but-empty list is unsorted, while
+        # a missing key, None, a non-list, or a list with no valid item
+        # falls back to Pack ascending. Each case reaches the table
+        # through the helper, so the missing/None/non-list branch is
+        # actually exercised.
+        cases = [
+            ("missing key", {}, [["Pack", False]]),
+            ("None", {"sort_keys": None}, [["Pack", False]]),
+            ("non-list", {"sort_keys": "x"}, [["Pack", False]]),
+            ("empty list", {"sort_keys": []}, []),
+            ("all invalid", {"sort_keys": [["Bogus", True]]},
+             [["Pack", False]]),
+        ]
+        for label, kwargs, expected in cases:
+            with self.subTest(label):
+                table, _tree = make_table(**kwargs)
+                self.assertEqual(table.layout_state()["sort_keys"],
+                                 expected)
+
+
+class ClearSortTests(unittest.TestCase):
+    """clear_sort() (Proposal 0024): empties the sort keys, refreshes,
+    and persists an empty list, and is a no-op when already unsorted."""
+
+    def test_clear_sort_empties_keys_refreshes_and_persists_empty(self):
+        save_settings = Mock()
+        table, _tree = make_table(sort_keys=[["Title", False]],
+                                  save_settings=save_settings)
+        table.refresh_table = Mock()
+        table.clear_sort()
+        self.assertEqual(table._sort_keys, [])
+        self.assertEqual(table.layout_state()["sort_keys"], [])
+        table.refresh_table.assert_called_once_with(
+            preserve_selection=True, changed_keys=set())
+        save_settings.assert_called_once_with()
+
+    def test_clear_sort_when_already_unsorted_does_nothing(self):
+        save_settings = Mock()
+        table, _tree = make_table(sort_keys=[],
+                                  save_settings=save_settings)
+        table.refresh_table = Mock()
+        table.clear_sort()
+        table.refresh_table.assert_not_called()
+        save_settings.assert_not_called()
+
+    def test_sort_by_from_the_empty_state(self):
+        table, _tree = make_table(sort_keys=[])
+        table.refresh_table = Mock()
+        table.sort_by("Title")
+        self.assertEqual(table._sort_keys, [("Title", False)])
+        table._sort_keys = []
+        table.sort_by("Title", additive=True)
+        self.assertEqual(table._sort_keys, [("Title", False)])
+
+    def test_persistence_round_trip_through_clear_sort(self):
+        table, _tree = make_table(sort_keys=[["Title", False]])
+        table.refresh_table = Mock()
+        table.clear_sort()
+        saved = table.layout_state()["sort_keys"]
+        self.assertEqual(saved, [])
+        reseeded, _tree = make_table(sort_keys=saved)
+        self.assertEqual(reseeded._sort_keys, [])
+
+    def test_order_after_clearing_equals_load_order(self):
+        rows = diff_rows(("C/3", "dance-single", "Hard", ""),
+                         ("A/1", "dance-single", "Hard", ""),
+                         ("B/2", "dance-single", "Hard", ""))
+        table, tree = make_diff_table(rows=rows,
+                                      sort_keys=[["Pack", False]])
+        with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
+            table.refresh_table()
+            self.assertEqual(tree.shown_rows(table),
+                             [rows[1], rows[2], rows[0]])
+            table.clear_sort()
+        self.assertEqual(table._sort_keys, [])
+        self.assertEqual(tree.shown_rows(table), rows)
 
 
 class ShiftSortClickTests(unittest.TestCase):

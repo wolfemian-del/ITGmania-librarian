@@ -598,7 +598,7 @@ class LibraryApp:
             self.column_visibility, self.group_visibility,
             {"column_order": self.saved_settings.get("column_order", []),
              "column_widths": self.saved_settings.get("column_widths", {}),
-             "sort_keys": self.saved_settings.get("sort_keys", [])},
+             "sort_keys": self.saved_settings.get("sort_keys")},
             self.count_label, self._save_settings,
             self.distribution_panel.show_rows,
             on_open_row=self._open_song_page)
@@ -713,6 +713,7 @@ class LibraryApp:
             columns_menu.add_cascade(label=group, menu=group_menu)
         view_menu.add_cascade(label="Columns", menu=columns_menu)
         view_menu.add_command(label="Reset column layout", command=self._table.reset_column_layout)
+        view_menu.add_command(label="Clear sort", command=self._table.clear_sort)
         view_menu.add_separator()
         view_menu.add_checkbutton(
             label="Show distribution panel",

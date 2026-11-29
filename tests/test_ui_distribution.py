@@ -1095,6 +1095,47 @@ class LiveDistributionStartupTests(LiveWindowCase):
         self.assertEqual(application.search_var.get(), "meter:11")
 
 
+class LiveSortSeedTests(LiveWindowCase):
+    """The sort seed through the real caller (Proposal 0024, §6): the
+    librarian keeps the missing/empty distinction, so a first launch
+    starts Pack ascending and a saved empty list starts unsorted, and
+    the View menu's Clear sort item clears the sort."""
+
+    def test_seed_through_the_real_caller(self):
+        # No file, or an empty settings file: Pack ascending.
+        self.assertEqual(
+            self.make_live_app(None)._table.layout_state()["sort_keys"],
+            [["Pack", False]])
+        self.assertEqual(
+            self.make_live_app({})._table.layout_state()["sort_keys"],
+            [["Pack", False]])
+        # A saved empty list: unsorted.
+        self.assertEqual(
+            self.make_live_app({"sort_keys": []})._table
+            .layout_state()["sort_keys"], [])
+
+    def test_view_menu_clear_sort_clears_the_sort(self):
+        application = self.make_live_app({"sort_keys": [["Title", False]]})
+        root = application.root
+        root.deiconify()
+        root.update()
+        self.assertEqual(
+            application._table.layout_state()["sort_keys"],
+            [["Title", False]])
+        menubar = root.nametowidget(root.cget("menu"))
+        view_menu = None
+        for i in range(menubar.index("end") + 1):
+            if (menubar.type(i) == "cascade"
+                    and menubar.entrycget(i, "label") == "View"):
+                view_menu = root.nametowidget(menubar.entrycget(i, "menu"))
+                break
+        self.assertIsNotNone(view_menu)
+        view_menu.invoke(view_menu.index("Clear sort"))
+        root.update()
+        self.assertEqual(
+            application._table.layout_state()["sort_keys"], [])
+
+
 class LiveDistributionWiringTests(LiveWindowCase):
     """The wiring guard for the component (proposal 0005, step 3): in a real window,
     the component holds the app's own variables, build_panel actually ran, refresh
