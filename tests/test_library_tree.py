@@ -9,6 +9,7 @@ need a workflow edit only the owner can make.
 """
 
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -314,6 +315,31 @@ class TreeStructureTests(unittest.TestCase):
         self.assertEqual(tree_texts(fake), [])
 
 
+class TreePackOrderTests(unittest.TestCase):
+    def test_the_strip_is_packed_before_the_tree_container(self):
+        # Greptile on library_tree.py:262: the tree container was
+        # packed first (expanding), so at the 900 px minimum window
+        # the strip got the leftover slice and a banner was clipped
+        # to it. The Frame mock is shared by both frames, so the
+        # order of its pack calls is the order they were packed in.
+        fake = FakeTreeview()
+        frame_mock = Mock()
+        filt = make_filter([row("Alpha", "Song A")])
+        with patch("itgmania_library.library_tree.ttk.Treeview",
+                   return_value=fake), patch(
+                       "itgmania_library.library_tree.ttk.Scrollbar",
+                       return_value=Mock()), patch(
+                           "itgmania_library.library_tree.tk.Frame",
+                           return_value=frame_mock), patch(
+                               "itgmania_library.library_tree.tk.Label",
+                               return_value=Mock()):
+            LibraryTree(Mock(), filt, 1.0, lambda: {}, Mock())
+        sides = [call[2].get("side")
+                 for call in frame_mock.mock_calls
+                 if call[0] == "pack"]
+        self.assertEqual(sides, ["right", "left"])
+
+
 class TreeCountTests(unittest.TestCase):
     def test_refresh_writes_the_footer_count_in_the_tables_shape(self):
         rows = [row("Alpha", "Song A"), row("Alpha", "Song B"),
@@ -506,10 +532,10 @@ class TreeOpenSongTests(unittest.TestCase):
         tree._open_focused_song_key()
         self.assertEqual(len(opened), 1)
 
-def write_image(path, size=(100, 50), fmt="PNG"):
+def write_image(path, size=(100, 50), fmt="PNG", color=(200, 30, 30)):
     """Write a solid-colour image in the given format."""
     from PIL import Image
-    Image.new("RGB", size, (200, 30, 30)).save(path, format=fmt)
+    Image.new("RGB", size, color).save(path, format=fmt)
     return Path(path)
 
 
@@ -645,6 +671,63 @@ class BannerStripTests(unittest.TestCase):
         strip.show(Path("/tmp/a.png"), "A", "a", 1)
         self.assertIsNone(strip._image)
         self.assertEqual(strip.title, "A")
+
+    def test_rebuilding_with_the_pack_removed_clears_the_strip(self):
+        # Greptile on library_tree.py:291: _rebuild cleared
+        # _strip_info but never the strip, so a removed pack's old
+        # banner, title, folder, and count lingered — and a decode
+        # queued before the rebuild could still display afterwards.
+        with tempfile.TemporaryDirectory() as directory:
+            banner = write_image(Path(directory) / "banner.png")
+            rows = [row("Alpha", "Song A")]
+            data = {"Alpha": packs.PackInfo(
+                pack="Alpha", series="S", display_title="Alpha",
+                sort_title="Alpha", folder=Path(directory),
+                folders=(Path(directory),), banner_path=banner)}
+            cache = images.ImageCache(
+                Mock(side_effect=lambda i: f"photo-{i.size}"))
+            tree, fake, filt = make_tree(rows, data, image_cache=cache)
+            tree.refresh_tree()
+            cache.get(banner, (700, 700))
+            pack = fake.get_children(fake.get_children("")[0])[0]
+            fake.focus(pack)
+            tree._on_select()
+            self.assertIsNotNone(tree.strip._image)
+            generation = tree.strip._generation
+            filt.set_rows([])
+            tree.refresh_tree()
+            self.assertIsNone(tree.strip._image)
+            self.assertEqual(tree.strip.title, "")
+            self.assertEqual(tree.strip.folder, "")
+            self.assertEqual(tree.strip.count, "")
+            # A decode queued before the rebuild must not display now.
+            from PIL import Image as _Image
+            resized = _Image.open(banner).convert("RGBA")
+            tree.strip._on_decoded(generation, banner, (700, 700),
+                                   resized)
+            self.assertIsNone(tree.strip._image)
+
+    def test_a_decode_for_a_file_replaced_before_put_does_not_display(self):
+        # Greptile on library_images.py:175: put() re-keyed at put
+        # time, so a banner replaced between the worker decode and
+        # the UI put was cached under the new file's key. The key
+        # captured before the decode travels with the result, and
+        # put discards it when the file changed in the meantime.
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_image(Path(directory) / "banner.png",
+                               color=(200, 30, 30))
+            strip, _label = make_strip(images.ImageCache(
+                Mock(side_effect=lambda i: f"photo-{i.size}")))
+            key = images.image_cache_key(path, (700, 700))
+            from PIL import Image as _Image
+            red = _Image.open(path).convert("RGBA")
+            strip.show(path, "A", "a", 1)
+            generation = strip._generation
+            time.sleep(0.01)
+            write_image(path, size=(200, 100), color=(30, 30, 200))
+            strip._on_decoded(generation, path, (700, 700), red, key)
+            self.assertIsNone(strip._image)
+            self.assertIsNone(strip._cache.peek(path, (700, 700)))
 
 
 if __name__ == "__main__":

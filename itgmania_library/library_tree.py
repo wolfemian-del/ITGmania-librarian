@@ -35,8 +35,6 @@ import threading
 import tkinter as tk
 from tkinter import ttk
 
-from PIL import ImageTk
-
 from itgmania_library import library_images as images
 from itgmania_library import library_packs as packs
 from itgmania_library.library_geometry import scale_pixels
@@ -150,29 +148,55 @@ class BannerStrip:
                     generation, path, box = self._queue.get_nowait()
                 except queue.Empty:
                     break
+            # The key is captured before the decode, and travels
+            # with the result to _on_decoded: if the file was
+            # replaced while it decoded, put discards the stale
+            # pixels instead of caching them under the new file's
+            # key.
+            key = images.image_cache_key(path, box)
             image = images.decode_image(path)
             resized = (images.resize_to_fit(image, box[0], box[1])
                        if image is not None else None)
             try:
                 self._parent.after(0, self._on_decoded, generation,
-                                   path, box, resized)
+                                   path, box, resized, key)
             except tk.TclError:
                 return
 
-    def _on_decoded(self, generation, path, box, resized):
+    def _on_decoded(self, generation, path, box, resized, key=None):
         """Display a decoded banner, on the UI thread.
 
         A result for an older generation (a selection that has since
         moved on) is ignored. A None image means the file did not
-        decode, so the placeholder stays.
+        decode, so the placeholder stays. key is the cache key
+        captured before the decode (see _run); put discards the
+        result when the file changed in the meantime.
         """
         if generation != self._generation:
             return
         if resized is None:
             return
-        photo = self._cache.put(path, box, resized)
+        photo = self._cache.put(path, box, resized, key)
         if photo is not None:
             self._display(photo)
+
+    def clear(self):
+        """Reset the strip to the placeholder.
+
+        Called when the tree rebuilds: the rebuild deletes every
+        row, so the selected pack may be gone, and the old banner,
+        title, folder, and count must not linger. A decode still
+        queued for the old selection must not display afterwards
+        either — the generation bump makes _on_decoded ignore it.
+        """
+        self._generation += 1
+        self.title = ""
+        self.folder = ""
+        self.count = ""
+        self._title_label.configure(text="")
+        self._folder_label.configure(text="")
+        self._count_label.configure(text="")
+        self._show_placeholder()
 
     def _display(self, photo):
         """Show a Tk image on the strip, keeping it referenced."""
@@ -244,10 +268,17 @@ class LibraryTree:
     def _build_tree(self):
         """Create the Treeview and the banner strip in the parent frame.
 
-        The Treeview takes the left of the frame (expanding), with its
-        scrollbar; the banner detail strip takes the right. The strip
-        is built by BannerStrip, which packs its own frame.
+        The banner detail strip takes the right of the frame and the
+        Treeview takes the left (expanding), with its scrollbar. The
+        strip is built by BannerStrip, which packs its own frame —
+        and it is built first, so it is packed before the expanding
+        container and gets its requested width, with the tree taking
+        the remainder. Packed the other way round, the container
+        takes the whole frame and a banner is clipped to the strip's
+        leftover slice at a narrow window (the 900 px minimum).
         """
+        self.strip = BannerStrip(self._parent, self._dpi_scale,
+                                 self._image_cache)
         container = tk.Frame(self._parent)
         container.pack(side="left", fill="both", expand=True)
         self.tree = ttk.Treeview(
@@ -266,8 +297,6 @@ class LibraryTree:
         vs.grid(row=0, column=1, sticky="ns")
         container.grid_rowconfigure(0, weight=1)
         container.grid_columnconfigure(0, weight=1)
-        self.strip = BannerStrip(self._parent, self._dpi_scale,
-                                 self._image_cache)
         self.tree.bind("<Double-Button-1>", self._open_focused_song,
                        add="+")
         self.tree.bind("<Return>", self._open_focused_song_key, add="+")
@@ -320,6 +349,10 @@ class LibraryTree:
             self.tree.delete(item)
         self._song_rows = {}
         self._strip_info = {}
+        # The rebuild deletes every row, so the selection is gone:
+        # the strip must not keep showing the removed pack's banner,
+        # and a decode queued before the rebuild must not display.
+        self.strip.clear()
         if not rows:
             return
         pack_names = {row.get("Pack") or "" for row in rows}

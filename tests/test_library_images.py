@@ -183,6 +183,30 @@ class ImageCacheTests(unittest.TestCase):
             self.assertIsNotNone(cache.get(big, (2000, 2000)))
             self.assertEqual(maker.call_count, 2)
 
+    def test_put_discards_pixels_for_a_file_replaced_after_the_key(self):
+        # Greptile on library_images.py:175: put() re-keyed at put
+        # time, so a banner replaced between the worker decode and
+        # the UI put was cached under the new file's key. The key
+        # captured before the decode is passed through, and put
+        # discards the pixels when the file changed in the meantime.
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_image(Path(directory) / "img.png",
+                               color=(200, 30, 30))
+            cache, maker = self._cache()
+            key = images.image_cache_key(path, (700, 700))
+            red = Image.open(path).convert("RGBA")
+            time.sleep(0.01)
+            write_image(path, size=(200, 100), color=(30, 30, 200))
+            self.assertIsNone(cache.put(path, (700, 700), red, key))
+            self.assertIsNone(cache.peek(path, (700, 700)))
+            # The blue file decodes fresh: the only photo made is
+            # from blue pixels, never the discarded red ones.
+            cache.get(path, (700, 700))
+            self.assertEqual(maker.call_count, 1)
+            self.assertEqual(
+                maker.call_args[0][0].getpixel((0, 0)),
+                (30, 30, 200, 255))
+
 
 if __name__ == "__main__":
     unittest.main()

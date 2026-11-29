@@ -12,12 +12,15 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
+from PIL import Image
+
 from itgmania_library import data_paths_dialog as dialog
 from itgmania_library import distribution_panel as dp
 from itgmania_library import library_geometry as geometry
 from itgmania_library.library_fonts import FontLoadResult
 from itgmania_library import library_media
 from itgmania_library import library_packs
+from itgmania_library import library_packs as packs
 from itgmania_library import library_stores as stores
 from itgmania_library import library_table
 from itgmania_library import library_librarian as app
@@ -1851,6 +1854,86 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
                     application._course_button.cget("state"), "disabled")
         finally:
             root.destroy()
+
+class LiveBannerStripTests(unittest.TestCase):
+    """The banner strip's worker-to-UI path, live (Proposal 0025,
+    stage 3): an uncached banner decodes off the UI thread and
+    displays through after. The selection tests prime the cache (a
+    hit displays at once) and the stale test calls _on_decoded
+    directly, so only this test would fail if uncached banners
+    never appeared.
+
+    The wait runs through mainloop, not root.update() pumping: the
+    worker calls after() from its thread, which Tk only allows
+    while the main thread is inside mainloop — under update()
+    pumping the worker dies with "main thread is not in main
+    loop" and the banner never displays.
+    """
+
+    def _make_app(self, root, directory):
+        settings_path = Path(directory) / "settings.json"
+        settings_path.write_text("{}", encoding="utf-8")
+        with patch.object(app.LibraryApp, "_settings_file_path",
+                         staticmethod(lambda: settings_path)):
+            return app.LibraryApp(root)
+
+    def test_an_uncached_banner_displays_through_the_worker(self):
+        if app.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError:
+            self.skipTest("No display available for Tk")
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                banner = Path(directory) / "banner.png"
+                Image.new("RGB", (400, 200), (200, 30, 30)).save(
+                    banner)
+                application = self._make_app(root, directory)
+                application.show_tree_view.set(True)
+                application._switch_view()
+                root.update()
+                application._pack_data = {
+                    "Alpha": packs.PackInfo(
+                        pack="Alpha", series="S",
+                        display_title="Alpha", sort_title="Alpha",
+                        folder=Path(directory),
+                        folders=(Path(directory),),
+                        banner_path=banner)}
+                application._filter.set_rows(
+                    LiveTreeViewSwitchTests._rows(("Song A", "Alpha")))
+                root.update()
+                tree = application._tree
+                # The cache starts empty, so the selection takes the
+                # miss path: queue → worker → after → _on_decoded.
+                self.assertEqual(len(application._image_cache), 0)
+                deadline = time.monotonic() + 10
+
+                def select():
+                    # The startup snapshot load is deferred 50 ms and
+                    # rebuilds the tree (clearing the strip), so the
+                    # selection happens after it has run — selecting
+                    # before mainloop starts would be wiped by it.
+                    series = tree.tree.get_children("")[0]
+                    pack = tree.tree.get_children(series)[0]
+                    tree.tree.selection_set(pack)
+                    tree.tree.focus(pack)
+
+                def check():
+                    if tree.strip._image is not None or \
+                            time.monotonic() > deadline:
+                        root.quit()
+                    else:
+                        root.after(50, check)
+
+                root.after(200, select)
+                root.after(250, check)
+                root.mainloop()
+                self.assertIsNotNone(tree.strip._image)
+                self.assertEqual(tree.strip.title, "Alpha")
+        finally:
+            root.destroy()
+
 
 class LiveSelectAllTests(unittest.TestCase):
     """Ctrl+A in the results table in a real window (issue #36): the key

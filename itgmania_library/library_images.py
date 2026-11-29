@@ -144,7 +144,8 @@ class ImageCache:
         image = decode_image(path)
         if image is None:
             return None
-        return self.put(path, box, resize_to_fit(image, box[0], box[1]))
+        return self.put(path, box, resize_to_fit(image, box[0], box[1]),
+                        key)
 
     def peek(self, path, box):
         """The cached Tk image for `path` at `box`, or None.
@@ -162,16 +163,26 @@ class ImageCache:
         self._entries.move_to_end(key)
         return entry[0]
 
-    def put(self, path, box, resized_image):
+    def put(self, path, box, resized_image, key=None):
         """Cache the Tk image for an already-resized PIL image.
 
         The strip's background decode hands back a resized PIL image;
         put constructs the Tk image for it on the UI thread and stores
         it, so the cache holds the PhotoImage (not the PIL image).
         Returns the Tk image, or None when the file cannot be keyed.
+
+        key is the cache key captured before the image was decoded
+        (the strip's worker path): the file is re-keyed here, and
+        when it changed in the meantime the pixels are for the old
+        file, so they are discarded instead of being cached under
+        the new file's key. None means key the file now (direct
+        callers).
         """
-        key = image_cache_key(path, box)
         if key is None:
+            key = image_cache_key(path, box)
+            if key is None:
+                return None
+        elif key != image_cache_key(path, box):
             return None
         entry = self._entries.get(key)
         if entry is not None:
