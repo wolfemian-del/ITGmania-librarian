@@ -1,8 +1,10 @@
-"""The pack and series tree view (Proposal 0025, stage 2).
+"""The pack and series tree view (Proposal 0025, stage 2) and its banner
+detail strip (stage 3).
 
 LibraryTree owns the tree the pack/series view shows: series parent
-rows expand to pack rows, which expand to song rows. The tree is a
-separate widget subscribing to the filter — the flat table's
+rows expand to pack rows, which expand to song rows, with the selected
+series or pack's banner shown in a detail strip beside the tree. The
+tree is a separate widget subscribing to the filter — the flat table's
 diff/detach/key-cache machinery is chart-keyed, so the tree is not a
 mode of LibraryTable — and the flat table does not refresh while the
 tree is active.
@@ -16,17 +18,30 @@ A song row hands the song page the chart rows for that song, and
 Previous/Next in tree mode moves by song in the tree's order (the
 ordered-songs seam in library_packs).
 
+The banner detail strip (BannerStrip) shows the selected row's banner
+at its display size, with the pack's DisplayTitle and folder name and
+its distinct-song count. It loads lazily on <<TreeviewSelect>>: a
+cache hit displays at once, and a miss decodes off the UI thread, one
+image at a time, through the shared ImageCache (library_images) — so
+a large banner never blocks the window. A banner that resolves to a
+folder or a non-image file shows a placeholder, not an image.
+
 Tests: tests/test_library_tree.py (live-Tk) and the headless
 structure tests in tests/test_library_packs.py.
 """
 
+import queue
+import threading
 import tkinter as tk
 from tkinter import ttk
 
+from PIL import ImageTk
+
+from itgmania_library import library_images as images
 from itgmania_library import library_packs as packs
 from itgmania_library.library_geometry import scale_pixels
 
-__all__ = ["LibraryTree"]
+__all__ = ["LibraryTree", "BannerStrip"]
 
 # The tree's columns: the pack folder name (a pack row's secondary
 # label; blank on series and song rows), and the distinct-song count
@@ -40,6 +55,134 @@ _COLUMNS = ("Folder", "Songs")
 _NO_SERIES_LABEL = "No series"
 _SERIES_UNKNOWN_LABEL = "Series unknown"
 
+# The banner detail strip's target box, in canonical 100% units: the
+# banner's display size, capped at 700 px wide (the song page's cap,
+# song_page.py _BANNER_MAX_WIDTH), and 700 px tall so a tall image
+# fits too. The strip's width is the banner's display width, capped
+# at the same 700.
+_STRIP_MAX_WIDTH = 700
+_STRIP_MAX_HEIGHT = 700
+_STRIP_DEFAULT_WIDTH = 256
+_NO_BANNER = "No banner"
+
+
+class BannerStrip:
+    """The banner detail strip beside the tree (Proposal 0025, D2).
+
+    parent: the frame to build the strip in.
+    dpi_scale: the display scale factor, sizing the target box.
+    image_cache: the shared ImageCache (library_images), constructed
+        with ImageTk.PhotoImage by the app; None means no images are
+        loaded and every selection shows the placeholder.
+
+    The strip shows the selected row's banner at its display size,
+    with a title, a folder name, and a distinct-song count. show() is
+    called with the banner path and the labels for the selected row;
+    the text updates at once, and the banner loads lazily: a cache
+    hit displays at once, and a miss decodes off the UI thread, one
+    image at a time, and only the latest selection's image is ever
+    displayed. The current image is kept referenced (self._image) so
+    Tk does not drop it, and the cache is not a substitute for that.
+    A banner path of None, or a file that does not decode, shows the
+    placeholder.
+    """
+
+    def __init__(self, parent, dpi_scale, image_cache=None):
+        self._parent = parent
+        self._dpi_scale = dpi_scale
+        self._cache = image_cache
+        self._image = None
+        self._generation = 0
+        self._box = (scale_pixels(_STRIP_MAX_WIDTH, dpi_scale),
+                     scale_pixels(_STRIP_MAX_HEIGHT, dpi_scale))
+        self._frame = tk.Frame(parent, bg="white")
+        self._image_label = tk.Label(self._frame, text=_NO_BANNER)
+        self._image_label.pack(fill="x")
+        self._title_label = tk.Label(self._frame, anchor="w")
+        self._title_label.pack(fill="x")
+        self._folder_label = tk.Label(self._frame, anchor="w")
+        self._folder_label.pack(fill="x")
+        self._count_label = tk.Label(self._frame, anchor="w")
+        self._count_label.pack(fill="x")
+        self._frame.pack(side="right", fill="y")
+        self._queue = queue.Queue()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        # The labels, kept for tests (the labels are Mocks headlessly).
+        self.title = ""
+        self.folder = ""
+        self.count = ""
+
+    def show(self, banner_path, title, folder, count):
+        """Show the banner and labels for the selected row."""
+        self.title = title
+        self.folder = folder
+        self.count = count
+        self._title_label.configure(text=title)
+        self._folder_label.configure(text=folder)
+        self._count_label.configure(
+            text=f"{count} songs" if count != "" else "")
+        self._generation += 1
+        generation = self._generation
+        if banner_path is None or self._cache is None:
+            self._show_placeholder()
+            return
+        photo = self._cache.peek(banner_path, self._box)
+        if photo is not None:
+            self._display(photo)
+            return
+        self._show_placeholder()
+        self._queue.put((generation, banner_path, self._box))
+
+    def _run(self):
+        """The decode worker: one image at a time, off the UI thread.
+
+        Only the latest queued request matters, so the queue is
+        drained before each decode, and a result for an older
+        generation is ignored on arrival (see _on_decoded). The
+        decoded image is handed back through `after`, so the Tk image
+        is constructed on the UI thread — Tk is not thread-safe.
+        """
+        while True:
+            generation, path, box = self._queue.get()
+            while True:
+                try:
+                    generation, path, box = self._queue.get_nowait()
+                except queue.Empty:
+                    break
+            image = images.decode_image(path)
+            resized = (images.resize_to_fit(image, box[0], box[1])
+                       if image is not None else None)
+            try:
+                self._parent.after(0, self._on_decoded, generation,
+                                   path, box, resized)
+            except tk.TclError:
+                return
+
+    def _on_decoded(self, generation, path, box, resized):
+        """Display a decoded banner, on the UI thread.
+
+        A result for an older generation (a selection that has since
+        moved on) is ignored. A None image means the file did not
+        decode, so the placeholder stays.
+        """
+        if generation != self._generation:
+            return
+        if resized is None:
+            return
+        photo = self._cache.put(path, box, resized)
+        if photo is not None:
+            self._display(photo)
+
+    def _display(self, photo):
+        """Show a Tk image on the strip, keeping it referenced."""
+        self._image = photo
+        self._image_label.configure(image=photo, text="")
+
+    def _show_placeholder(self):
+        """Show the placeholder where there is no banner to show."""
+        self._image = None
+        self._image_label.configure(image="", text=_NO_BANNER)
 
 
 class LibraryTree:
@@ -69,6 +212,10 @@ class LibraryTree:
         None (the default) means the tree writes no count — the table
         is the only writer then, and the footer sits at "0 charts"
         after a load in tree mode.
+    image_cache: the shared ImageCache (library_images) for the
+        banner strip, constructed with ImageTk.PhotoImage by the app.
+        None (the default) means the strip shows placeholders and no
+        banner is ever loaded.
 
     The tree groups by song, not by chart row: a song row is the song,
     and the chart detail stays on the flat table and the song page.
@@ -80,7 +227,7 @@ class LibraryTree:
 
     def __init__(self, parent, library_filter, dpi_scale, pack_data,
                  show_rows, on_open_song=None, is_active=None,
-                 count_label=None):
+                 count_label=None, image_cache=None):
         self._parent = parent
         self._filter = library_filter
         self._dpi_scale = dpi_scale
@@ -89,14 +236,17 @@ class LibraryTree:
         self._on_open_song = on_open_song
         self._is_active = is_active
         self._count_label = count_label
+        self._image_cache = image_cache
         self._song_rows = {}
+        self._strip_info = {}
         self._build_tree()
 
     def _build_tree(self):
-        """Create the Treeview in the parent frame.
+        """Create the Treeview and the banner strip in the parent frame.
 
-        The Treeview takes the frame (expanding), with its
-        scrollbar.
+        The Treeview takes the left of the frame (expanding), with its
+        scrollbar; the banner detail strip takes the right. The strip
+        is built by BannerStrip, which packs its own frame.
         """
         container = tk.Frame(self._parent)
         container.pack(side="left", fill="both", expand=True)
@@ -116,9 +266,12 @@ class LibraryTree:
         vs.grid(row=0, column=1, sticky="ns")
         container.grid_rowconfigure(0, weight=1)
         container.grid_columnconfigure(0, weight=1)
+        self.strip = BannerStrip(self._parent, self._dpi_scale,
+                                 self._image_cache)
         self.tree.bind("<Double-Button-1>", self._open_focused_song,
                        add="+")
         self.tree.bind("<Return>", self._open_focused_song_key, add="+")
+        self.tree.bind("<<TreeviewSelect>>", self._on_select, add="+")
 
     def refresh_on_filter_change(self):
         """The filter's subscribed refresh.
@@ -166,6 +319,7 @@ class LibraryTree:
         for item in self.tree.get_children():
             self.tree.delete(item)
         self._song_rows = {}
+        self._strip_info = {}
         if not rows:
             return
         pack_names = {row.get("Pack") or "" for row in rows}
@@ -189,18 +343,34 @@ class LibraryTree:
             series_id = self.tree.insert(
                 "", "end", text=series_label,
                 values=("", series_count))
+            # A real series has a series banner (explicit SeriesBanner
+            # or the fallback); the "No series" and "Series unknown"
+            # buckets have none, so their rows show the placeholder.
+            if group.series:
+                series_banner = packs.resolve_series_banner(
+                    group.series, group.packs)
+            else:
+                series_banner = None
+            self._strip_info[series_id] = (series_banner, series_label,
+                                           "", series_count)
             for info in group.packs:
                 pack_label = self._pack_label(info)
                 pack_songs = songs_by_pack.get(info.pack, ())
                 pack_id = self.tree.insert(
                     series_id, "end", text=pack_label,
                     values=(info.pack, len(pack_songs)))
+                self._strip_info[pack_id] = (
+                    info.banner_path, info.display_title or info.pack,
+                    info.pack, len(pack_songs))
                 for entry in pack_songs:
                     song_label = self._song_label(entry.rows)
                     song_id = self.tree.insert(
                         pack_id, "end", text=song_label,
                         values=("", ""))
                     self._song_rows[song_id] = list(entry.rows)
+                    self._strip_info[song_id] = (
+                        info.banner_path, info.display_title or info.pack,
+                        info.pack, len(pack_songs))
 
     @staticmethod
     def _series_label(series):
@@ -232,6 +402,19 @@ class LibraryTree:
         if subtitle:
             return f"{title} — {subtitle}"
         return title
+
+    def _on_select(self, event=None):
+        """Show the selected row's banner in the detail strip.
+
+        The focused row is the one shown, never selection()[0], so a
+        multi-selection is left untouched (the table's rule,
+        library_table.py). A row with no strip info (nothing selected)
+        leaves the strip as it is.
+        """
+        focused = self.tree.focus()
+        info = self._strip_info.get(focused)
+        if info is not None:
+            self.strip.show(*info)
 
     def _open_focused_song(self, event=None):
         """Open the focused song row's page on double-click.

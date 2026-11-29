@@ -30,6 +30,8 @@ from __future__ import annotations
 import csv
 import os
 import sys
+
+from PIL import ImageTk
 try:
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
@@ -59,6 +61,7 @@ from itgmania_library.library_media import (
     song_roots,
 )
 from itgmania_library import library_packs
+from itgmania_library.library_images import ImageCache
 from itgmania_library.library_table import LibraryTable
 from itgmania_library.library_tree import LibraryTree
 from itgmania_library.song_page import SongPage
@@ -369,6 +372,8 @@ class LibraryApp:
         self._filter = None  # the filter pipeline, built in _build once the search bar exists
         self._table = None  # the song table, built in _build after the filter and the panel
         self._tree = None  # the pack/series tree, built in _build beside the table
+        # The shared image cache, built in _build before the page and the tree.
+        self._image_cache = None
         # The pack → PackInfo mapping, read on a load and on view open
         # (Proposal 0025, D8).
         self._pack_data = {}
@@ -620,12 +625,19 @@ class LibraryApp:
         # a session that never opens the page carries the stored value through.
         self.song_page_geometry = self._valid_song_page_geometry(
             self.saved_settings.get("song_page_geometry"))
+        # The shared image layer (Proposal 0025, stage 3): one cache
+        # for the tree's banner strip and the song page, constructed
+        # with ImageTk.PhotoImage (the Tk image the cache holds). It
+        # is built here, before the song page and the tree, so both
+        # take the same cache.
+        self._image_cache = ImageCache(ImageTk.PhotoImage)
         self.song_page = SongPage(
             self.root, on_play=play_callback, on_stop=stop_callback,
             on_open_folder=open_song_folder if hasattr(os, "startfile") else None,
             dpi_scale=self._dpi_scale, button_factory=self._button,
             saved_geometry=self.song_page_geometry,
-            report_geometry=self._song_page_geometry_changed)
+            report_geometry=self._song_page_geometry_changed,
+            image_cache=self._image_cache)
         # The table (proposal 0009 Step 6): constructed after the filter
         # and the Distribution Panel, taking the filter and the panel's
         # show_rows; it subscribes its refresh to the filter's change
@@ -654,7 +666,8 @@ class LibraryApp:
             show_rows=self.distribution_panel.show_rows,
             on_open_song=self._open_song_page_for_rows,
             is_active=lambda: self._tree_view_active(),
-            count_label=self.count_label)
+            count_label=self.count_label,
+            image_cache=self._image_cache)
         self._filter.subscribe(self._tree.refresh_on_filter_change)
         if self._tree_view_active():
             self.table_frame.pack_forget()

@@ -3791,9 +3791,11 @@ class LiveSongPageOpenTests(unittest.TestCase):
         page = application.song_page
         self.assertIsNotNone(page.window)
         self.assertEqual(page._title_label["text"], "Two")
-        # A JPEG banner takes the placeholder path: the banner is not a PNG.
-        self.assertEqual(page._banner_label["text"], "No banner")
-        self.assertEqual(page._banner_label["image"], "")
+        # Proposal 0025, stage 3: the JPEG banner displays through the
+        # shared image layer (the old PNG-only gap is closed), so it
+        # no longer takes the placeholder path.
+        self.assertNotEqual(page._banner_label["image"], "")
+        self.assertEqual(page._banner_label["text"], "")
         self.assertEqual(len(page._charts_frame.winfo_children()), 1)
 
     def test_double_click_on_a_heading_opens_nothing(self):
@@ -4020,10 +4022,20 @@ class LiveSongPageDirectTests(unittest.TestCase):
     def _button(parent, text, command):
         return app.tk.Button(parent, text=text, command=command)
 
-    def _page(self, root, on_play=None, on_stop=None, on_open_folder=None):
+    def _page(self, root, on_play=None, on_stop=None, on_open_folder=None,
+              image_cache=None):
         return app.SongPage(root, on_play=on_play, on_stop=on_stop,
                             on_open_folder=on_open_folder, dpi_scale=1.0,
-                            button_factory=self._button)
+                            button_factory=self._button,
+                            image_cache=image_cache)
+
+    def _image_cache(self):
+        """The shared image cache, as the app builds it (Proposal 0025,
+        stage 3): ImageTk.PhotoImage construction, so the page loads
+        every format Pillow decodes."""
+        from PIL import ImageTk
+        from itgmania_library.library_images import ImageCache
+        return ImageCache(ImageTk.PhotoImage)
 
     @staticmethod
     def _song(title="One", charts=None):
@@ -4042,10 +4054,13 @@ class LiveSongPageDirectTests(unittest.TestCase):
         values.update(overrides)
         return library_media.SongMedia(**values)
 
-    def test_png_banner_is_shown_and_a_jpeg_takes_the_placeholder(self):
+    def test_png_and_jpeg_banners_are_shown(self):
+        # Proposal 0025, stage 3: the song page loads through the
+        # shared image layer, so a JPEG banner displays instead of
+        # taking the placeholder (the old PNG-only gap is closed).
         root = self.make_root()
         fixtures = Path(__file__).parent / "fixtures"
-        page = self._page(root)
+        page = self._page(root, image_cache=self._image_cache())
         page.show(self._song(), self._media(banner=fixtures / "song_banner.png"))
         root.update()
         self.assertNotEqual(page._banner_label["image"], "")
@@ -4056,6 +4071,17 @@ class LiveSongPageDirectTests(unittest.TestCase):
         root.update()
         self.assertIs(page.window, window)
         self.assertEqual(page._title_label["text"], "Two")
+        self.assertNotEqual(page._banner_label["image"], "")
+        self.assertEqual(page._banner_label["text"], "")
+
+    def test_a_jpeg_takes_the_placeholder_without_an_image_cache(self):
+        # The bare-instance fallback (no cache): the old PNG-only
+        # path, so a JPEG still takes the placeholder.
+        root = self.make_root()
+        fixtures = Path(__file__).parent / "fixtures"
+        page = self._page(root)
+        page.show(self._song(), self._media(banner=fixtures / "song_banner.jpg"))
+        root.update()
         self.assertEqual(page._banner_label["text"], "No banner")
         self.assertEqual(page._banner_label["image"], "")
 

@@ -78,13 +78,19 @@ class SongPage:
     """
 
     def __init__(self, parent, on_play, on_stop, on_open_folder, dpi_scale,
-                 button_factory, saved_geometry=None, report_geometry=None):
+                 button_factory, saved_geometry=None, report_geometry=None,
+                 image_cache=None):
         self.parent = parent
         self.on_play = on_play
         self.on_stop = on_stop
         self.on_open_folder = on_open_folder
         self.dpi_scale = dpi_scale
         self.button_factory = button_factory
+        # The shared image layer (Proposal 0025, stage 3): the same
+        # loader and cache the tree's banner strip uses, so a JPEG or
+        # BMP banner displays here too. None (a bare test instance)
+        # means the old PNG-only path, below.
+        self._image_cache = image_cache
         # The window and its content while it is open.
         self.window = None
         # Where the window opens and what it remembers (Proposal 0016): the
@@ -267,19 +273,18 @@ class SongPage:
         self._artist_label.configure(
             text=" · ".join(part for part in (artist, pack) if part))
         self._images = {}
-        banner = self._load_image(media.banner)
+        banner = self._load_image(
+            media.banner, scale_pixels(_BANNER_MAX_WIDTH, self.dpi_scale))
         if banner is not None:
-            banner = self._fit_image(
-                banner, scale_pixels(_BANNER_MAX_WIDTH, self.dpi_scale))
             self._images["banner"] = banner
         self._set_image(self._banner_label, banner, _NO_BANNER)
         for name, placeholder in (("background", _NO_BACKGROUND),
                                   ("jacket", _NO_JACKET),
                                   ("cd_title", _NO_CD_TITLE)):
-            image = self._load_image(getattr(media, name))
+            image = self._load_image(
+                getattr(media, name),
+                scale_pixels(_SMALL_IMAGE_MAX_WIDTH, self.dpi_scale))
             if image is not None:
-                image = self._fit_image(
-                    image, scale_pixels(_SMALL_IMAGE_MAX_WIDTH, self.dpi_scale))
                 self._images[name] = image
             self._set_image(self._image_labels[name], image, placeholder)
         self._music_label.configure(text=self._music_text(media))
@@ -423,22 +428,29 @@ class SongPage:
             parts.append("No score")
         return " · ".join(part for part in parts if part)
 
-    @staticmethod
-    def _load_image(path):
-        """A PhotoImage for a PNG file, or None where there is nothing to show.
+    def _load_image(self, path, max_width):
+        """A Tk image for a file at the display size, or None.
 
-        Anything that is not a PNG — a JPEG background, a missing file —
-        takes the placeholder path without trying to load it, and a corrupt
-        PNG takes the placeholder path through the TclError.
+        With the shared image layer (the app's ImageCache), any format
+        Pillow decodes — PNG, JPEG, GIF, BMP — loads, resized to fit
+        the box before it is handed to Tk, and a missing, unsupported,
+        or corrupt file returns None and takes the placeholder path.
+        Without a cache (a bare test instance), the old PNG-only path:
+        a non-PNG takes the placeholder path without trying to load
+        it, and a corrupt PNG takes it through the TclError, with the
+        integer-factor subsample fit.
         """
+        if self._image_cache is not None:
+            return self._image_cache.get(path, (max_width, max_width))
         if path is None:
             return None
         if Path(path).suffix.casefold() != ".png":
             return None
         try:
-            return tk.PhotoImage(file=str(path))
+            image = tk.PhotoImage(file=str(path))
         except tk.TclError:
             return None
+        return self._fit_image(image, max_width)
 
     @staticmethod
     def _fit_image(image, max_width):
