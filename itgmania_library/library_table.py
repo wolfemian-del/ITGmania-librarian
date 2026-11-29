@@ -149,6 +149,11 @@ class LibraryTable:
         can open that row's song page. None (the default) means the
         gestures do nothing; the focused row is the one opened, never
         selection()[0], so a multi-selection is left untouched.
+    is_active: a zero-argument callable returning True when the flat
+        table is the active view. When it returns False the subscribed
+        refresh does nothing, so the table does not rebuild while the
+        tree view is active (Proposal 0025, stage 2). None (the
+        default) means always active.
 
     The table owns its sort and column state — _sort_keys, _column_order,
     and _column_widths are not inputs, because sort_by rebinds _sort_keys
@@ -168,7 +173,7 @@ class LibraryTable:
 
     def __init__(self, parent, library_filter, dpi_scale, column_visibility,
                  group_visibility, saved_layout, count_label, save_settings,
-                 show_rows, on_open_row=None):
+                 show_rows, on_open_row=None, is_active=None):
         self._parent = parent
         self._filter = library_filter
         self._dpi_scale = dpi_scale
@@ -178,6 +183,7 @@ class LibraryTable:
         self._save_settings = save_settings
         self._show_rows = show_rows
         self._on_open_row = on_open_row
+        self._is_active = is_active
         # The render state refresh_table and _insert_batch keep between
         # batches. The rows themselves live in the filter (option C):
         # the table reads them through filter.library_rows().
@@ -638,8 +644,12 @@ class LibraryTable:
         (set_rows), and its fresh dicts may carry new values for
         unchanged keys, so that refresh rebuilds every tuple
         (changed_keys=None); a filter edit only changes visibility,
-        so nothing is rebuilt except the forced items.
+        so nothing is rebuilt except the forced items. Does nothing
+        when the flat table is not the active view (the tree view is),
+        so the table does not rebuild while hidden (Proposal 0025).
         """
+        if self._is_active is not None and not self._is_active():
+            return
         if self._filter.rows_replaced():
             self.refresh_table(changed_keys=None)
         else:

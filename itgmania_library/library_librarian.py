@@ -59,6 +59,7 @@ from itgmania_library.library_media import (
     song_roots,
 )
 from itgmania_library.library_table import LibraryTable
+from itgmania_library.library_tree import LibraryTree
 from itgmania_library.song_page import SongPage
 from itgmania_library.distribution_panel import DistributionPanel
 from itgmania_library.library_constants import (
@@ -342,6 +343,12 @@ class LibraryApp:
         self.show_distribution_panel = tk.BooleanVar(
             value=bool(self.saved_settings.get("show_distribution", False))
         )
+        # The pack/series tree view (Proposal 0025, stage 2): off by
+        # default, so the flat table is what a fresh session shows.
+        # Persisted like the distribution panel's visibility.
+        self.show_tree_view = tk.BooleanVar(
+            value=bool(self.saved_settings.get("show_tree_view", False))
+        )
         saved_metric = self.saved_settings.get("distribution_metric", "Meter")
         self.distribution_metric = tk.StringVar(
             value=saved_metric if saved_metric in ("Meter", "Difficulty", "BPM") else "Meter"
@@ -360,6 +367,10 @@ class LibraryApp:
         self.search_entry = None
         self._filter = None  # the filter pipeline, built in _build once the search bar exists
         self._table = None  # the song table, built in _build after the filter and the panel
+        self._tree = None  # the pack/series tree, built in _build beside the table
+        # The pack → PackInfo mapping, read on a load and on view open
+        # (Proposal 0025, D8).
+        self._pack_data = {}
         # The loader is built last, by _init_loader. Until then the dialog's
         # delegates and the buttons read this attribute only when clicked,
         # and Tk delivers no click before mainloop (proposal 0014).
@@ -370,6 +381,8 @@ class LibraryApp:
         self.dist_button = None
         self.content_frame = None
         self.table_frame = None
+        # The pack/series tree's frame, built in _build beside the table frame.
+        self.tree_frame = None
         self.progress = None
         self.count_label = None
         self.load_button = None
@@ -612,15 +625,36 @@ class LibraryApp:
         # The table (proposal 0009 Step 6): constructed after the filter
         # and the Distribution Panel, taking the filter and the panel's
         # show_rows; it subscribes its refresh to the filter's change
-        # notification, so a filter change redraws the table.
+        # notification, so a filter change redraws the table. It does
+        # not refresh while the tree view is active (Proposal 0025).
         self._table = LibraryTable(
             self.table_frame, self._filter, self._dpi_scale,
             self.column_visibility, self.group_visibility,
             self._layout_seed(),
             self.count_label, self._save_settings,
             self.distribution_panel.show_rows,
-            on_open_row=self._open_song_page)
+            on_open_row=self._open_song_page,
+            is_active=lambda: not self._tree_view_active())
         self._filter.subscribe(self._table.refresh_on_filter_change)
+        # The pack/series tree (Proposal 0025, stage 2): a separate
+        # widget in its own frame beside the table frame, hidden until
+        # the view switch shows it. It subscribes its refresh to the
+        # filter like the table, reads the pack data through the
+        # mapping the app re-reads on a load and on view open, and
+        # pushes the filtered chart rows to the panel through the same
+        # show_rows callback, so the panel stays live in tree mode.
+        self.tree_frame = tk.Frame(self.content_frame, bg=theme.BG_WINDOW)
+        self._tree = LibraryTree(
+            self.tree_frame, self._filter, self._dpi_scale,
+            pack_data=lambda: self._pack_data,
+            show_rows=self.distribution_panel.show_rows,
+            on_open_song=self._open_song_page_for_rows,
+            is_active=lambda: self._tree_view_active())
+        self._filter.subscribe(self._tree.refresh_on_filter_change)
+        if self._tree_view_active():
+            self.table_frame.pack_forget()
+            self.tree_frame.pack(side="left", fill="both", expand=True)
+            self._refresh_pack_data()
         self.progress = ttk.Progressbar(self.root, mode="indeterminate", style="Horizontal.TProgressbar")
         self.progress.pack(fill="x", padx=scale_pixels(18, self._dpi_scale), pady=(0, scale_pixels(4, self._dpi_scale)))
         footer = tk.Frame(self.root, bg=theme.BG_WINDOW, padx=scale_pixels(18, self._dpi_scale), pady=scale_pixels(7, self._dpi_scale))
@@ -738,6 +772,16 @@ class LibraryApp:
                                  command=self._table.reset_column_layout)
         view_menu.add_cascade(label="Columns", menu=columns_menu)
         view_menu.add_command(label="Clear sort", command=self._table.clear_sort)
+        # The pack/series tree view (Proposal 0025, stage 2): a view
+        # mode switched from the flat table. The exact control is the
+        # owner's look-and-feel call; a View-menu item is the
+        # provisional switch, consistent with the menu's other view
+        # toggles, and moving it is a one-line change.
+        view_menu.add_checkbutton(
+            label="Pack/Series view",
+            variable=self.show_tree_view,
+            command=self._switch_view,
+        )
         view_menu.add_separator()
         view_menu.add_checkbutton(
             label="Show distribution panel",
@@ -851,6 +895,7 @@ class LibraryApp:
             "column_widths": layout["column_widths"],
             "sort_keys": layout["sort_keys"],
             "show_distribution": self.show_distribution_panel.get(),
+            "show_tree_view": self._tree_view_active(),
             "distribution_metric": self.distribution_metric.get(),
             "filter_pack": self.pack_var.get(),
             "filter_type": self.type_var.get(),
@@ -936,6 +981,79 @@ class LibraryApp:
         }
         self._song_media = media
         self.song_page.show(song, media)
+
+    def _open_song_page_for_rows(self, rows):
+        """Open the song page for a tree song row's chart rows.
+
+        The tree hands over the chart rows for one song; the page is
+        opened for the first of them, which re-derives every chart for
+        that song from the filter's rows (so a filtered view still
+        shows every chart) and puts the opened chart first.
+        """
+        if not rows:
+            return
+        self._open_song_page(rows[0])
+
+    def _tree_view_active(self):
+        """Whether the pack/series tree view is the active view.
+
+        A bare instance built for a test has no show_tree_view
+        variable; that is "flat table", not an error (the
+        _install_songs_dir_value rule).
+        """
+        var = getattr(self, "show_tree_view", None)
+        return bool(var.get()) if var is not None else False
+
+    def _refresh_pack_data(self):
+        """Re-read the Pack.ini data for the loaded library.
+
+        The pack names come from the filter's rows and the roots from
+        the selected cache dir (plus the install root, as the song
+        page derives it), so a load that changes the packs or the
+        roots gives the tree fresh data. A read is ~207 small Pack.ini
+        files plus a directory listing per pack, cheap on a local
+        disk, and it runs on a load and on view open, never inside the
+        scan (Proposal 0025, D8). A bare instance built for a test may
+        have no filter; that is "no packs to read", not an error.
+        """
+        library_filter = getattr(self, "_filter", None)
+        if library_filter is None:
+            return
+        rows = library_filter.library_rows()
+        pack_names = {row.get("Pack") or "" for row in rows}
+        # A bare instance built for a test may not have the path
+        # variables; that is "no cache dir set", not an error, and the
+        # cache path falls back to the first candidate (the _open_song_page
+        # rule).
+        cache_var = getattr(self, "cache_var", None)
+        cache_dir = cache_var.get().strip() if cache_var is not None else ""
+        cache_path = (Path(cache_dir) if cache_dir
+                      else first_existing_directory(cache_dir_candidates()))
+        songs_dir = find_install_songs_dir(
+            self._install_songs_dir_value().strip() or None)
+        install_root = Path(songs_dir).parent if songs_dir else None
+        self._pack_data = library_packs.read_pack_data(
+            pack_names, song_roots(cache_path, install_root))
+
+    def _switch_view(self):
+        """Switch between the flat table and the pack/series tree.
+
+        The view switch (Proposal 0025, D1): the flat table's frame
+        and the tree's frame trade places in the content area, the
+        active view refreshes, and the choice is saved. The flat
+        table does not refresh while hidden — its subscribed refresh
+        is gated on the view — and resumes when the flat view returns.
+        """
+        if self._tree_view_active():
+            self.table_frame.pack_forget()
+            self.tree_frame.pack(side="left", fill="both", expand=True)
+            self._refresh_pack_data()
+            self._tree.refresh_tree()
+        else:
+            self.tree_frame.pack_forget()
+            self.table_frame.pack(side="left", fill="both", expand=True)
+            self._table.refresh_table()
+        self._save_settings()
 
     def _play_preview(self, path, start, length):
         """Start the song page's preview; the effective length, or None.
@@ -1049,20 +1167,32 @@ class LibraryApp:
             # replaces it), so there is nothing to re-set — only the
             # refresh, keeping the selection. If the sync ever built a
             # fresh list, the filter would keep showing the old scores.
-            self._table.refresh_table(preserve_selection=True,
-                                      changed_keys=changed_keys)
+            # The refresh goes to the active view (Proposal 0025): the
+            # tree in tree mode, the table in flat mode.
+            if self._tree_view_active():
+                self._tree.refresh_tree()
+            else:
+                self._table.refresh_table(preserve_selection=True,
+                                          changed_keys=changed_keys)
             return
         with self._filter.batch():
             self._filter.set_rows(rows)
             self._filter.set_choices(rows)
+            # A load may have changed the packs, so the Pack.ini data
+            # is re-read before the batch exit notifies the tree: the
+            # tree's refresh then sees fresh data (Proposal 0025, D8).
+            self._refresh_pack_data()
         if self.course_builder is not None:
             # A fresh library may no longer match a course queue built from the old
             # one; the builder asks the user what to do with it (issue #82).
             self.course_builder.on_library_reloaded()
 
     def _on_nothing_loaded(self):
-        """Repaint the empty table when no snapshot was restored."""
-        self._table.refresh_table()
+        """Repaint the empty active view when no snapshot was restored."""
+        if self._tree_view_active():
+            self._tree.refresh_tree()
+        else:
+            self._table.refresh_table()
 
     def _set_sync_menu_state(self, state):
         """Enable or disable the File -> Sync scores entry (issue #147).

@@ -1259,6 +1259,146 @@ class LiveFilterWiringTests(unittest.TestCase):
             root.destroy()
 
 
+class LiveTreeViewSwitchTests(unittest.TestCase):
+    """The pack/series view switch, live (Proposal 0025, stage 2): the
+    View-menu toggle swaps the flat table's frame for the tree's frame
+    and back, and the tree is built and wired to the filter and the
+    panel's show_rows.
+    """
+
+    def _make_app(self, root, directory):
+        settings_path = Path(directory) / "settings.json"
+        settings_path.write_text("{}", encoding="utf-8")
+        with patch.object(app.LibraryApp, "_settings_file_path",
+                         staticmethod(lambda: settings_path)):
+            return app.LibraryApp(root)
+
+    def test_the_switch_swaps_the_table_frame_for_the_tree_frame(self):
+        if app.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError:
+            self.skipTest("No display available for Tk")
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                application = self._make_app(root, directory)
+                root.update()
+                self.assertTrue(application.table_frame.winfo_ismapped())
+                self.assertFalse(application.tree_frame.winfo_ismapped())
+                application.show_tree_view.set(True)
+                application._switch_view()
+                root.update()
+                self.assertFalse(application.table_frame.winfo_ismapped())
+                self.assertTrue(application.tree_frame.winfo_ismapped())
+                application.show_tree_view.set(False)
+                application._switch_view()
+                root.update()
+                self.assertTrue(application.table_frame.winfo_ismapped())
+                self.assertFalse(application.tree_frame.winfo_ismapped())
+        finally:
+            root.destroy()
+
+    def test_the_tree_is_wired_to_the_filter_and_the_panel(self):
+        if app.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError:
+            self.skipTest("No display available for Tk")
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                application = self._make_app(root, directory)
+                self.assertIsNotNone(application._tree)
+                self.assertIs(application._tree._filter,
+                              application._filter)
+                # A bound method is a fresh object on each access, so
+                # compare the bound object and the function, not the
+                # method itself (the LiveFilterWiringTests rule).
+                self.assertIs(
+                    application._tree._show_rows.__self__,
+                    application.distribution_panel)
+                self.assertIs(
+                    application._tree._show_rows.__func__,
+                    application.distribution_panel.show_rows.__func__)
+        finally:
+            root.destroy()
+
+    def test_the_tree_view_choice_is_saved(self):
+        if app.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError:
+            self.skipTest("No display available for Tk")
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                application = self._make_app(root, directory)
+                application.show_tree_view.set(True)
+                application._save_settings()
+                settings_path = Path(directory) / "settings.json"
+                saved = json.loads(settings_path.read_text(
+                    encoding="utf-8"))
+                self.assertTrue(saved["show_tree_view"])
+        finally:
+            root.destroy()
+
+    def test_the_strip_shows_the_selected_packs_banner(self):
+        # Proposal 0025, stage 3, live: a real banner file on a real
+        # window — selecting a pack row shows its banner in the strip.
+        # The cache is primed first, so the strip displays at once
+        # (a hit); the off-thread decode path is exercised headlessly
+        # in BannerStripTests.
+        if app.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError:
+            self.skipTest("No display available for Tk")
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                application = self._make_app(root, directory)
+                songs_root = Path(directory) / "Songs"
+                pack_dir = songs_root / "Alpha"
+                pack_dir.mkdir(parents=True)
+                (pack_dir / "Pack.ini").write_text(
+                    "[Group]\nVersion=2\n", encoding="utf-8")
+                banner = pack_dir / "banner.png"
+                from PIL import Image as _Image
+                _Image.new("RGB", (100, 50), (200, 30, 30)).save(
+                    banner, format="PNG")
+                rows = [{"Pack": "Alpha", "Title": "Song A",
+                         "Subtitle": "", "Course path":
+                             str(pack_dir / "Song A" / "song.sm"),
+                         "Difficulty": "Challenge",
+                         "Type": "dance-single",
+                         "Chart": "Single Challenge"}]
+                application._filter.set_rows(rows)
+                application._pack_data = app.library_packs.read_pack_data(
+                    {"Alpha"}, [songs_root])
+                application.show_tree_view.set(True)
+                application._switch_view()
+                # _switch_view re-reads the pack data from the app's
+                # cache dir (which holds no pack), so restore the real
+                # mapping and refresh the tree directly.
+                application._pack_data = app.library_packs.read_pack_data(
+                    {"Alpha"}, [songs_root])
+                application._tree.refresh_tree()
+                root.update()
+                application._image_cache.get(
+                    banner, application._tree.strip._box)
+                series = application._tree.tree.get_children("")[0]
+                pack = application._tree.tree.get_children(series)[0]
+                application._tree.tree.focus(pack)
+                application._tree.tree.selection_set(pack)
+                application._tree._on_select()
+                root.update()
+                self.assertIsNotNone(application._tree.strip._image)
+                self.assertEqual(application._tree.strip.title, "Alpha")
+        finally:
+            root.destroy()
+
+
 class LiveSelectAllTests(unittest.TestCase):
     """Ctrl+A in the results table in a real window (issue #36): the key
     event on the focused tree selects every displayed row, and the
