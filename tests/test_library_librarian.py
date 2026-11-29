@@ -62,6 +62,7 @@ class CourseGeometryAppTests(unittest.TestCase):
         instance.settings_path = Path(directory) / "settings.json"
         instance.cache_var = Mock(get=Mock(return_value="/cache"))
         instance.stats_var = Mock(get=Mock(return_value="/stats.xml"))
+        instance.install_songs_var = Mock(get=Mock(return_value=""))
         instance.column_visibility = {col: Mock(get=Mock(return_value=True)) for col in app.HEADERS}
         instance._table = _mock_table()
         instance.show_distribution_panel = Mock(get=Mock(return_value=False))
@@ -223,6 +224,7 @@ class AdvancedSearchGeometryAppTests(unittest.TestCase):
         instance.settings_path = Path(directory) / "settings.json"
         instance.cache_var = Mock(get=Mock(return_value="/cache"))
         instance.stats_var = Mock(get=Mock(return_value="/stats.xml"))
+        instance.install_songs_var = Mock(get=Mock(return_value=""))
         instance.column_visibility = {col: Mock(get=Mock(return_value=True)) for col in app.HEADERS}
         instance._table = _mock_table()
         instance.show_distribution_panel = Mock(get=Mock(return_value=False))
@@ -319,6 +321,8 @@ class LibrarySnapshotTests(unittest.TestCase):
         instance.cache_var.get.return_value = str(cache_dir)
         instance.stats_var = Mock()
         instance.stats_var.get.return_value = str(stats_file)
+        instance.install_songs_var = Mock()
+        instance.install_songs_var.get.return_value = ""
         instance.pack_var = Mock()
         instance.pack_var.get.return_value = "All packs"
         instance.type_var = Mock()
@@ -517,6 +521,7 @@ class FilterPersistenceTests(unittest.TestCase):
         instance.settings_path = settings_path
         instance.cache_var = Mock(get=Mock(return_value="cache"))
         instance.stats_var = Mock(get=Mock(return_value="stats"))
+        instance.install_songs_var = Mock(get=Mock(return_value=""))
         instance.search_var = _ValueVar("distinctive-search-text")
         instance.column_visibility = {column: Mock(get=Mock(return_value=True)) for column in app.HEADERS}
         instance._table = _mock_table()
@@ -1757,6 +1762,7 @@ class PerformanceAndExportTests(unittest.TestCase):
             instance.settings_path = settings_path
             instance.cache_var = Mock(get=Mock(return_value="/cache"))
             instance.stats_var = Mock(get=Mock(return_value="/stats.xml"))
+            instance.install_songs_var = Mock(get=Mock(return_value=""))
             instance.column_visibility = {col: Mock(get=Mock(return_value=True)) for col in app.HEADERS}
             instance._table = _mock_table()
             instance.show_distribution_panel = Mock(get=Mock(return_value=False))
@@ -1804,6 +1810,7 @@ class PerformanceAndExportTests(unittest.TestCase):
             instance.settings_path = settings_path
             instance.cache_var = Mock(get=Mock(return_value="/cache"))
             instance.stats_var = Mock(get=Mock(return_value="/stats.xml"))
+            instance.install_songs_var = Mock(get=Mock(return_value=""))
             instance.column_visibility = {col: Mock(get=Mock(return_value=True)) for col in app.HEADERS}
             instance._table = _mock_table()
             instance.show_distribution_panel = Mock(get=Mock(return_value=False))
@@ -1837,6 +1844,7 @@ class PerformanceAndExportTests(unittest.TestCase):
             instance.settings_path = settings_path
             instance.cache_var = Mock(get=Mock(return_value="/cache"))
             instance.stats_var = Mock(get=Mock(return_value="/stats.xml"))
+            instance.install_songs_var = Mock(get=Mock(return_value=""))
             instance.column_visibility = {col: Mock(get=Mock(return_value=True)) for col in app.HEADERS}
             instance._table = _mock_table()
             instance.show_distribution_panel = Mock(get=Mock(return_value=False))
@@ -2487,6 +2495,7 @@ class MainWindowExitSaveTests(unittest.TestCase):
         instance.settings_path = Path(directory) / "settings.json"
         instance.cache_var = Mock(get=Mock(return_value="/cache"))
         instance.stats_var = Mock(get=Mock(return_value="/stats.xml"))
+        instance.install_songs_var = Mock(get=Mock(return_value=""))
         instance.column_visibility = {col: Mock(get=Mock(return_value=True)) for col in app.HEADERS}
         instance._table = _mock_table()
         instance.show_distribution_panel = Mock(get=Mock(return_value=False))
@@ -2783,6 +2792,8 @@ class OpenSongPageTests(unittest.TestCase):
         instance._filter.library_rows.return_value = rows
         instance.cache_var = Mock()
         instance.cache_var.get.return_value = cache_dir
+        instance.install_songs_var = Mock()
+        instance.install_songs_var.get.return_value = ""
         instance.song_page = Mock()
         return instance
 
@@ -2883,6 +2894,74 @@ class OpenSongPageTests(unittest.TestCase):
                 builder.return_value = Mock()
                 instance._open_song_page(opened)
             roots.assert_called_once_with(Path(cache_dir), None)
+
+    def test_open_song_page_persists_a_discovered_install_songs_dir(self):
+        """A successful discovery is persisted (Proposal 0025, D6):
+        the row fills in and the probes stop re-running."""
+        opened = {"Title": "One", "Artist": "A", "Pack": "P",
+                  "Course path": "P/One", "Music": "song.ogg",
+                  "SongMusic": "song.ogg",
+                  "Banner": "", "Background": "", "Jacket": "", "CDTitle": "",
+                  "SampleStart": 64.58, "SampleLength": 15.0, "Time": 93.987999}
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = str(Path(tmp) / "Cache" / "Songs")
+            install_songs = Path(tmp) / "install" / "Songs"
+            instance = self._instance([opened], cache_dir)
+            instance._save_settings = Mock()
+            with patch.object(
+                    app, "find_install_songs_dir",
+                    return_value=install_songs), \
+                    patch.object(app, "song_roots", return_value=[]), \
+                    patch.object(app, "build_song_media") as builder:
+                builder.return_value = Mock()
+                instance._open_song_page(opened)
+            instance.install_songs_var.set.assert_called_once_with(
+                str(install_songs))
+            instance._save_settings.assert_called_once_with()
+
+    def test_open_song_page_does_not_persist_when_nothing_is_found(self):
+        """Nothing found stays blank: no var write, no save."""
+        opened = {"Title": "One", "Artist": "A", "Pack": "P",
+                  "Course path": "P/One", "Music": "song.ogg",
+                  "SongMusic": "song.ogg",
+                  "Banner": "", "Background": "", "Jacket": "", "CDTitle": "",
+                  "SampleStart": 64.58, "SampleLength": 15.0, "Time": 93.987999}
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = str(Path(tmp) / "Cache" / "Songs")
+            instance = self._instance([opened], cache_dir)
+            instance._save_settings = Mock()
+            with patch.object(
+                    app, "find_install_songs_dir",
+                    return_value=None), \
+                    patch.object(app, "song_roots", return_value=[]), \
+                    patch.object(app, "build_song_media") as builder:
+                builder.return_value = Mock()
+                instance._open_song_page(opened)
+            instance.install_songs_var.set.assert_not_called()
+            instance._save_settings.assert_not_called()
+
+    def test_open_song_page_does_not_repersist_a_saved_install_songs_dir(self):
+        """A setting that is already set is not written again."""
+        opened = {"Title": "One", "Artist": "A", "Pack": "P",
+                  "Course path": "P/One", "Music": "song.ogg",
+                  "SongMusic": "song.ogg",
+                  "Banner": "", "Background": "", "Jacket": "", "CDTitle": "",
+                  "SampleStart": 64.58, "SampleLength": 15.0, "Time": 93.987999}
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = str(Path(tmp) / "Cache" / "Songs")
+            install_songs = str(Path(tmp) / "install" / "Songs")
+            instance = self._instance([opened], cache_dir)
+            instance.install_songs_var.get.return_value = install_songs
+            instance._save_settings = Mock()
+            with patch.object(
+                    app, "find_install_songs_dir",
+                    return_value=Path(install_songs)), \
+                    patch.object(app, "song_roots", return_value=[]), \
+                    patch.object(app, "build_song_media") as builder:
+                builder.return_value = Mock()
+                instance._open_song_page(opened)
+            instance.install_songs_var.set.assert_not_called()
+            instance._save_settings.assert_not_called()
 
 
 class PlayPreviewShellTests(unittest.TestCase):

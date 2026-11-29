@@ -224,6 +224,112 @@ class FindInstallSongsDirTests(unittest.TestCase):
                 media.find_install_songs_dir(None, common_roots=[]),
                 valid / "Songs")
 
+    def test_stale_hklm_uninstall_entry_does_not_shadow_valid_hkcu_uninstall_entry(self):
+        stale = self.base / "stale-install"
+        stale.mkdir()
+        valid = self._install("valid-install")
+        fake_winreg = SimpleNamespace(
+            HKEY_LOCAL_MACHINE=1, HKEY_CURRENT_USER=2, HKEY_CLASSES_ROOT=3)
+        values = {
+            (1, media._UNINSTALL_REGISTRY_KEY, "DisplayIcon"):
+                str(stale / "uninstall.exe"),
+            (2, media._UNINSTALL_REGISTRY_KEY, "DisplayIcon"):
+                str(valid / "uninstall.exe"),
+        }
+
+        def _fake_registry(hive, key_path, value_name):
+            return values.get((hive, key_path, value_name))
+
+        with mock.patch.object(media, "winreg", fake_winreg), \
+                mock.patch.object(media, "_registry_value",
+                                  side_effect=_fake_registry):
+            self.assertEqual(
+                media.find_install_songs_dir(None, common_roots=[]),
+                valid / "Songs")
+
+    def test_hklm_vendor_key_wins_over_hkcu(self):
+        first = self._install("hklm-install")
+        second = self._install("hkcu-install")
+        fake_winreg = SimpleNamespace(
+            HKEY_LOCAL_MACHINE=1, HKEY_CURRENT_USER=2, HKEY_CLASSES_ROOT=3)
+        values = {
+            (1, media._INSTALL_REGISTRY_KEY, ""): str(first),
+            (2, media._INSTALL_REGISTRY_KEY, ""): str(second),
+        }
+
+        def _fake_registry(hive, key_path, value_name):
+            return values.get((hive, key_path, value_name))
+
+        with mock.patch.object(media, "winreg", fake_winreg), \
+                mock.patch.object(media, "_registry_value",
+                                  side_effect=_fake_registry):
+            self.assertEqual(
+                media.find_install_songs_dir(None, common_roots=[]),
+                first / "Songs")
+
+    def test_uninstall_entry_found_by_display_icon_alone(self):
+        valid = self._install("valid-install")
+        fake_winreg = SimpleNamespace(
+            HKEY_LOCAL_MACHINE=1, HKEY_CURRENT_USER=2, HKEY_CLASSES_ROOT=3)
+        values = {
+            (1, media._UNINSTALL_REGISTRY_KEY, "DisplayIcon"):
+                str(valid / "uninstall.exe"),
+        }
+
+        def _fake_registry(hive, key_path, value_name):
+            return values.get((hive, key_path, value_name))
+
+        with mock.patch.object(media, "winreg", fake_winreg), \
+                mock.patch.object(media, "_registry_value",
+                                  side_effect=_fake_registry):
+            self.assertEqual(
+                media.find_install_songs_dir(None, common_roots=[]),
+                valid / "Songs")
+
+    def test_uninstall_entry_found_by_uninstall_string_alone(self):
+        valid = self._install("valid-install")
+        fake_winreg = SimpleNamespace(
+            HKEY_LOCAL_MACHINE=1, HKEY_CURRENT_USER=2, HKEY_CLASSES_ROOT=3)
+        values = {
+            (1, media._UNINSTALL_REGISTRY_KEY, "UninstallString"):
+                str(valid / "uninstall.exe"),
+        }
+
+        def _fake_registry(hive, key_path, value_name):
+            return values.get((hive, key_path, value_name))
+
+        with mock.patch.object(media, "winreg", fake_winreg), \
+                mock.patch.object(media, "_registry_value",
+                                  side_effect=_fake_registry):
+            self.assertEqual(
+                media.find_install_songs_dir(None, common_roots=[]),
+                valid / "Songs")
+
+    def test_saved_setting_exe_path_gives_its_songs_folder(self):
+        root = self._install("install")
+        exe = root / "Program" / "ITGmania.exe"
+        exe.parent.mkdir(parents=True)
+        exe.write_text("fake exe")
+        self.assertEqual(
+            media.find_install_songs_dir(str(exe), common_roots=[]),
+            root / "Songs")
+
+    def test_saved_setting_exe_without_a_songs_folder_falls_through(self):
+        root = self.base / "bare-install"
+        exe = root / "Program" / "ITGmania.exe"
+        exe.parent.mkdir(parents=True)
+        exe.write_text("fake exe")
+        self.assertIsNone(
+            media.find_install_songs_dir(str(exe), common_roots=[]))
+
+    def test_saved_setting_non_exe_file_does_not_derive_a_songs_folder(self):
+        songs = self.base / "Songs"
+        songs.mkdir()
+        other = self.base / "notes.txt"
+        other.write_text("not an exe")
+        self.assertIsNone(
+            media.find_install_songs_dir(str(other), common_roots=[]))
+
     def test_smzip_root_tried_after_registry(self):
         root = self._install("smzip-install")
         with mock.patch.object(
@@ -255,6 +361,120 @@ class FindInstallSongsDirTests(unittest.TestCase):
         self.assertIsNone(media._install_root_from_registry())
         self.assertIsNone(media._install_root_from_smzip())
         self.assertEqual(media._common_install_roots(), [])
+
+
+class _FakeRegistryKey:
+    """A fake winreg key handle: the values OpenKey returned."""
+
+    def __init__(self, values):
+        self.values = values
+
+
+class _FakeWinregViews:
+    """A fake winreg whose keys live in one registry view only.
+
+    OpenKey dispatches on the view flags in the access mask, the way
+    the real registry does: a key written by the 32-bit installer is
+    visible only with KEY_WOW64_32KEY, not with KEY_WOW64_64KEY.
+    """
+
+    HKEY_LOCAL_MACHINE = 1
+    HKEY_CURRENT_USER = 2
+    HKEY_CLASSES_ROOT = 3
+    KEY_READ = 0x20019
+    KEY_WOW64_64KEY = 0x0100
+    KEY_WOW64_32KEY = 0x0200
+
+    def __init__(self, values):
+        # values: {(key_path, view): {value_name: value}}
+        self._values = values
+
+    def OpenKey(self, hive, key_path, reserved=0, access=0):
+        view = access & (self.KEY_WOW64_64KEY | self.KEY_WOW64_32KEY)
+        entry = self._values.get((key_path, view))
+        if entry is None:
+            raise OSError("no such key")
+        return _FakeRegistryKey(entry)
+
+    def QueryValueEx(self, key, value_name):
+        if value_name not in key.values:
+            raise OSError("no such value")
+        return key.values[value_name], 1
+
+    def CloseKey(self, key):
+        return None
+
+
+class RegistryValueTests(unittest.TestCase):
+    """_registry_value tries both registry views (PR #296, Rev 2).
+
+    The installer is a 32-bit NSIS build with no SetRegView, so on a
+    clean machine the vendor key lands only in WOW6432Node; a reader
+    that checks only the 64-bit view misses it.
+    """
+
+    def test_value_only_in_32bit_view_is_found(self):
+        fake = _FakeWinregViews({
+            (media._INSTALL_REGISTRY_KEY,
+             _FakeWinregViews.KEY_WOW64_32KEY):
+                {"": r"C:\Games\ITGmania"},
+        })
+        with mock.patch.object(media, "winreg", fake):
+            self.assertEqual(
+                media._registry_value(
+                    _FakeWinregViews.HKEY_LOCAL_MACHINE,
+                    media._INSTALL_REGISTRY_KEY, ""),
+                r"C:\Games\ITGmania")
+
+    def test_64bit_view_wins_when_both_have_a_value(self):
+        fake = _FakeWinregViews({
+            (media._INSTALL_REGISTRY_KEY,
+             _FakeWinregViews.KEY_WOW64_64KEY):
+                {"": r"C:\Games\ITGmania64"},
+            (media._INSTALL_REGISTRY_KEY,
+             _FakeWinregViews.KEY_WOW64_32KEY):
+                {"": r"C:\Games\ITGmania32"},
+        })
+        with mock.patch.object(media, "winreg", fake):
+            self.assertEqual(
+                media._registry_value(
+                    _FakeWinregViews.HKEY_LOCAL_MACHINE,
+                    media._INSTALL_REGISTRY_KEY, ""),
+                r"C:\Games\ITGmania64")
+
+    def test_missing_key_returns_none(self):
+        with mock.patch.object(media, "winreg", _FakeWinregViews({})):
+            self.assertIsNone(
+                media._registry_value(
+                    _FakeWinregViews.HKEY_LOCAL_MACHINE,
+                    media._INSTALL_REGISTRY_KEY, ""))
+
+
+class InstallSongsDirForExeTests(unittest.TestCase):
+    """install_songs_dir_for_exe (Proposal 0025, D6)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+
+    def test_exe_under_program_gives_sibling_songs(self):
+        root = self.base / "install"
+        (root / "Songs").mkdir(parents=True)
+        exe = root / "Program" / "ITGmania.exe"
+        exe.parent.mkdir(parents=True)
+        self.assertEqual(
+            media.install_songs_dir_for_exe(str(exe)), root / "Songs")
+
+    def test_exe_without_a_songs_folder_returns_none(self):
+        root = self.base / "bare-install"
+        exe = root / "Program" / "ITGmania.exe"
+        exe.parent.mkdir(parents=True)
+        self.assertIsNone(media.install_songs_dir_for_exe(str(exe)))
+
+    def test_unparseable_exe_returns_none(self):
+        self.assertIsNone(media.install_songs_dir_for_exe(""))
+        self.assertIsNone(media.install_songs_dir_for_exe(None))
 
 
 class ExePathTests(unittest.TestCase):
@@ -328,6 +548,20 @@ class StaticIniTests(unittest.TestCase):
             f"AdditionalSongFoldersWritable={prefs_extra}\n")
         self._write_static(
             "[Other]\n"
+            f"AdditionalSongFoldersWritable={static_extra}\n")
+        roots = media.song_roots(self.cache_dir, self.install)
+        self.assertEqual(roots[0], prefs_extra)
+        self.assertNotIn(static_extra, roots)
+
+    def test_static_ini_section_name_is_not_trimmed(self):
+        # The engine reads the section name untrimmed (IniFile.cpp),
+        # so "[ Options ]" is a different section from "[Options]".
+        prefs_extra = self.base / "prefs-extra"
+        static_extra = self.base / "static-extra"
+        self._write_prefs(
+            f"AdditionalSongFoldersWritable={prefs_extra}\n")
+        self._write_static(
+            "[ Options ]\n"
             f"AdditionalSongFoldersWritable={static_extra}\n")
         roots = media.song_roots(self.cache_dir, self.install)
         self.assertEqual(roots[0], prefs_extra)

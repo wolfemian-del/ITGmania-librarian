@@ -141,8 +141,10 @@ class PathsChangedTests(unittest.TestCase):
 
 class ChooseInstallSongsTests(unittest.TestCase):
     """choose_install_songs (Proposal 0025, D6): the stored value is
-    always a Songs folder — picking the install root stores
-    <root>/Songs — and cancelling changes nothing."""
+    always a Songs folder — picking the exe stores <install>/Songs,
+    picking the install root stores its Songs folder, picking a Songs
+    folder stores it — and a pick that is neither gets a note instead
+    of being stored; cancelling changes nothing."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -154,6 +156,7 @@ class ChooseInstallSongsTests(unittest.TestCase):
         dialog = object.__new__(DataPathsDialog)
         dialog.install_songs_var = Mock()
         dialog.save_settings = Mock()
+        dialog.set_note = Mock()
         return dialog
 
     def test_picking_a_songs_folder_stores_it(self):
@@ -162,10 +165,12 @@ class ChooseInstallSongsTests(unittest.TestCase):
         dialog = self.make_dialog()
         with mock.patch(
                 "itgmania_library.data_paths_dialog.filedialog") as fd:
+            fd.askopenfilename.return_value = ""
             fd.askdirectory.return_value = str(songs)
             dialog.choose_install_songs()
         dialog.install_songs_var.set.assert_called_once_with(str(songs))
         dialog.save_settings.assert_called_once_with()
+        dialog.set_note.assert_not_called()
 
     def test_picking_an_install_root_stores_its_songs_folder(self):
         root = self.base / "install"
@@ -173,20 +178,71 @@ class ChooseInstallSongsTests(unittest.TestCase):
         dialog = self.make_dialog()
         with mock.patch(
                 "itgmania_library.data_paths_dialog.filedialog") as fd:
+            fd.askopenfilename.return_value = ""
             fd.askdirectory.return_value = str(root)
             dialog.choose_install_songs()
         dialog.install_songs_var.set.assert_called_once_with(
             str(root / "Songs"))
         dialog.save_settings.assert_called_once_with()
+        dialog.set_note.assert_not_called()
+
+    def test_picking_the_exe_stores_its_songs_folder(self):
+        root = self.base / "install"
+        (root / "Songs").mkdir(parents=True)
+        exe = root / "Program" / "ITGmania.exe"
+        exe.parent.mkdir(parents=True)
+        exe.write_text("fake exe")
+        dialog = self.make_dialog()
+        with mock.patch(
+                "itgmania_library.data_paths_dialog.filedialog") as fd:
+            fd.askopenfilename.return_value = str(exe)
+            dialog.choose_install_songs()
+        dialog.install_songs_var.set.assert_called_once_with(
+            str(root / "Songs"))
+        dialog.save_settings.assert_called_once_with()
+        fd.askdirectory.assert_not_called()
+        dialog.set_note.assert_not_called()
+
+    def test_picking_an_exe_without_a_songs_folder_shows_a_note(self):
+        root = self.base / "bare-install"
+        exe = root / "Program" / "ITGmania.exe"
+        exe.parent.mkdir(parents=True)
+        exe.write_text("fake exe")
+        dialog = self.make_dialog()
+        with mock.patch(
+                "itgmania_library.data_paths_dialog.filedialog") as fd:
+            fd.askopenfilename.return_value = str(exe)
+            dialog.choose_install_songs()
+        dialog.set_note.assert_called_once_with(
+            DataPathsDialog._INSTALL_SONGS_INVALID_EXE_NOTE)
+        dialog.install_songs_var.set.assert_not_called()
+        dialog.save_settings.assert_not_called()
+        fd.askdirectory.assert_not_called()
+
+    def test_picking_a_folder_that_is_neither_shows_a_note(self):
+        bare = self.base / "bare"
+        bare.mkdir()
+        dialog = self.make_dialog()
+        with mock.patch(
+                "itgmania_library.data_paths_dialog.filedialog") as fd:
+            fd.askopenfilename.return_value = ""
+            fd.askdirectory.return_value = str(bare)
+            dialog.choose_install_songs()
+        dialog.set_note.assert_called_once_with(
+            DataPathsDialog._INSTALL_SONGS_INVALID_FOLDER_NOTE)
+        dialog.install_songs_var.set.assert_not_called()
+        dialog.save_settings.assert_not_called()
 
     def test_cancelling_changes_nothing(self):
         dialog = self.make_dialog()
         with mock.patch(
                 "itgmania_library.data_paths_dialog.filedialog") as fd:
+            fd.askopenfilename.return_value = ""
             fd.askdirectory.return_value = ""
             dialog.choose_install_songs()
         dialog.install_songs_var.set.assert_not_called()
         dialog.save_settings.assert_not_called()
+        dialog.set_note.assert_not_called()
 
 
 if __name__ == "__main__":

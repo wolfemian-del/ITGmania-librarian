@@ -829,15 +829,10 @@ class LibraryApp:
     def _install_songs_dir_value(self):
         """The install Songs folder to persist (Proposal 0025, D6).
 
-        The dialog's variable when the app built one; the saved setting
-        when a bare instance has none (tests build LibraryApp without
-        _init_variables, so the var may not exist).
+        The dialog's variable, which _init_variables seeds from the
+        saved setting; tests build the variable directly.
         """
-        var = getattr(self, "install_songs_var", None)
-        if var is not None:
-            return var.get()
-        return getattr(self, "saved_settings", {}).get(
-            "install_songs_dir", "")
+        return self.install_songs_var.get()
 
     def _save_settings(self, _event=None):
         if self._table is None:
@@ -921,9 +916,15 @@ class LibraryApp:
         # The install root, for the Static.ini override and the
         # lowest-priority install Songs root (Proposal 0025, D6/D7):
         # the discovered Songs folder's parent. Empty when the install
-        # cannot be found, which leaves song_roots as it was.
-        songs_dir = find_install_songs_dir(
-            self._install_songs_dir_value().strip() or None)
+        # cannot be found, which leaves song_roots as it was. A
+        # successful discovery is persisted into the setting, so the
+        # row fills in and the probes stop re-running on every
+        # song-page open; nothing found stays blank (D6).
+        saved = self._install_songs_dir_value().strip()
+        songs_dir = find_install_songs_dir(saved or None)
+        if not saved and songs_dir is not None:
+            self.install_songs_var.set(str(songs_dir))
+            self._save_settings()
         install_root = Path(songs_dir).parent if songs_dir else None
         media = build_song_media(
             course_path, song_roots(cache_path, install_root), rows)

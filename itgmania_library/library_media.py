@@ -40,6 +40,7 @@ __all__ = [
     "build_song_media",
     "charts_for_song",
     "find_install_songs_dir",
+    "install_songs_dir_for_exe",
     "normalize_sample_window",
     "open_song_folder",
     "player_available",
@@ -133,7 +134,10 @@ def _read_static_ini(install_root):
         if not stripped or stripped.startswith((";", "#", "//", "--")):
             continue
         if stripped.startswith("[") and stripped.endswith("]"):
-            in_options = stripped[1:-1].strip() == "Options"
+            # The engine reads the section name untrimmed (IniFile.cpp,
+            # case '[': line.substr(1, size-2)), so "[ Options ]" is a
+            # different section from "[Options]" and is not read here.
+            in_options = stripped[1:-1] == "Options"
             continue
         if not in_options or "=" not in stripped:
             continue
@@ -143,20 +147,31 @@ def _read_static_ini(install_root):
 
 
 def _registry_value(hive, key_path, value_name):
-    """A registry value as a string, or None when it cannot be read."""
+    """A registry value as a string, or None when it cannot be read.
+
+    Both registry views are tried, 64-bit then 32-bit: the installer
+    is a 32-bit NSIS build with no SetRegView, so on a clean machine
+    the vendor key lands only in WOW6432Node, which a 64-bit reader
+    misses with the default flags (Proposal 0025, D6; Claude's
+    finding 1 on PR #296).
+    """
     if winreg is None:
         return None
-    try:
-        key = winreg.OpenKey(hive, key_path)
-    except OSError:
-        return None
-    try:
-        value, _kind = winreg.QueryValueEx(key, value_name)
-    except OSError:
-        return None
-    finally:
-        winreg.CloseKey(key)
-    return value if isinstance(value, str) else None
+    for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+        try:
+            key = winreg.OpenKey(hive, key_path, 0,
+                                 winreg.KEY_READ | view)
+        except OSError:
+            continue
+        try:
+            value, _kind = winreg.QueryValueEx(key, value_name)
+        except OSError:
+            continue
+        finally:
+            winreg.CloseKey(key)
+        if isinstance(value, str):
+            return value
+    return None
 
 
 def _exe_path_from_command(command):
@@ -202,6 +217,22 @@ def _install_root_from_exe_path(exe_path):
     if path.parent.name == "Program":
         return path.parent.parent
     return path.parent
+
+
+def install_songs_dir_for_exe(exe_path):
+    """The Songs folder for an ITGmania.exe path, or None.
+
+    The game installs its exe under <install>/Program/, so the root
+    is the parent of Program and the Songs folder its child; an exe
+    elsewhere gives its own parent's Songs folder. Returns None when
+    the path cannot be parsed as an exe or its Songs folder does not
+    exist on disk (Proposal 0025, D6: the picker accepts the exe).
+    """
+    root = _install_root_from_exe_path(exe_path)
+    if root is None:
+        return None
+    candidate = Path(root) / "Songs"
+    return candidate if candidate.is_dir() else None
 
 
 def _install_root_from_registry():
@@ -264,8 +295,10 @@ def find_install_songs_dir(saved_setting=None, common_roots=None):
     Discovery order (Proposal 0025, D6): the saved install_songs_dir
     setting first, then the Windows registry, then the .smzip file
     association, then common install paths. Every candidate is accepted
-    only if its Songs folder exists on disk. The file-dialog fallback
-    is a UI step, not part of this function. The common_roots argument
+    only if its Songs folder exists on disk. The saved setting may be
+    a Songs folder or an exe path (Program/ITGmania.exe, D6); an exe
+    gives the Songs folder beside it. The file-dialog fallback is a
+    UI step, not part of this function. The common_roots argument
     exists so tests can supply fake roots; it defaults to the real
     common install paths.
     """
@@ -273,6 +306,13 @@ def find_install_songs_dir(saved_setting=None, common_roots=None):
         candidate = Path(saved_setting)
         if candidate.is_dir():
             return candidate
+        # An exe path (the picker accepts Program/ITGmania.exe, D6):
+        # the Songs folder beside it. A bad saved setting of either
+        # kind falls through to discovery, as before.
+        if candidate.suffix.lower() == ".exe":
+            songs = install_songs_dir_for_exe(saved_setting)
+            if songs is not None:
+                return songs
     for root in (_install_root_from_registry(), _install_root_from_smzip()):
         if root is None:
             continue

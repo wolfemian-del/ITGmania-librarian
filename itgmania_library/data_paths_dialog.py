@@ -17,6 +17,7 @@ except ImportError:
 
 from itgmania_library import theme
 from itgmania_library.library_geometry import scale_pixels
+from itgmania_library.library_media import install_songs_dir_for_exe
 from itgmania_library.library_sources import invalid_paths_note
 from itgmania_library.window_placement import WindowPlacement
 
@@ -52,6 +53,11 @@ class DataPathsDialog:
                              "point the app at them again and it will remember.")
     _DATA_PATHS_DIFFER_NOTE = ("These paths differ from the library on screen — "
                                "Load / refresh to rebuild it.")
+    _INSTALL_SONGS_INVALID_EXE_NOTE = ("That exe has no Songs folder beside it — "
+                                       "pick the ITGmania.exe in your install's Program folder, "
+                                       "or a Songs folder.")
+    _INSTALL_SONGS_INVALID_FOLDER_NOTE = ("That folder holds no Songs folder and is not one — "
+                                          "pick the ITGmania install folder, or a Songs folder.")
 
     def __init__(self, parent, cache_var, stats_var, install_songs_var,
                  load_callback, save_settings, button_factory,
@@ -219,16 +225,39 @@ class DataPathsDialog:
     def choose_install_songs(self):
         """Pick the install Songs folder, or the install root above it.
 
-        The stored value is always a Songs folder: picking the install
-        root (which holds a Songs subfolder) stores <root>/Songs.
-        Leaving the row empty means "discover it" (Proposal 0025, D6).
+        D6: the picker accepts Program/ITGmania.exe or a Songs folder.
+        The file dialog comes first; cancelling it offers the folder
+        dialog instead. The stored value is always a Songs folder:
+        picking the exe stores <install>/Songs, picking the install
+        root stores its Songs folder, picking a Songs folder stores
+        it directly. A pick that is neither gets a note instead of
+        being stored. Leaving the row empty means "discover it" (D6).
         """
+        exe = filedialog.askopenfilename(
+            title="Select ITGmania.exe (Cancel to pick a folder instead)",
+            filetypes=[("ITGmania.exe", "ITGmania.exe"),
+                       ("Executable files", "*.exe"),
+                       ("All files", "*.*")])
+        if exe:
+            songs = install_songs_dir_for_exe(exe)
+            if songs is not None:
+                self.install_songs_var.set(str(songs))
+                self.save_settings()
+            else:
+                self.set_note(self._INSTALL_SONGS_INVALID_EXE_NOTE)
+            return
         path = filedialog.askdirectory(title="Select the install Songs folder")
         if not path:
             return
         picked = Path(path)
         songs = picked / "Songs"
-        self.install_songs_var.set(str(songs) if songs.is_dir() else path)
+        if songs.is_dir():
+            self.install_songs_var.set(str(songs))
+        elif picked.name == "Songs" and picked.is_dir():
+            self.install_songs_var.set(path)
+        else:
+            self.set_note(self._INSTALL_SONGS_INVALID_FOLDER_NOTE)
+            return
         self.save_settings()
 
     def _path_row(self, parent, label, variable, command):
