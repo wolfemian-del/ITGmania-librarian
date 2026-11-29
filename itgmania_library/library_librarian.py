@@ -722,8 +722,14 @@ class LibraryApp:
                     command=lambda col=column: self._table.column_visibility_changed(col),
                 )
             columns_menu.add_cascade(label=group, menu=group_menu)
+        # The reset lives here, with the column controls, not in the
+        # View menu beside Clear sort (issue #293): "column layout"
+        # reads as if it included the sort, and the two do disjoint
+        # things. A separator sets it apart from the group toggles.
+        columns_menu.add_separator()
+        columns_menu.add_command(label="Reset column layout",
+                                 command=self._table.reset_column_layout)
         view_menu.add_cascade(label="Columns", menu=columns_menu)
-        view_menu.add_command(label="Reset column layout", command=self._table.reset_column_layout)
         view_menu.add_command(label="Clear sort", command=self._table.clear_sort)
         view_menu.add_separator()
         view_menu.add_checkbutton(
