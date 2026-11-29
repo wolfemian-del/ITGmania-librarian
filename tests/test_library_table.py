@@ -861,6 +861,7 @@ class RebindingHazardTests(unittest.TestCase):
         instance.settings_path = settings_path
         instance.cache_var = Mock(get=Mock(return_value="/cache"))
         instance.stats_var = Mock(get=Mock(return_value="/stats.xml"))
+        instance.install_songs_var = Mock(get=Mock(return_value=""))
         instance.column_visibility = {
             col: Mock(get=Mock(return_value=True)) for col in app.HEADERS}
         instance.show_distribution_panel = Mock(

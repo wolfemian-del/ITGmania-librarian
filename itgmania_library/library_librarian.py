@@ -53,6 +53,7 @@ from itgmania_library.library_media import (
     SongPreviewPlayer,
     build_song_media,
     charts_for_song,
+    find_install_songs_dir,
     open_song_folder,
     player_available,
     song_roots,
@@ -311,6 +312,11 @@ class LibraryApp:
             "cache_dir", str(default_cache) if default_cache is not None else ""))
         self.stats_var = tk.StringVar(value=self.saved_settings.get(
             "stats_file", str(default_stats) if default_stats.is_file() else ""))
+        # The install Songs folder (Proposal 0025, D6): empty means
+        # "not set, discover it", and discovery falls back to the
+        # registry, the .smzip association, and the common paths.
+        self.install_songs_var = tk.StringVar(value=self.saved_settings.get(
+            "install_songs_dir", ""))
         self.search_var = tk.StringVar()
         saved_pack = self.saved_settings.get("filter_pack")
         self.pack_var = tk.StringVar(value=saved_pack if isinstance(saved_pack, str) else "All packs")
@@ -410,6 +416,7 @@ class LibraryApp:
         #     reads self.table_frame, created after the panel.
         self._data_paths_dialog = DataPathsDialog(
             self.root, self.cache_var, self.stats_var,
+            getattr(self, "install_songs_var", None),
             load_callback=self.load_data,
             save_settings=self._save_settings,
             button_factory=self._button, entry_factory=self._entry,
@@ -819,6 +826,14 @@ class LibraryApp:
             return
         self.status.set(f"{current} {message}" if current else message)
 
+    def _install_songs_dir_value(self):
+        """The install Songs folder to persist (Proposal 0025, D6).
+
+        The dialog's variable, which _init_variables seeds from the
+        saved setting; tests build the variable directly.
+        """
+        return self.install_songs_var.get()
+
     def _save_settings(self, _event=None):
         if self._table is None:
             return
@@ -830,6 +845,7 @@ class LibraryApp:
         settings = {
             "cache_dir": self.cache_var.get(),
             "stats_file": self.stats_var.get(),
+            "install_songs_dir": self._install_songs_dir_value(),
             "column_order": layout["column_order"],
             "column_visibility": {column: variable.get() for column, variable in self.column_visibility.items()},
             "column_widths": layout["column_widths"],
@@ -897,7 +913,21 @@ class LibraryApp:
         cache_dir = self.cache_var.get().strip()
         cache_path = (Path(cache_dir) if cache_dir
                       else first_existing_directory(cache_dir_candidates()))
-        media = build_song_media(course_path, song_roots(cache_path), rows)
+        # The install root, for the Static.ini override and the
+        # lowest-priority install Songs root (Proposal 0025, D6/D7):
+        # the discovered Songs folder's parent. Empty when the install
+        # cannot be found, which leaves song_roots as it was. A
+        # successful discovery is persisted into the setting, so the
+        # row fills in and the probes stop re-running on every
+        # song-page open; nothing found stays blank (D6).
+        saved = self._install_songs_dir_value().strip()
+        songs_dir = find_install_songs_dir(saved or None)
+        if not saved and songs_dir is not None:
+            self.install_songs_var.set(str(songs_dir))
+            self._save_settings()
+        install_root = Path(songs_dir).parent if songs_dir else None
+        media = build_song_media(
+            course_path, song_roots(cache_path, install_root), rows)
         song = {
             "title": row.get("Title") or "",
             "artist": row.get("Artist") or "",

@@ -18,6 +18,10 @@
 
 - The main window now remembers where you left it: its size, position and maximized state are saved when you close the app and restored on the next open. The first time you open it, it starts centered in your work area instead of below the taskbar. (Proposal 0023.)
 
+### Pack and series view
+
+- The Data paths dialog has a new Install Songs row: point it at your ITGmania install folder (or a Songs folder, or `Program\ITGmania.exe`) and the song page finds banners and art in install-folder packs. Leave it blank and the app discovers the install folder itself, then remembers what it found. (Proposal 0025, PR #296.)
+
 ### Fixed
 
 - A Load that interrupts a score sync and then fails no longer leaves old scores on screen: the app now redraws the table from the current scores when the Load fails, without needing another sync. (PR #277.)
