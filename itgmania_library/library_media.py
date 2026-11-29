@@ -218,7 +218,7 @@ def _install_root_from_exe_path(exe_path):
     if not exe:
         return None
     path = PureWindowsPath(exe)
-    if path.parent.name == "Program":
+    if path.parent.name.casefold() == "program":
         root = path.parent.parent
     else:
         root = path.parent

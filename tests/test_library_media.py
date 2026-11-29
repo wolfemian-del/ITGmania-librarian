@@ -466,6 +466,17 @@ class InstallSongsDirForExeTests(unittest.TestCase):
         self.assertEqual(
             media.install_songs_dir_for_exe(str(exe)), root / "Songs")
 
+    def test_exe_under_lowercase_program_gives_sibling_songs(self):
+        # Windows folder names are case-insensitive, so a lowercase
+        # "program" folder is the same install layout (Greptile P2
+        # on PR #296, re-run).
+        root = self.base / "install"
+        (root / "Songs").mkdir(parents=True)
+        exe = root / "program" / "ITGmania.exe"
+        exe.parent.mkdir(parents=True)
+        self.assertEqual(
+            media.install_songs_dir_for_exe(str(exe)), root / "Songs")
+
     def test_exe_without_a_songs_folder_returns_none(self):
         root = self.base / "bare-install"
         exe = root / "Program" / "ITGmania.exe"
