@@ -1,4 +1,4 @@
-"""The Data paths dialog: the one place the two library paths are edited.
+"""The Data paths dialog: the one place the library paths are edited.
 
 Tk-side companion to the path helpers in library_sources.py. The component
 owns its dialog; everything it needs from the main window arrives through
@@ -28,6 +28,9 @@ class DataPathsDialog:
     cache_var:          the cache-path variable, shared with the app and
                         the loader; the dialog edits it, they read it
     stats_var:          the Stats.xml-path variable, shared the same way
+    install_songs_var:  the install Songs-folder variable, shared the
+                        same way; empty means "not set, discover it"
+                        (Proposal 0025, D6)
     load_callback:      a zero-argument callable, invoked when the user
                         presses Load (today's load_data)
     save_settings:      callable, invoked when a path is chosen
@@ -50,12 +53,13 @@ class DataPathsDialog:
     _DATA_PATHS_DIFFER_NOTE = ("These paths differ from the library on screen — "
                                "Load / refresh to rebuild it.")
 
-    def __init__(self, parent, cache_var, stats_var, load_callback,
-                 save_settings, button_factory, entry_factory, dpi_scale,
-                 paths_match_loaded):
+    def __init__(self, parent, cache_var, stats_var, install_songs_var,
+                 load_callback, save_settings, button_factory,
+                 entry_factory, dpi_scale, paths_match_loaded):
         self.parent = parent
         self.cache_var = cache_var
         self.stats_var = stats_var
+        self.install_songs_var = install_songs_var
         self.load_callback = load_callback
         self.save_settings = save_settings
         self.button_factory = button_factory
@@ -71,12 +75,12 @@ class DataPathsDialog:
         self._data_paths_popup_shown = False
 
     def open(self, note=None):
-        """Open the Data paths dialog — the one place the two paths are edited.
+        """Open the Data paths dialog — the one place the paths are edited.
 
         Modal: a local grab keeps the main window unusable until the dialog is
         dismissed (Cancel, the X button, or Escape), so the app never sits
         behind an unanswered first-run question. The dialog does not remember
-        its geometry: it is a fixed small form, sized for two path rows.
+        its geometry: it is a fixed small form, sized for three path rows.
         """
         if self._data_paths_window is not None and self._data_paths_window.winfo_exists():
             self._data_paths_window.lift()
@@ -86,7 +90,7 @@ class DataPathsDialog:
         self._data_paths_window = window
         window.title("Where is your library?")
         window.geometry(
-            WindowPlacement(self.parent, self.dpi_scale).geometry_for_open("560x260"))
+            WindowPlacement(self.parent, self.dpi_scale).geometry_for_open("560x300"))
         window.resizable(False, False)
         window.configure(bg=theme.BG_WINDOW)
         window.transient(self.parent)
@@ -108,6 +112,9 @@ class DataPathsDialog:
 
         cache_entry = self._path_row(form, "Cache / Songs", self.cache_var, self.choose_cache)
         stats_entry = self._path_row(form, "Player Stats.xml", self.stats_var, self.choose_stats)
+        # The install Songs folder is optional: empty means "discover it"
+        # (Proposal 0025, D6), and Load never requires it.
+        self._path_row(form, "Install Songs", self.install_songs_var, self.choose_install_songs)
 
         btn_row = tk.Frame(window, bg=theme.BG_WINDOW, padx=scale_pixels(18, self.dpi_scale))
         btn_row.pack(fill="x", pady=(scale_pixels(14, self.dpi_scale), scale_pixels(16, self.dpi_scale)))
@@ -208,6 +215,21 @@ class DataPathsDialog:
         if path:
             self.stats_var.set(path)
             self.save_settings()
+
+    def choose_install_songs(self):
+        """Pick the install Songs folder, or the install root above it.
+
+        The stored value is always a Songs folder: picking the install
+        root (which holds a Songs subfolder) stores <root>/Songs.
+        Leaving the row empty means "discover it" (Proposal 0025, D6).
+        """
+        path = filedialog.askdirectory(title="Select the install Songs folder")
+        if not path:
+            return
+        picked = Path(path)
+        songs = picked / "Songs"
+        self.install_songs_var.set(str(songs) if songs.is_dir() else path)
+        self.save_settings()
 
     def _path_row(self, parent, label, variable, command):
         row = tk.Frame(parent, bg=theme.BG_PANEL)

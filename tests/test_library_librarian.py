@@ -2839,6 +2839,51 @@ class OpenSongPageTests(unittest.TestCase):
         shown_media = instance.song_page.show.call_args.args[1]
         self.assertIs(instance._song_media, shown_media)
 
+    def test_open_song_page_passes_the_install_root_to_song_roots(self):
+        """The song page passes the install root (Proposal 0025, D7):
+        the discovered Songs folder's parent."""
+        opened = {"Title": "One", "Artist": "A", "Pack": "P",
+                  "Course path": "P/One", "Music": "song.ogg",
+                  "SongMusic": "song.ogg",
+                  "Banner": "", "Background": "", "Jacket": "", "CDTitle": "",
+                  "SampleStart": 64.58, "SampleLength": 15.0, "Time": 93.987999}
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = str(Path(tmp) / "Cache" / "Songs")
+            install_songs = str(Path(tmp) / "install" / "Songs")
+            instance = self._instance([opened], cache_dir)
+            instance.install_songs_var = Mock()
+            instance.install_songs_var.get.return_value = install_songs
+            with patch.object(
+                    app, "find_install_songs_dir",
+                    return_value=Path(install_songs)) as finder, \
+                    patch.object(app, "song_roots", return_value=[]) as roots, \
+                    patch.object(app, "build_song_media") as builder:
+                builder.return_value = Mock()
+                instance._open_song_page(opened)
+            finder.assert_called_once_with(install_songs)
+            roots.assert_called_once_with(
+                Path(cache_dir), Path(tmp) / "install")
+
+    def test_open_song_page_passes_none_when_no_install_is_found(self):
+        opened = {"Title": "One", "Artist": "A", "Pack": "P",
+                  "Course path": "P/One", "Music": "song.ogg",
+                  "SongMusic": "song.ogg",
+                  "Banner": "", "Background": "", "Jacket": "", "CDTitle": "",
+                  "SampleStart": 64.58, "SampleLength": 15.0, "Time": 93.987999}
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = str(Path(tmp) / "Cache" / "Songs")
+            instance = self._instance([opened], cache_dir)
+            instance.install_songs_var = Mock()
+            instance.install_songs_var.get.return_value = ""
+            with patch.object(
+                    app, "find_install_songs_dir",
+                    return_value=None), \
+                    patch.object(app, "song_roots", return_value=[]) as roots, \
+                    patch.object(app, "build_song_media") as builder:
+                builder.return_value = Mock()
+                instance._open_song_page(opened)
+            roots.assert_called_once_with(Path(cache_dir), None)
+
 
 class PlayPreviewShellTests(unittest.TestCase):
     """The shell's play/stop callbacks (proposal 0011, stage 4): the

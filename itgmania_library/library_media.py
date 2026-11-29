@@ -21,7 +21,14 @@ import importlib.util
 import math
 import os
 import re
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+
+try:
+    import winreg
+except ImportError:
+    # winreg is Windows-only; the install discovery below guards on it
+    # so the module still imports elsewhere (Proposal 0025, D6).
+    winreg = None
 
 from itgmania_library.library_format import difficulty_sort_key
 
@@ -32,6 +39,7 @@ __all__ = [
     "SongPreviewPlayer",
     "build_song_media",
     "charts_for_song",
+    "find_install_songs_dir",
     "normalize_sample_window",
     "open_song_folder",
     "player_available",
@@ -53,6 +61,16 @@ _SONG_DEPRECATED_KEY = "AdditionalSongFolders"
 _FOLDERS_WRITABLE_KEY = "AdditionalFoldersWritable"
 _FOLDERS_READONLY_KEY = "AdditionalFoldersReadOnly"
 _FOLDERS_DEPRECATED_KEY = "AdditionalFolders"
+
+# Registry keys for the install discovery (Proposal 0025, D6): the
+# installer writes the default value $INSTDIR under the vendor key
+# (HKLM for all-users, HKCU for JustMe), and the Uninstall entry's
+# DisplayIcon / UninstallString carry an exe path. There is no
+# InstallLocation value.
+_INSTALL_REGISTRY_KEY = r"Software\ITGmania Developers\ITGmania"
+_UNINSTALL_REGISTRY_KEY = (
+    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ITGmania")
+_SMZIP_EXTENSION_KEY = r".smzip"
 
 # A value starting with one of these is a VFS-top-relative path, not a
 # song-relative one: the engine would resolve it against the VFS top.
@@ -91,7 +109,184 @@ def _read_preferences(path):
     return prefs
 
 
-def song_roots(cache_dir):
+def _read_static_ini(install_root):
+    """The [Options] section of <install>/Data/Static.ini, or {}.
+
+    Static.ini overrides Preferences.ini, but only from the install
+    folder — the install is always mounted read-only at /, so it is
+    always visible there — and only from the [Options] section (the
+    section Type.txt / -Type names is not read). A missing or
+    unreadable file means no override, never a crash. Reading
+    <user-data>/Data/Static.ini would be wrong (Proposal 0025, D7).
+    """
+    if install_root is None:
+        return {}
+    try:
+        text = (Path(install_root) / "Data" / "Static.ini").read_text(
+            encoding="utf-8-sig")
+    except (OSError, UnicodeError):
+        return {}
+    options = {}
+    in_options = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith((";", "#", "//", "--")):
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_options = stripped[1:-1].strip() == "Options"
+            continue
+        if not in_options or "=" not in stripped:
+            continue
+        key, value = stripped.split("=", 1)
+        options[key.strip()] = value.strip()
+    return options
+
+
+def _registry_value(hive, key_path, value_name):
+    """A registry value as a string, or None when it cannot be read."""
+    if winreg is None:
+        return None
+    try:
+        key = winreg.OpenKey(hive, key_path)
+    except OSError:
+        return None
+    try:
+        value, _kind = winreg.QueryValueEx(key, value_name)
+    except OSError:
+        return None
+    finally:
+        winreg.CloseKey(key)
+    return value if isinstance(value, str) else None
+
+
+def _exe_path_from_command(command):
+    """The exe path in a registry command string, or None.
+
+    Handles a quoted path (with arguments after it), an unquoted path,
+    and a trailing ",N" icon index as DisplayIcon carries.
+    """
+    if not isinstance(command, str):
+        return None
+    text = command.strip()
+    if not text:
+        return None
+    if text.startswith('"'):
+        end = text.find('"', 1)
+        if end == -1:
+            return None
+        exe = text[1:end]
+    else:
+        lower = text.lower()
+        idx = lower.find(".exe")
+        exe = text[:idx + 4] if idx != -1 else text
+    if "," in exe:
+        head, _sep, tail = exe.rpartition(",")
+        if tail.strip().isdigit():
+            exe = head
+    return exe.strip() or None
+
+
+def _install_root_from_exe_path(exe_path):
+    """The install root for an exe path, or None.
+
+    The game installs its exe under <install>/Program/, so the root
+    is the parent of Program. An exe elsewhere (an uninstaller at the
+    install root, say) gives its own parent. Parsed as a Windows path
+    (PureWindowsPath) so the registry values read correctly wherever
+    this runs.
+    """
+    exe = _exe_path_from_command(exe_path)
+    if not exe:
+        return None
+    path = PureWindowsPath(exe)
+    if path.parent.name == "Program":
+        return path.parent.parent
+    return path.parent
+
+
+def _install_root_from_registry():
+    """The install root from the Windows registry, or None.
+
+    The default value $INSTDIR under the vendor key (HKLM then HKCU),
+    then the Uninstall entry's DisplayIcon / UninstallString exe path
+    (HKLM then HKCU). Returns None off Windows.
+    """
+    if winreg is None:
+        return None
+    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        value = _registry_value(hive, _INSTALL_REGISTRY_KEY, "")
+        if value:
+            return Path(value)
+    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        for name in ("DisplayIcon", "UninstallString"):
+            value = _registry_value(hive, _UNINSTALL_REGISTRY_KEY, name)
+            root = _install_root_from_exe_path(value) if value else None
+            if root is not None:
+                return root
+    return None
+
+
+def _install_root_from_smzip():
+    """The install root from the .smzip file association, or None.
+
+    The association's open command names the game's exe. Returns None
+    off Windows.
+    """
+    if winreg is None:
+        return None
+    prog_id = _registry_value(
+        winreg.HKEY_CLASSES_ROOT, _SMZIP_EXTENSION_KEY, "")
+    if not prog_id:
+        return None
+    command = _registry_value(
+        winreg.HKEY_CLASSES_ROOT, prog_id + r"\shell\open\command", "")
+    return _install_root_from_exe_path(command) if command else None
+
+
+def _common_install_roots():
+    """The common install roots, in discovery order (Windows only).
+
+    The official installer defaults to C:\\Games\\ITGmania for an
+    Admin/Power account and to %USERPROFILE%\\Documents\\ITGmania for
+    a JustMe account (Proposal 0025, D6).
+    """
+    if os.name != "nt":
+        return []
+    return [Path("C:/Games/ITGmania"),
+            Path.home() / "Documents" / "ITGmania"]
+
+
+def find_install_songs_dir(saved_setting=None, common_roots=None):
+    """The game's install Songs folder, or None when it cannot be found.
+
+    Discovery order (Proposal 0025, D6): the saved install_songs_dir
+    setting first, then the Windows registry, then the .smzip file
+    association, then common install paths. Every candidate is accepted
+    only if its Songs folder exists on disk. The file-dialog fallback
+    is a UI step, not part of this function. The common_roots argument
+    exists so tests can supply fake roots; it defaults to the real
+    common install paths.
+    """
+    if saved_setting:
+        candidate = Path(saved_setting)
+        if candidate.is_dir():
+            return candidate
+    for root in (_install_root_from_registry(), _install_root_from_smzip()):
+        if root is None:
+            continue
+        candidate = Path(root) / "Songs"
+        if candidate.is_dir():
+            return candidate
+    roots = (common_roots if common_roots is not None
+             else _common_install_roots())
+    for root in roots:
+        candidate = Path(root) / "Songs"
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
+def song_roots(cache_dir, install_root=None):
     """The ordered song-folder roots for a cache dir, highest first.
 
     Derived from Preferences.ini and the cache dir every time (Proposal
@@ -103,16 +298,21 @@ def song_roots(cache_dir):
     deprecated AdditionalSongFolders / AdditionalFolders value wins over
     its Writable one whenever it is nonempty (PrefsManager.cpp:548-556).
     A missing or unreadable Preferences.ini means no additional folders.
-    The install Songs root cannot be derived from the cache dir, so it
-    is not supplied in v1. Data/Static.ini is read after Preferences.ini
-    and can override these preferences, so it is a stated limit of
-    deriving from Preferences.ini alone.
+    When install_root is given (Proposal 0025, D6/D7), Data/Static.ini
+    is read from <install_root>/Data/Static.ini and its [Options]
+    section overrides Preferences.ini, and the install Songs folder is
+    appended last, below the user-data Songs folder: it is the
+    lowest-priority mount, so a pack split across roots takes the later
+    mount's files (G6). Static.ini is only ever read from the install
+    folder, never from the user-data folder.
     """
     if cache_dir is None:
         return []
     cache_dir = Path(cache_dir)
     user_data_root = cache_dir.parent.parent
     prefs = _read_preferences(user_data_root / "Save" / "Preferences.ini")
+    if install_root is not None:
+        prefs.update(_read_static_ini(install_root))
 
     def effective(deprecated_key, writable_key):
         deprecated = _split_list(prefs.get(deprecated_key, ""))
@@ -130,6 +330,8 @@ def song_roots(cache_dir):
     for entry in reversed(_split_list(prefs.get(_FOLDERS_READONLY_KEY, ""))):
         roots.append(Path(entry) / "Songs")
     roots.append(user_data_root / "Songs")
+    if install_root is not None:
+        roots.append(Path(install_root) / "Songs")
     seen = set()
     unique = []
     for root in roots:

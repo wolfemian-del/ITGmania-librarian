@@ -530,6 +530,7 @@ class SourcePathsChangedTests(unittest.TestCase):
         # was never opened, so a real set_note would be a no-op).
         real_dialog = dialog.DataPathsDialog(
             parent=Mock(), cache_var=cache_var, stats_var=stats_var,
+            install_songs_var=Mock(),
             load_callback=Mock(), save_settings=Mock(), button_factory=Mock(),
             entry_factory=Mock(), dpi_scale=1.0,
             paths_match_loaded=lambda: holder[0].paths_match_loaded())
