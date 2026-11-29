@@ -1160,6 +1160,63 @@ class ClearSortTests(unittest.TestCase):
         self.assertEqual(table._sort_keys, [])
         self.assertEqual(tree.shown_rows(table), rows)
 
+    def test_clear_sort_removes_heading_markers(self):
+        # Proposal 0024, §6: after clearing, "no heading carries a
+        # marker". The other clear tests mock refresh_table, so this one
+        # drives a real clear_sort and reads the heading texts back.
+        table, tree = make_table(sort_keys=[["Title", False]])
+        marked = [kwargs["text"]
+                  for _args, kwargs in tree.heading.call_args_list
+                  if "text" in kwargs]
+        self.assertTrue(any("↑" in text or "↓" in text for text in marked))
+        # Forget the construction calls, so only the clear's refresh
+        # is left to judge. clear_sort preserves the selection, and a
+        # plain Mock's selection() is not iterable, so say none.
+        tree.heading.reset_mock()
+        tree.selection.return_value = []
+        table.clear_sort()
+        texts = [kwargs["text"]
+                 for _args, kwargs in tree.heading.call_args_list
+                 if "text" in kwargs]
+        self.assertEqual(set(texts), set(app.HEADERS))
+        self.assertFalse(any("↑" in text or "↓" in text for text in texts))
+
+    def test_clear_sort_clears_a_multi_key_sort(self):
+        # Proposal 0024, D1: the menu item "clears the whole sort in one
+        # action whether there is one key or five".
+        rows = diff_rows(("C/3", "dance-single", "Hard", ""),
+                         ("A/1", "dance-single", "Hard", ""),
+                         ("B/2", "dance-single", "Hard", ""))
+        table, tree = make_diff_table(
+            rows=rows, sort_keys=[["Title", False], ["Pack", True]])
+        with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
+            table.refresh_table()
+            # Title ascending orders them 1, 2, 3, not load order.
+            self.assertEqual(tree.shown_rows(table),
+                             [rows[1], rows[2], rows[0]])
+            table.clear_sort()
+        self.assertEqual(table._sort_keys, [])
+        self.assertEqual(tree.shown_rows(table), rows)
+
+    def test_clear_sort_pushes_load_order_rows_to_the_panel(self):
+        # The distribution panel reads the table's rows through
+        # show_rows; a clear must push the load-order rows, not the
+        # sorted ones (Grok, PR #291 review).
+        rows = diff_rows(("C/3", "dance-single", "Hard", ""),
+                         ("A/1", "dance-single", "Hard", ""),
+                         ("B/2", "dance-single", "Hard", ""))
+        show_rows = Mock()
+        table, tree = make_table(rows=rows,
+                                 sort_keys=[["Pack", False]],
+                                 show_rows=show_rows)
+        show_rows.reset_mock()
+        # clear_sort preserves the selection; a plain Mock's
+        # selection() is not iterable, so say none.
+        tree.selection.return_value = []
+        with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
+            table.clear_sort()
+        show_rows.assert_called_once_with(rows)
+
 
 class ShiftSortClickTests(unittest.TestCase):
     """_shift_sort_click adds a second sort key on Shift-click (ChatGPT-6,
