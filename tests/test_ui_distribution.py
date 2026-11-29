@@ -1002,6 +1002,10 @@ class LiveWindowCase(unittest.TestCase):
         settings_dir = tempfile.TemporaryDirectory()
         self.addCleanup(settings_dir.cleanup)
         settings_path = Path(settings_dir.name) / "settings.json"
+        # Kept on the case so a test can read the file back and assert
+        # what the app actually persisted (Proposal 0024, Revision 1:
+        # the persistence boundary, not just the in-memory state).
+        self.settings_path = settings_path
         if settings is not None:
             settings_path.write_text(json.dumps(settings))
         patcher = patch.object(app.LibraryApp, "_settings_file_path", staticmethod(lambda: settings_path))
@@ -1093,6 +1097,51 @@ class LiveDistributionStartupTests(LiveWindowCase):
         event = MouseEvent("button_press_event", panel.dist_canvas, x_px, y_px, button=1)
         panel.dist_canvas.callbacks.process("button_press_event", event)
         self.assertEqual(application.search_var.get(), "meter:11")
+
+
+class LiveSortSeedTests(LiveWindowCase):
+    """The sort seed through the real caller (Proposal 0024, §6): the
+    librarian keeps the missing/empty distinction, so a first launch
+    starts Pack ascending and a saved empty list starts unsorted, and
+    the View menu's Clear sort item clears the sort."""
+
+    def test_seed_through_the_real_caller(self):
+        # No file, or an empty settings file: Pack ascending.
+        self.assertEqual(
+            self.make_live_app(None)._table.layout_state()["sort_keys"],
+            [["Pack", False]])
+        self.assertEqual(
+            self.make_live_app({})._table.layout_state()["sort_keys"],
+            [["Pack", False]])
+        # A saved empty list: unsorted.
+        self.assertEqual(
+            self.make_live_app({"sort_keys": []})._table
+            .layout_state()["sort_keys"], [])
+
+    def test_view_menu_clear_sort_clears_the_sort(self):
+        application = self.make_live_app({"sort_keys": [["Title", False]]})
+        root = application.root
+        root.deiconify()
+        root.update()
+        self.assertEqual(
+            application._table.layout_state()["sort_keys"],
+            [["Title", False]])
+        menubar = root.nametowidget(root.cget("menu"))
+        view_menu = None
+        for i in range(menubar.index("end") + 1):
+            if (menubar.type(i) == "cascade"
+                    and menubar.entrycget(i, "label") == "View"):
+                view_menu = root.nametowidget(menubar.entrycget(i, "menu"))
+                break
+        self.assertIsNotNone(view_menu)
+        view_menu.invoke(view_menu.index("Clear sort"))
+        root.update()
+        self.assertEqual(
+            application._table.layout_state()["sort_keys"], [])
+        # The cleared sort is written to disk, not just held in memory:
+        # read the settings file back and check the persisted value.
+        saved = json.loads(self.settings_path.read_text())
+        self.assertEqual(saved["sort_keys"], [])
 
 
 class LiveDistributionWiringTests(LiveWindowCase):
