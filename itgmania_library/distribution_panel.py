@@ -102,7 +102,9 @@ class DistributionPanel:
         self.dist_banner_label = None
         self.dist_chart_frame = None
         self.dist_button = None  # the app's toolbar button, whose label this component owns
-        self._sibling_frame = None  # callable returning the app's table frame, for pack(before=…)
+        # The sibling callable: the app's active view frame, for
+        # pack(before=…).
+        self._sibling_frame = None
         # The matplotlib trio, created lazily on the first draw:
         self.dist_canvas = None
         self.dist_fig = None
@@ -115,10 +117,10 @@ class DistributionPanel:
         """Build the panel's widgets inside content_frame (called once, from the app's _build).
 
         The widgets cannot be built at construction time: their parent frame is
-        created later in the app's build, as is the table frame the show path
-        packs before — sibling_frame is a zero-argument callable returning that
-        frame, resolved only when the panel is shown, so the app's build order
-        does not change. This also sets the toolbar button's initial label (the
+        created later in the app's build, as is the active view's frame the show
+        path packs before — sibling_frame is a zero-argument callable returning
+        that frame, resolved only when the panel is shown, so the app's build
+        order does not change. This also sets the toolbar button's initial label (the
         ◀/▶ texts live only here) and performs the startup pack when the saved
         setting says the panel starts visible — with no before=, exactly as the
         app used to: the table frame is packed afterwards, so the panel still

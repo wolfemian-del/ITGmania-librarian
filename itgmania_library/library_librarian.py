@@ -58,6 +58,7 @@ from itgmania_library.library_media import (
     player_available,
     song_roots,
 )
+from itgmania_library import library_packs
 from itgmania_library.library_table import LibraryTable
 from itgmania_library.library_tree import LibraryTree
 from itgmania_library.song_page import SongPage
@@ -596,7 +597,8 @@ class LibraryApp:
         self.content_frame = tk.Frame(self.root, bg=theme.BG_WINDOW)
         self.content_frame.pack(fill="both", expand=True, padx=scale_pixels(18, self._dpi_scale), pady=(0, scale_pixels(8, self._dpi_scale)))
         self.distribution_panel.build_panel(
-            self.content_frame, self.dist_button, lambda: self.table_frame)
+            self.content_frame, self.dist_button,
+            self._active_view_frame)
         self.table_frame = tk.Frame(self.content_frame, bg=theme.BG_WINDOW)
         self.table_frame.pack(side="left", fill="both", expand=True)
         self.count_label = tk.StringVar(value="0 charts")
@@ -649,7 +651,8 @@ class LibraryApp:
             pack_data=lambda: self._pack_data,
             show_rows=self.distribution_panel.show_rows,
             on_open_song=self._open_song_page_for_rows,
-            is_active=lambda: self._tree_view_active())
+            is_active=lambda: self._tree_view_active(),
+            count_label=self.count_label)
         self._filter.subscribe(self._tree.refresh_on_filter_change)
         if self._tree_view_active():
             self.table_frame.pack_forget()
@@ -1004,6 +1007,18 @@ class LibraryApp:
         var = getattr(self, "show_tree_view", None)
         return bool(var.get()) if var is not None else False
 
+    def _active_view_frame(self):
+        """The active view's frame, for the distribution panel's pack.
+
+        The panel packs itself before the chart container with
+        pack(before=…), so the frame must be the one actually
+        packed: the tree frame in tree mode, the table frame in
+        flat mode. Passing the table frame in tree mode raises
+        TclError — it is unpacked there.
+        """
+        return self.tree_frame if self._tree_view_active() \
+            else self.table_frame
+
     def _refresh_pack_data(self):
         """Re-read the Pack.ini data for the loaded library.
 
@@ -1181,7 +1196,11 @@ class LibraryApp:
             # A load may have changed the packs, so the Pack.ini data
             # is re-read before the batch exit notifies the tree: the
             # tree's refresh then sees fresh data (Proposal 0025, D8).
-            self._refresh_pack_data()
+            # Only when the tree is active, though — in flat mode the
+            # read would block the load for data nothing shows, and
+            # the view switch re-reads on open anyway.
+            if self._tree_view_active():
+                self._refresh_pack_data()
         if self.course_builder is not None:
             # A fresh library may no longer match a course queue built from the old
             # one; the builder asks the user what to do with it (issue #82).

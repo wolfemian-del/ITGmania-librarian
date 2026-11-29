@@ -646,14 +646,33 @@ class LibraryTable:
         (changed_keys=None); a filter edit only changes visibility,
         so nothing is rebuilt except the forced items. Does nothing
         when the flat table is not the active view (the tree view is),
-        so the table does not rebuild while hidden (Proposal 0025).
+        so the table does not rebuild while hidden (Proposal 0025) —
+        but a load still clears the paused table's selection first,
+        so Build course cannot queue charts from the old library
+        through the stale selection. A load while active needs no
+        clearing here: the rebuild drops the selection itself.
         """
         if self._is_active is not None and not self._is_active():
+            if self._filter.rows_replaced():
+                self.clear_selection()
             return
         if self._filter.rows_replaced():
             self.refresh_table(changed_keys=None)
         else:
             self.refresh_table(changed_keys=set())
+
+    def clear_selection(self):
+        """Empty the table's selection (and its tint and focus).
+
+        A load calls this even while the table is paused: the rows
+        the selection points at belong to the old library, and the
+        rebuild that would drop them does not run while hidden.
+        """
+        selection = self.tree.selection()
+        if selection:
+            self.tree.selection_remove(*selection)
+        self._tree_tint.reset()
+        self.tree.focus("")
 
     def _apply_diff(self, visible, generation, selected_keys,
                     key_cache=None, changed_keys=None):

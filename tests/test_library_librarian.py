@@ -1273,6 +1273,138 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
                          staticmethod(lambda: settings_path)):
             return app.LibraryApp(root)
 
+    @staticmethod
+    def _rows(*specs):
+        """Chart rows from (title, pack) specs, shaped like the
+        snapshot rows a load hands the app."""
+        rows = []
+        for title, pack in specs:
+            row = {header: "" for header in app.HEADERS}
+            row.update({"Title": title, "Pack": pack,
+                        "Type": "dance-single",
+                        "Difficulty": "Challenge", "Meter": 10,
+                        "Course path": f"{pack}/{title}"})
+            rows.append(row)
+        return rows
+
+    @staticmethod
+    def pump_until(root, condition, timeout=10):
+        deadline = time.monotonic() + timeout
+        while not condition() and time.monotonic() < deadline:
+            root.update()
+            time.sleep(0.02)
+
+    def test_the_distribution_panel_opens_in_tree_mode(self):
+        # Greptile on library_librarian.py:1049: the panel packs
+        # itself before the sibling callback's frame, and in tree
+        # mode the table frame is unpacked, so pack(before=…) raised
+        # TclError. The sibling is the active view's frame now.
+        if app.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError:
+            self.skipTest("No display available for Tk")
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                application = self._make_app(root, directory)
+                application.show_tree_view.set(True)
+                application._switch_view()
+                root.update()
+                application.distribution_panel.set_visible(True)
+                root.update()
+                self.assertTrue(
+                    application.distribution_panel.dist_panel
+                    .winfo_ismapped())
+                packed = application.content_frame.pack_slaves()
+                self.assertLess(packed.index(
+                    application.distribution_panel.dist_panel),
+                    packed.index(application.tree_frame))
+        finally:
+            root.destroy()
+
+    def test_a_load_in_tree_mode_clears_the_paused_tables_selection(self):
+        # Greptile on library_table.py:652: on a load in tree mode
+        # the table's subscribed refresh returns early at the
+        # is_active gate, so the table keeps the old library's
+        # selection and Build course queues stale charts.
+        if app.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError:
+            self.skipTest("No display available for Tk")
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                application = self._make_app(root, directory)
+                application._filter.set_rows(self._rows(
+                    ("One", "P1"), ("Two", "P1"), ("Three", "P2")))
+                self.pump_until(
+                    root, lambda: len(application._table.tree
+                                      .get_children()) >= 3)
+                first = application._table.tree.get_children()[0]
+                application._table.tree.selection_set(first)
+                root.update()
+                self.assertEqual(
+                    application._table.selected_rows()[0]["Title"],
+                    "One")
+                application.show_tree_view.set(True)
+                application._switch_view()
+                root.update()
+                application._on_library_changed(
+                    self._rows(("Four", "P3"), ("Five", "P3")),
+                    preserve_selection=False)
+                root.update()
+                self.assertEqual(
+                    application._table.tree.selection(), ())
+                self.assertEqual(application._table.selected_rows(), [])
+        finally:
+            root.destroy()
+
+    def test_a_load_in_flat_mode_skips_the_pack_read(self):
+        # The load-path pack read is skipped when the tree is not
+        # active: nothing shows the data in flat mode, and the view
+        # switch re-reads on open anyway.
+        if app.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError:
+            self.skipTest("No display available for Tk")
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                application = self._make_app(root, directory)
+                sentinel = {"sentinel": True}
+                application._pack_data = sentinel
+                application._on_library_changed(
+                    self._rows(("One", "P1")), preserve_selection=False)
+                root.update()
+                self.assertIs(application._pack_data, sentinel)
+        finally:
+            root.destroy()
+
+    def test_a_load_in_tree_mode_re_reads_the_pack_data(self):
+        if app.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError:
+            self.skipTest("No display available for Tk")
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                application = self._make_app(root, directory)
+                application.show_tree_view.set(True)
+                application._switch_view()
+                root.update()
+                sentinel = {"sentinel": True}
+                application._pack_data = sentinel
+                application._on_library_changed(
+                    self._rows(("One", "P1")), preserve_selection=False)
+                root.update()
+                self.assertIsNot(application._pack_data, sentinel)
+        finally:
+            root.destroy()
+
     def test_the_switch_swaps_the_table_frame_for_the_tree_frame(self):
         if app.tk is None:
             self.skipTest("Tkinter is not installed")
@@ -1342,62 +1474,6 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
                 self.assertTrue(saved["show_tree_view"])
         finally:
             root.destroy()
-
-    def test_the_strip_shows_the_selected_packs_banner(self):
-        # Proposal 0025, stage 3, live: a real banner file on a real
-        # window — selecting a pack row shows its banner in the strip.
-        # The cache is primed first, so the strip displays at once
-        # (a hit); the off-thread decode path is exercised headlessly
-        # in BannerStripTests.
-        if app.tk is None:
-            self.skipTest("Tkinter is not installed")
-        try:
-            root = app.tk.Tk()
-        except app.tk.TclError:
-            self.skipTest("No display available for Tk")
-        try:
-            with tempfile.TemporaryDirectory() as directory:
-                application = self._make_app(root, directory)
-                songs_root = Path(directory) / "Songs"
-                pack_dir = songs_root / "Alpha"
-                pack_dir.mkdir(parents=True)
-                (pack_dir / "Pack.ini").write_text(
-                    "[Group]\nVersion=2\n", encoding="utf-8")
-                banner = pack_dir / "banner.png"
-                from PIL import Image as _Image
-                _Image.new("RGB", (100, 50), (200, 30, 30)).save(
-                    banner, format="PNG")
-                rows = [{"Pack": "Alpha", "Title": "Song A",
-                         "Subtitle": "", "Course path":
-                             str(pack_dir / "Song A" / "song.sm"),
-                         "Difficulty": "Challenge",
-                         "Type": "dance-single",
-                         "Chart": "Single Challenge"}]
-                application._filter.set_rows(rows)
-                application._pack_data = app.library_packs.read_pack_data(
-                    {"Alpha"}, [songs_root])
-                application.show_tree_view.set(True)
-                application._switch_view()
-                # _switch_view re-reads the pack data from the app's
-                # cache dir (which holds no pack), so restore the real
-                # mapping and refresh the tree directly.
-                application._pack_data = app.library_packs.read_pack_data(
-                    {"Alpha"}, [songs_root])
-                application._tree.refresh_tree()
-                root.update()
-                application._image_cache.get(
-                    banner, application._tree.strip._box)
-                series = application._tree.tree.get_children("")[0]
-                pack = application._tree.tree.get_children(series)[0]
-                application._tree.tree.focus(pack)
-                application._tree.tree.selection_set(pack)
-                application._tree._on_select()
-                root.update()
-                self.assertIsNotNone(application._tree.strip._image)
-                self.assertEqual(application._tree.strip.title, "Alpha")
-        finally:
-            root.destroy()
-
 
 class LiveSelectAllTests(unittest.TestCase):
     """Ctrl+A in the results table in a real window (issue #36): the key

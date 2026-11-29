@@ -68,6 +68,12 @@ class FakeTreeview:
         self._children = {"": []}
         self._focus = ""
         self._counter = 0
+        # The region identify_region reports for any point; tests set
+        # it to "heading" or "nothing" for the blank-click guard.
+        self.region = "cell"
+
+    def identify_region(self, x, y):
+        return self.region
 
     def insert(self, parent, index, text="", values=(), **kwargs):
         item = f"item{self._counter}"
@@ -120,7 +126,7 @@ class FakeTreeview:
 
 
 def make_tree(rows=(), pack_data=None, show_rows=None, on_open_song=None,
-              is_active=None):
+              is_active=None, count_label=None):
     """A real LibraryTree on a FakeTreeview, plus the fake it built.
 
     The Treeview and scrollbar are patched to fakes, and the Frame
@@ -147,7 +153,8 @@ def make_tree(rows=(), pack_data=None, show_rows=None, on_open_song=None,
         tree = LibraryTree(Mock(), filt, 1.0, pack_data,
                            show_rows or Mock(),
                            on_open_song=on_open_song,
-                           is_active=is_active)
+                           is_active=is_active,
+                           count_label=count_label)
     return tree, fake, filt
 
 
@@ -155,12 +162,12 @@ def row(pack, title, subtitle="", course_path=None, difficulty="Challenge",
         steps_type="dance-single"):
     """One chart row, as the filter holds it.
 
-    Course path is the chart file's path; the song folder is that
-    path minus its last segment, so two charts for one song share a
-    course path and two songs never do.
+    Course path is the song folder, as the cache reader stores it
+    (the directory, not the chart file), so two charts for one song
+    share a course path and two songs never do.
     """
     return {"Pack": pack, "Title": title, "Subtitle": subtitle,
-            "Course path": course_path or f"/Songs/{pack}/{title}/song.sm",
+            "Course path": course_path or f"/Songs/{pack}/{title}",
             "Difficulty": difficulty, "Type": steps_type,
             "Chart": "Single Challenge"}
 
@@ -247,12 +254,12 @@ class TreeStructureTests(unittest.TestCase):
     def test_counts_are_distinct_songs_not_chart_rows(self):
         # Two charts for one song count once; two songs count twice.
         rows = [row("Alpha", "Song A",
-                    course_path="/Songs/Alpha/A/song.sm"),
+                    course_path="/Songs/Alpha/A"),
                 row("Alpha", "Song A",
-                    course_path="/Songs/Alpha/A/song.sm",
+                    course_path="/Songs/Alpha/A",
                     difficulty="Hard"),
                 row("Alpha", "Song B",
-                    course_path="/Songs/Alpha/B/song.sm")]
+                    course_path="/Songs/Alpha/B")]
         data = {"Alpha": info("Alpha", series="S")}
         tree, fake, _ = make_tree(rows, data)
         tree.refresh_tree()
@@ -282,6 +289,39 @@ class TreeStructureTests(unittest.TestCase):
         tree, fake, _ = make_tree([], {})
         tree.refresh_tree()
         self.assertEqual(tree_texts(fake), [])
+
+
+class TreeCountTests(unittest.TestCase):
+    def test_refresh_writes_the_footer_count_in_the_tables_shape(self):
+        rows = [row("Alpha", "Song A"), row("Alpha", "Song B"),
+                row("Beta", "Song C")]
+        label = _ValueVar("0 charts")
+        tree, _, _ = make_tree(
+            rows, {"Alpha": info("Alpha", series="S"),
+                   "Beta": info("Beta", series="S")},
+            count_label=label)
+        tree.refresh_tree()
+        self.assertEqual(label.get(), "3 charts shown · 3 total")
+
+    def test_refresh_writes_the_invalid_search_hint(self):
+        # An unreadable directive matches nothing, so the tree is
+        # empty — but the footer still names the unreadable value,
+        # in the table's shape.
+        rows = [row("Alpha", "Song A")]
+        label = _ValueVar("0 charts")
+        tree, _, filt = make_tree(
+            rows, {"Alpha": info("Alpha", series="S")},
+            count_label=label)
+        filt.search_var.set("meter:abc")
+        tree.refresh_tree()
+        self.assertEqual(
+            label.get(),
+            "0 charts shown · 1 total — Can't read the value in "
+            "meter:abc")
+
+    def test_refresh_with_no_count_label_writes_nothing(self):
+        tree, _, _ = make_tree([row("Alpha", "Song A")], {})
+        tree.refresh_tree()  # no error, no label to write
 
 
 class TreeFilterTests(unittest.TestCase):
@@ -325,12 +365,12 @@ class TreeOpenSongTests(unittest.TestCase):
 
     def test_opening_a_song_row_hands_over_its_chart_rows(self):
         rows = [row("Alpha", "Song A",
-                    course_path="/Songs/Alpha/A/song.sm"),
+                    course_path="/Songs/Alpha/A"),
                 row("Alpha", "Song A",
-                    course_path="/Songs/Alpha/A/song.sm",
+                    course_path="/Songs/Alpha/A",
                     difficulty="Hard"),
                 row("Alpha", "Song B",
-                    course_path="/Songs/Alpha/B/song.sm")]
+                    course_path="/Songs/Alpha/B")]
         opened = []
         tree, fake, _ = make_tree(
             rows, {"Alpha": info("Alpha", series="S")},
@@ -362,3 +402,53 @@ class TreeOpenSongTests(unittest.TestCase):
         tree.refresh_tree()
         song_item = self._song_item(fake)
         tree._open_song(song_item)  # no error, no callback
+
+    def test_double_click_on_a_heading_opens_nothing(self):
+        rows = [row("Alpha", "Song A")]
+        opened = []
+        tree, fake, _ = make_tree(
+            rows, {"Alpha": info("Alpha", series="S")},
+            on_open_song=opened.append)
+        tree.refresh_tree()
+        fake.focus(self._song_item(fake))
+        fake.region = "heading"
+        tree._open_focused_song(Mock())
+        self.assertEqual(opened, [])
+
+    def test_double_click_on_blank_space_opens_nothing(self):
+        rows = [row("Alpha", "Song A")]
+        opened = []
+        tree, fake, _ = make_tree(
+            rows, {"Alpha": info("Alpha", series="S")},
+            on_open_song=opened.append)
+        tree.refresh_tree()
+        fake.focus(self._song_item(fake))
+        fake.region = "nothing"
+        tree._open_focused_song(Mock())
+        self.assertEqual(opened, [])
+
+    def test_double_click_on_a_cell_opens_the_focused_song(self):
+        rows = [row("Alpha", "Song A")]
+        opened = []
+        tree, fake, _ = make_tree(
+            rows, {"Alpha": info("Alpha", series="S")},
+            on_open_song=opened.append)
+        tree.refresh_tree()
+        fake.focus(self._song_item(fake))
+        fake.region = "cell"
+        tree._open_focused_song(Mock())
+        self.assertEqual(len(opened), 1)
+
+    def test_enter_opens_the_focused_song_without_a_mouse_position(self):
+        # The key path has no mouse position, so it keeps opening the
+        # focused row even when the pointer sits over a heading.
+        rows = [row("Alpha", "Song A")]
+        opened = []
+        tree, fake, _ = make_tree(
+            rows, {"Alpha": info("Alpha", series="S")},
+            on_open_song=opened.append)
+        tree.refresh_tree()
+        fake.focus(self._song_item(fake))
+        fake.region = "heading"
+        tree._open_focused_song_key()
+        self.assertEqual(len(opened), 1)

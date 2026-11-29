@@ -62,6 +62,11 @@ class LibraryTree:
         view is the active view. When it returns False the subscribed
         refresh does nothing, so the tree does not rebuild while
         hidden. None (the default) means always active.
+    count_label: the footer label the tree writes its settled count
+        to, in the table's text shape (LibraryTable._set_final_count).
+        None (the default) means the tree writes no count — the table
+        is the only writer then, and the footer sits at "0 charts"
+        after a load in tree mode.
 
     The tree groups by song, not by chart row: a song row is the song,
     and the chart detail stays on the flat table and the song page.
@@ -72,7 +77,8 @@ class LibraryTree:
     """
 
     def __init__(self, parent, library_filter, dpi_scale, pack_data,
-                 show_rows, on_open_song=None, is_active=None):
+                 show_rows, on_open_song=None, is_active=None,
+                 count_label=None):
         self._parent = parent
         self._filter = library_filter
         self._dpi_scale = dpi_scale
@@ -80,6 +86,7 @@ class LibraryTree:
         self._show_rows = show_rows
         self._on_open_song = on_open_song
         self._is_active = is_active
+        self._count_label = count_label
         self._song_rows = {}
         self._build_tree()
 
@@ -127,7 +134,26 @@ class LibraryTree:
         rows = self._filter.filter_rows()
         pack_data = self._pack_data() or {}
         self._rebuild(rows, pack_data)
+        self._set_final_count(rows)
         self._show_rows(rows)
+
+    def _set_final_count(self, rows):
+        """The footer label's settled text, once a refresh has landed.
+
+        The table's text shape (LibraryTable._set_final_count): the
+        shown count against the library total, plus the invalid-search
+        hint when there is one. The tree is the writer in tree mode —
+        the table's refresh is gated off there — so without this the
+        footer sits at "0 charts" after a load in tree mode.
+        """
+        if self._count_label is None:
+            return
+        total = len(self._filter.library_rows())
+        count_text = f"{len(rows):,} charts shown · {total:,} total"
+        hint = self._filter.search_hint()
+        if hint:
+            count_text += f" — {hint}"
+        self._count_label.set(count_text)
 
     def _rebuild(self, rows, pack_data):
         """Replace the tree's rows with the filtered rows' hierarchy."""
@@ -202,12 +228,27 @@ class LibraryTree:
         return title
 
     def _open_focused_song(self, event=None):
-        """Open the focused song row's page on double-click."""
+        """Open the focused song row's page on double-click.
+
+        Only a cell opens the page — a heading, the empty space below
+        the rows, and the separators do not (the flat table's rule,
+        library_table.py). Without the guard a double-click on a
+        heading or blank space reopens whatever song is focused. An
+        eventless call (no mouse position) opens the focused row.
+        """
+        if event is not None and \
+                self.tree.identify_region(event.x, event.y) != "cell":
+            return
         focused = self.tree.focus()
         self._open_song(focused)
 
     def _open_focused_song_key(self, event=None):
-        """Open the focused song row's page on Enter."""
+        """Open the focused song row's page on Enter.
+
+        The focused row is the criterion, not the mouse position — the
+        pointer may be anywhere when Enter is pressed — so there is no
+        region guard here (the flat table's rule, library_table.py).
+        """
         focused = self.tree.focus()
         self._open_song(focused)
 
