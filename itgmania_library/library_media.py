@@ -208,15 +208,21 @@ def _install_root_from_exe_path(exe_path):
     is the parent of Program. An exe elsewhere (an uninstaller at the
     install root, say) gives its own parent. Parsed as a Windows path
     (PureWindowsPath) so the registry values read correctly wherever
-    this runs.
+    this runs. Returned as the current OS's Path: Path() on a
+    PureWindowsPath converts correctly on Python 3.12+, but on
+    3.10/3.11 the Windows root becomes a literal backslash component
+    on POSIX, so the path is wrong and is_dir() fails — as_posix()
+    first keeps the conversion version-safe.
     """
     exe = _exe_path_from_command(exe_path)
     if not exe:
         return None
     path = PureWindowsPath(exe)
     if path.parent.name == "Program":
-        return path.parent.parent
-    return path.parent
+        root = path.parent.parent
+    else:
+        root = path.parent
+    return Path(root.as_posix())
 
 
 def install_songs_dir_for_exe(exe_path):

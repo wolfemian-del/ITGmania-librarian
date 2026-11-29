@@ -3,7 +3,7 @@
 import os
 import tempfile
 import unittest
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -484,19 +484,19 @@ class ExePathTests(unittest.TestCase):
         self.assertEqual(
             media._install_root_from_exe_path(
                 r'"C:\Games\ITGmania\Program\ITGmania.exe" "%1"'),
-            PureWindowsPath(r"C:\Games\ITGmania"))
+            Path("C:/Games/ITGmania"))
 
     def test_display_icon_with_icon_index(self):
         self.assertEqual(
             media._install_root_from_exe_path(
                 r"C:\Games\ITGmania\Program\ITGmania.exe,0"),
-            PureWindowsPath(r"C:\Games\ITGmania"))
+            Path("C:/Games/ITGmania"))
 
     def test_uninstaller_at_the_install_root(self):
         self.assertEqual(
             media._install_root_from_exe_path(
                 r"C:\Games\ITGmania\uninstall.exe"),
-            PureWindowsPath(r"C:\Games\ITGmania"))
+            Path("C:/Games/ITGmania"))
 
     def test_empty_and_non_string(self):
         self.assertIsNone(media._install_root_from_exe_path(""))
