@@ -360,7 +360,6 @@ class LibraryApp:
         self.search_entry = None
         self._filter = None  # the filter pipeline, built in _build once the search bar exists
         self._table = None  # the song table, built in _build after the filter and the panel
-        # The pack → PackInfo mapping; Stage 2 reads it on a load and on view open.
         # The loader is built last, by _init_loader. Until then the dialog's
         # delegates and the buttons read this attribute only when clicked,
         # and Tk delivers no click before mainloop (proposal 0014).

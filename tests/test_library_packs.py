@@ -70,6 +70,30 @@ class ParsePackIniTests(unittest.TestCase):
             "[Group]\nVersion=2\nSeries=ITL \\\nOnline\n")
         self.assertEqual(parsed["Series"], "ITL Online")
 
+    def test_a_double_backslash_is_still_a_continuation(self):
+        # The engine continues on any trailing backslash, erasing
+        # one — a line ending in \\ joins with the next, so the
+        # DisplayTitle line is swallowed into the Series value.
+        parsed = packs.parse_pack_ini(
+            "[Group]\nVersion=2\nSeries=Foo\\\\\nDisplayTitle=Bar\n")
+        self.assertEqual(parsed["Series"], "Foo\\DisplayTitle=Bar")
+        self.assertNotIn("DisplayTitle", parsed)
+
+    def test_a_continuation_pending_at_end_of_file_is_dropped(self):
+        # The engine drops a pending continuation at end of file
+        # rather than keeping the partial line.
+        parsed = packs.parse_pack_ini(
+            "[Group]\nVersion=2\nSeries=Foo\\")
+        self.assertNotIn("Series", parsed)
+
+    def test_only_a_newline_splits_a_line(self):
+        # str.splitlines() also splits on a form feed and other
+        # control characters; the engine splits only at \n, so a
+        # form feed inside a value stays part of the value.
+        parsed = packs.parse_pack_ini(
+            "[Group]\nVersion=2\nSeries=Foo\x0cBar\n")
+        self.assertEqual(parsed["Series"], "Foo\x0cBar")
+
     def test_repeated_group_section_merges(self):
         parsed = packs.parse_pack_ini(
             "[Group]\nVersion=2\nSeries=X\n[Group]\nDisplayTitle=Y\n")
@@ -112,7 +136,7 @@ class MakeSortStringTests(unittest.TestCase):
     def test_symbol_first_sorts_last(self):
         self.assertEqual(packs.make_sort_string("!bang"), "~!BANG")
         self.assertEqual(packs.make_sort_string("1st"), "1ST")
-        self.assertEqual(packs.make_sort_string(""), "~")
+        self.assertEqual(packs.make_sort_string(""), "")
 
     def test_pack_sort_key(self):
         with_series = packs.PackInfo(
@@ -167,10 +191,34 @@ class ReadPackDataTests(unittest.TestCase):
         self.assertTrue(info.pack_ini_found)
         self.assertTrue(info.pack_ini_ignored)
 
+    def test_a_pack_ini_with_an_empty_version_is_ignored(self):
+        # The literal line `Version=` with nothing after it counts
+        # as no Version at all — the whole Pack.ini is ignored.
+        self._pack("Empty", "[Group]\nVersion=\nSeries=X\n")
+        info = packs.read_pack_data(["Empty"], [self.root])["Empty"]
+        self.assertEqual(info.series, "")
+        self.assertTrue(info.pack_ini_found)
+        self.assertTrue(info.pack_ini_ignored)
+
     def test_pack_ini_with_any_nonempty_version_counts(self):
         self._pack("Abc", "[Group]\nVersion=abc\nSeries=X\n")
         info = packs.read_pack_data(["Abc"], [self.root])["Abc"]
         self.assertEqual(info.series, "X")
+        self.assertFalse(info.pack_ini_ignored)
+
+    def test_a_pack_ini_saved_in_windows_1252_still_reads(self):
+        # The engine reads bytes and never decodes, so a Pack.ini
+        # saved in an older Windows encoding (Notepad's "ANSI")
+        # still reads, including Series= — it is not thrown away
+        # whole for one non-UTF-8 byte.
+        folder = self.root / "Cafe"
+        folder.mkdir()
+        (folder / "Pack.ini").write_bytes(
+            b"[Group]\nVersion=2\nDisplayTitle=Caf\xe9\nSeries=Foo\n")
+        info = packs.read_pack_data(["Cafe"], [self.root])["Cafe"]
+        self.assertEqual(info.series, "Foo")
+        self.assertEqual(info.display_title, "Café")
+        self.assertTrue(info.pack_ini_found)
         self.assertFalse(info.pack_ini_ignored)
 
     def test_display_and_sort_titles_fall_back_to_the_folder_name(self):
@@ -271,6 +319,14 @@ class PackBannerTests(unittest.TestCase):
         self.assertEqual(self._info("P").banner_path,
                          self.root / "P" / "other.png")
 
+    def test_mixed_case_names_sort_case_insensitively(self):
+        # The engine's file set is ordered by lower-cased name, so
+        # apple.png comes before Banner.png even though capitals sort
+        # first in a case-sensitive listing.
+        self._pack("P", files=["Banner.png", "apple.png"])
+        self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "apple.png")
+
     def test_a_folder_matching_an_extension_is_a_placeholder(self):
         # The engine takes the first listing match even when it is a
         # folder, and the image load then fails (SongManager.cpp:654).
@@ -278,6 +334,27 @@ class PackBannerTests(unittest.TestCase):
         (folder / "art.png").mkdir()
         (folder / "real.jpg").write_bytes(b"x")
         self.assertIsNone(self._info("P").banner_path)
+
+    def test_an_explicit_banner_that_is_a_folder_blocks_the_search(self):
+        # A folder match for the explicit value counts as resolved
+        # and blocks the extension search, so the pack has no banner
+        # even though a .png sits in the folder.
+        folder = self._pack("P", _pack_ini(Banner="art"),
+                            files=["other.png"])
+        (folder / "art").mkdir()
+        self.assertIsNone(self._info("P").banner_path)
+
+    def test_a_banner_only_in_the_second_root_is_found(self):
+        # The banner search takes the merged view of a pack split
+        # across roots, not just the first root's folder.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("P")
+        folder2 = second / "P"
+        folder2.mkdir()
+        (folder2 / "banner.png").write_bytes(b"x")
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertEqual(info.banner_path, second / "P" / "banner.png")
 
     def test_banner_beside_the_pack_folder(self):
         self._pack("P")
@@ -477,6 +554,20 @@ class OrderedSongsTests(unittest.TestCase):
         entries = packs.ordered_songs(rows, data)
         self.assertEqual([e.song_folder for e in entries],
                          ["P/Alpha", "P/Beta2", "P/Beta", "P/Zebra"])
+
+    def test_a_song_with_no_subtitle_sorts_before_the_same_title_with_one(self):
+        # The engine's MakeSortString returns "" for an empty string,
+        # so a song with no subtitle sorts before the same title with
+        # one (a "Butterfly" before a "Butterfly (Remix)").
+        data = {
+            "P": packs.PackInfo(pack="P", series="S", sort_title="P",
+                                folder=Path("/Songs/P")),
+        }
+        rows = [self._row("P", "Remix", "Butterfly", subtitle="Remix"),
+                self._row("P", "Plain", "Butterfly")]
+        entries = packs.ordered_songs(rows, data)
+        self.assertEqual([e.song_folder for e in entries],
+                         ["P/Plain", "P/Remix"])
 
     def test_a_symbol_first_title_sorts_last(self):
         data = {

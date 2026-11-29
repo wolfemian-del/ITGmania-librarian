@@ -55,16 +55,18 @@ def parse_pack_ini(text):
     """A Pack.ini text as its [Group] fields, or {} with no [Group].
 
     The engine's IniFile rules (IniFile.cpp:37-114): a UTF-8 BOM is
-    removed per line; a line ending in `\\` joins with the next; blank
-    lines and lines starting `;`, `#`, `//` or `--` are comments; a
-    section header is a line that starts with `[` and ends with `]`,
-    its name untrimmed and case-sensitive, and a repeated header
-    re-opens the first section; a `key=value` line before any header
-    is ignored; the line splits at the first `=`; only the key is
-    trimmed here, and a line with no `=` or an empty key is skipped.
-    Keys are exact and case-sensitive, and a duplicate key is
-    last-wins. Values are trimmed of `\\r\\n\\t ` when read (Group
-    .cpp:98-117), which this does for the [Group] values.
+    removed per line; a line ending in `\\` joins with the next (any
+    trailing backslash, one erased), and a continuation still pending
+    at end of file is dropped; lines split only at `\\n` (a preceding
+    `\\r` is dropped); blank lines and lines starting `;`, `#`, `//`
+    or `--` are comments; a section header is a line that starts with
+    `[` and ends with `]`, its name untrimmed and case-sensitive, and
+    a repeated header re-opens the first section; a `key=value` line
+    before any header is ignored; the line splits at the first `=`;
+    only the key is trimmed here, and a line with no `=` or an empty
+    key is skipped. Keys are exact and case-sensitive, and a duplicate
+    key is last-wins. Values are trimmed of `\\r\\n\\t ` when read
+    (Group.cpp:98-117), which this does for the [Group] values.
     """
     if not isinstance(text, str):
         return {}
@@ -72,15 +74,13 @@ def parse_pack_ini(text):
     # next line), then split into lines; the BOM is stripped per line.
     lines = []
     pending = ""
-    for raw in text.splitlines():
-        line = raw.lstrip("\ufeff")
-        if line.endswith("\\") and not line.endswith("\\\\"):
+    for raw in text.split("\n"):
+        line = raw.removesuffix("\r").lstrip("\ufeff")
+        if line.endswith("\\"):
             pending += line[:-1]
             continue
         lines.append(pending + line)
         pending = ""
-    if pending:
-        lines.append(pending)
     sections = {}
     current = None
     for line in lines:
@@ -106,12 +106,21 @@ def parse_pack_ini(text):
 
 
 def _read_pack_ini_file(path):
-    """A Pack.ini file as its [Group] fields, or {} when unreadable."""
-    try:
-        text = Path(path).read_text(encoding="utf-8-sig")
-    except (OSError, UnicodeError):
-        return {}
-    return parse_pack_ini(text)
+    """A Pack.ini file as its [Group] fields, or {} when unreadable.
+
+    The engine reads bytes and never decodes, so a Pack.ini saved
+    in an older Windows encoding (Notepad's "ANSI") still reads;
+    try UTF-8 first, then Windows-1252, which decodes every byte.
+    """
+    for encoding in ("utf-8-sig", "cp1252"):
+        try:
+            text = Path(path).read_text(encoding=encoding)
+        except UnicodeError:
+            continue
+        except OSError:
+            return {}
+        return parse_pack_ini(text)
+    return {}
 
 
 def _find_in_dir(directory, name):
@@ -186,7 +195,7 @@ def _resolve_in_dir(directory, value):
     except OSError:
         return None
     wanted = mask.lower()
-    for entry in sorted(entries):
+    for entry in sorted(entries, key=str.lower):
         if entry.startswith("._"):
             continue
         if _star_match(entry.lower(), wanted):
@@ -233,18 +242,19 @@ def _first_entry_with_ext(directory, ext):
     """The first entry (file or folder) with an extension, or None.
 
     The engine's GetDirListing returns entries in filesystem order;
-    sorting by name is the deterministic stand-in. The match is
-    case-insensitive, like the engine's file layer. Entries starting
-    with `._` are macOS AppleDouble companion files, not images, so
-    they are skipped — otherwise `._banner.png` sorts before
-    `banner.png` and wins.
+    sorting by name is the deterministic stand-in, case-insensitively
+    like the engine's file set (ordered by lower-cased name). The
+    match is case-insensitive, like the engine's file layer. Entries
+    starting with `._` are macOS AppleDouble companion files, not
+    images, so they are skipped — otherwise `._banner.png` sorts
+    before `banner.png` and wins.
     """
     try:
         entries = os.listdir(directory)
     except OSError:
         return None
     wanted = ext.lower()
-    for entry in sorted(entries):
+    for entry in sorted(entries, key=str.lower):
         if entry.startswith("._"):
             continue
         if entry.lower().endswith(wanted):
@@ -393,9 +403,13 @@ def make_sort_string(text):
 
     Upper-cases the string, drops one leading `.`, and prefixes `~`
     (char 126) when the first character is not A-Z or 0-9, so names
-    starting with a symbol sort last.
+    starting with a symbol sort last. An empty string stays empty:
+    the engine only prefixes `~` inside `if (s.size() > 0)`, so a
+    song with no subtitle sorts before one with a subtitle.
     """
     upper = (text or "").upper()
+    if not upper:
+        return ""
     if upper.startswith("."):
         upper = upper[1:]
     if not upper or not (("A" <= upper[0] <= "Z")
