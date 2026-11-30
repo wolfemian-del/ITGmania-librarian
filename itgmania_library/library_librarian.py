@@ -660,6 +660,7 @@ class LibraryApp:
             self.table_frame.pack_forget()
             self.tree_frame.pack(side="left", fill="both", expand=True)
             self._refresh_pack_data()
+            self._apply_view_controls()
         self.progress = ttk.Progressbar(self.root, mode="indeterminate", style="Horizontal.TProgressbar")
         self.progress.pack(fill="x", padx=scale_pixels(18, self._dpi_scale), pady=(0, scale_pixels(4, self._dpi_scale)))
         footer = tk.Frame(self.root, bg=theme.BG_WINDOW, padx=scale_pixels(18, self._dpi_scale), pady=scale_pixels(7, self._dpi_scale))
@@ -1053,6 +1054,21 @@ class LibraryApp:
         self._pack_data = library_packs.read_pack_data(
             pack_names, song_roots(cache_path, install_root))
 
+    def _apply_view_controls(self):
+        """Set the view-dependent controls from the active view.
+
+        Build course is disabled in tree mode (a selected song does
+        not import to it) and enabled in flat mode. The switch calls
+        this, and so does the startup branch in _build — the view
+        choice is remembered, so an app that starts in tree mode
+        must grey the button out without waiting for a switch
+        (Claude's finding 1 on #298).
+        """
+        if self._course_button is None:
+            return
+        self._course_button.configure(
+            state="disabled" if self._tree_view_active() else "normal")
+
     def _switch_view(self):
         """Switch between the flat table and the pack/series tree.
 
@@ -1073,14 +1089,11 @@ class LibraryApp:
             self.tree_frame.pack(side="left", fill="both", expand=True)
             self._refresh_pack_data()
             self._tree.refresh_tree()
-            if self._course_button is not None:
-                self._course_button.configure(state="disabled")
         else:
             self.tree_frame.pack_forget()
             self.table_frame.pack(side="left", fill="both", expand=True)
             self._table.refresh_table()
-            if self._course_button is not None:
-                self._course_button.configure(state="normal")
+        self._apply_view_controls()
         self._save_settings()
 
     def _play_preview(self, path, start, length):

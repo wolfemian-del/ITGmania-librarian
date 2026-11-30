@@ -1823,6 +1823,35 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
         finally:
             root.destroy()
 
+    def test_starting_in_tree_mode_greys_out_build_course(self):
+        # Claude's finding 1 on #298: the view choice is remembered,
+        # so an app that starts in tree mode must grey out Build
+        # course right away — the disable cannot wait for a switch.
+        # The startup branch has no test of its own (mutation R7,
+        # dropping the frame swap, survived), so this test also pins
+        # that the tree frame is mapped and the table frame is not.
+        if app.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError:
+            self.skipTest("No display available for Tk")
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                settings_path = Path(directory) / "settings.json"
+                settings_path.write_text(
+                    '{"show_tree_view": true}', encoding="utf-8")
+                with patch.object(app.LibraryApp, "_settings_file_path",
+                                 staticmethod(lambda: settings_path)):
+                    application = app.LibraryApp(root)
+                root.update()
+                self.assertTrue(application.tree_frame.winfo_ismapped())
+                self.assertFalse(application.table_frame.winfo_ismapped())
+                self.assertEqual(
+                    application._course_button.cget("state"), "disabled")
+        finally:
+            root.destroy()
+
 class LiveSelectAllTests(unittest.TestCase):
     """Ctrl+A in the results table in a real window (issue #36): the key
     event on the focused tree selects every displayed row, and the
