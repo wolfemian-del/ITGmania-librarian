@@ -756,6 +756,41 @@ class BannerStripTests(unittest.TestCase):
                  for c in strip._count_label.configure.call_args_list]
         self.assertIn("2 songs", texts)
 
+    def test_a_long_title_wraps_at_the_banners_width(self):
+        # Greptile P1: the strip's text labels had no width limit,
+        # so a long DisplayTitle widened the strip past the banner
+        # and squeezed the tree — at a 900-pixel window a very long
+        # title hid the tree entirely. The text wraps at the
+        # banner's display width instead.
+        def photo_factory(image):
+            photo = Mock()
+            photo.width.return_value = image.size[0]
+            return photo
+        with tempfile.TemporaryDirectory() as directory:
+            banner = write_image(Path(directory) / "banner.png",
+                                 size=(100, 50))
+            strip, _label = make_strip(
+                images.ImageCache(photo_factory))
+            strip._cache.get(banner, strip._box)
+            strip.show(banner, "X" * 120, "Y" * 120, 3)
+            for label in (strip._title_label, strip._folder_label,
+                          strip._count_label):
+                widths = [c.kwargs.get("wraplength")
+                          for c in label.configure.call_args_list]
+                self.assertIn(100, widths)
+
+    def test_a_long_title_wraps_at_the_default_width_without_a_banner(self):
+        # Without a banner the strip shows the placeholder, so the
+        # text wraps at the default width (256) instead of widening
+        # the strip.
+        strip, _label = make_strip(None)
+        strip.show(None, "X" * 120, "Y" * 120, 3)
+        for label in (strip._title_label, strip._folder_label,
+                      strip._count_label):
+            widths = [c.kwargs.get("wraplength")
+                      for c in label.configure.call_args_list]
+            self.assertIn(256, widths)
+
 
 if __name__ == "__main__":
     unittest.main()

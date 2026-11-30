@@ -230,11 +230,42 @@ class BannerStrip:
         """Show a Tk image on the strip, keeping it referenced."""
         self._image = photo
         self._image_label.configure(image=photo, text="")
+        self._set_text_width(self._photo_width(photo))
 
     def _show_placeholder(self):
         """Show the placeholder where there is no banner to show."""
         self._image = None
         self._image_label.configure(image="", text=_NO_BANNER)
+        self._set_text_width(
+            scale_pixels(_STRIP_DEFAULT_WIDTH, self._dpi_scale))
+
+    def _set_text_width(self, width):
+        """Wrap the strip's text at the banner's display width.
+
+        The text labels have no width limit of their own, so a long
+        DisplayTitle or folder name would widen the strip past the
+        banner and squeeze the tree — at a 900-pixel window a very
+        long title hid the tree entirely. Wrapping the text at the
+        banner's width keeps the strip as wide as the banner.
+        """
+        self._title_label.configure(wraplength=width)
+        self._folder_label.configure(wraplength=width)
+        self._count_label.configure(wraplength=width)
+
+    def _photo_width(self, photo):
+        """The display width of a Tk photo, or the box width.
+
+        A real PhotoImage reports its width; a test double (a plain
+        string, or a Mock without a numeric width) does not, so the
+        box width — the widest a banner can display — is the
+        fallback. The lookup is best-effort: any failure falls back
+        to the box width, which is always safe.
+        """
+        try:
+            width = photo.width()
+        except Exception:
+            return self._box[0]
+        return width if isinstance(width, int) else self._box[0]
 
 
 class LibraryTree:
