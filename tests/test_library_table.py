@@ -86,7 +86,7 @@ def make_table(column_order=None, column_widths=None,
                visible_columns=None, column_visibility=None,
                group_visibility=None, rows=(), show_rows=None,
                save_settings=None, count_label=None, dpi_scale=1.0,
-               on_open_row=None, tree=None):
+               on_open_row=None, tree=None, is_active=None):
     """A real LibraryTable on fake Tk objects, plus the Mock tree it built.
 
     The Treeview and scrollbars are patched to Mocks (the table creates
@@ -141,7 +141,7 @@ def make_table(column_order=None, column_widths=None,
             seed, count_label if count_label is not None else Mock(),
             save_settings if save_settings is not None else Mock(),
             show_rows if show_rows is not None else Mock(),
-            on_open_row=on_open_row)
+            on_open_row=on_open_row, is_active=is_active)
     # The app subscribes the table's filter-change refresh to the
     # filter once the table exists; the filter's rows were set before
     # that, so the setup itself does not refresh.
@@ -845,6 +845,30 @@ class RefreshDeliversRowsTests(unittest.TestCase):
         show_rows.assert_called_once_with(rows)
         table.count_label.set.assert_called_once_with(
             "2 charts shown · 2 total")
+
+
+class TablePausedInTreeViewTests(unittest.TestCase):
+    """The flat table does not refresh while the tree view is active
+    (Proposal 0025, stage 2): its subscribed refresh is gated on the
+    view, so a filter change while hidden rebuilds nothing."""
+
+    def test_refresh_on_filter_change_does_nothing_when_inactive(self):
+        rows = [{"Title": "Song A", "Pack": "Pack1",
+                 "Type": "dance-single", "Difficulty": "Hard",
+                 "Grade": "", "Meter": 10, "Time": 60}]
+        table, tree = make_table(rows=rows, is_active=lambda: False)
+        table.refresh_on_filter_change()
+        tree.insert.assert_not_called()
+
+    def test_refresh_on_filter_change_runs_when_active(self):
+        rows = [{"Title": "Song A", "Pack": "Pack1",
+                 "Type": "dance-single", "Difficulty": "Hard",
+                 "Grade": "", "Meter": 10, "Time": 60}]
+        table, tree = make_table(rows=rows, is_active=lambda: True)
+        tree.insert.side_effect = ["item0"]
+        with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
+            table.refresh_on_filter_change()
+        tree.insert.assert_called()
 
 
 class RebindingHazardTests(unittest.TestCase):

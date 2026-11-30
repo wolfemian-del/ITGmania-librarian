@@ -1,0 +1,503 @@
+"""Tests for the pack and series tree view (Proposal 0025, stage 2).
+
+Headless: the tree is built on fake Tk objects (the Treeview and
+scrollbar are patched to fakes in), so these run without a display.
+The live tree tests (opening a song page from a song row on a real
+window, the view switch) stay in tests/test_library_librarian.py —
+the windows-ui job runs exactly two test files, and a new file would
+need a workflow edit only the owner can make.
+"""
+
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from itgmania_library import library_packs as packs
+from itgmania_library.library_filter import LibraryFilter
+from itgmania_library.library_tree import LibraryTree
+
+
+class _ValueVar:
+    """A minimal value-carrying stand-in for a Tk variable: get/set over a
+    stored string, so tests can preset a value and observe the result."""
+
+    def __init__(self, value, on_set=None):
+        self.value = value
+        self.on_set = on_set
+        self._traces = []
+
+    def get(self):
+        return self.value
+
+    def set(self, value):
+        self.value = value
+        if self.on_set is not None:
+            self.on_set()
+        for callback in self._traces:
+            callback()
+
+    def trace_add(self, mode, callback):
+        """Record a write-trace callback, like tk.Variable.trace_add; set() fires it."""
+        self._traces.append(callback)
+        return f"trace-{len(self._traces)}"
+
+
+def make_filter(rows=()):
+    """A real LibraryFilter on _ValueVars, holding the given rows."""
+    search_var = _ValueVar("")
+    filt = LibraryFilter(
+        search_var, _ValueVar("All packs"), _ValueVar("All types"),
+        _ValueVar("All difficulties"), _ValueVar(False),
+        Mock(), Mock(), Mock(), Mock(), Mock())
+    filt.set_rows(list(rows))
+    return filt
+
+
+class FakeTreeview:
+    """A minimal in-memory Treeview that keeps the hierarchy.
+
+    The tree tests need a tree that actually keeps state — a Mock
+    returns the same item for every insert and forgets parents — so
+    this fake models the parts LibraryTree uses: insert, delete,
+    get_children, item, focus, and the bind/configure calls it makes
+    while being built. Everything else is a no-op.
+    """
+
+    def __init__(self):
+        self._items = {}
+        self._children = {"": []}
+        self._focus = ""
+        self._counter = 0
+        # The headings and columns the tree sets while being built,
+        # so tests can pin the layout (one label, in #0).
+        self.headings = {}
+        self.columns = {}
+        # The region identify_region reports for any point; tests set
+        # it to "heading" or "nothing" for the blank-click guard.
+        self.region = "cell"
+
+    def identify_region(self, x, y):
+        return self.region
+
+    def insert(self, parent, index, text="", values=(), **kwargs):
+        item = f"item{self._counter}"
+        self._counter += 1
+        self._items[item] = {"text": text, "values": tuple(values)}
+        self._children.setdefault(parent, []).append(item)
+        self._children[item] = []
+        return item
+
+    def delete(self, *items):
+        for item in items:
+            self._items.pop(item, None)
+            for children in self._children.values():
+                if item in children:
+                    children.remove(item)
+            self._children.pop(item, None)
+            if item == self._focus:
+                self._focus = ""
+
+    def get_children(self, item=""):
+        return list(self._children.get(item, []))
+
+    def item(self, item, option=None):
+        if option is None:
+            return dict(self._items.get(item, {}))
+        return self._items.get(item, {}).get(option)
+
+    def focus(self, item=None):
+        if item is not None:
+            self._focus = item
+        return self._focus
+
+    def configure(self, **kwargs):
+        return None
+
+    def heading(self, column, text=None):
+        if text is not None:
+            self.headings[column] = text
+        return None
+
+    def column(self, column, **kwargs):
+        self.columns[column] = kwargs
+        return None
+
+    def bind(self, event, callback, add=None):
+        return None
+
+    def grid(self, **kwargs):
+        return None
+
+    def yview(self, *args):
+        return None
+
+
+def make_tree(rows=(), pack_data=None, show_rows=None, on_open_song=None,
+              is_active=None, count_label=None):
+    """A real LibraryTree on a FakeTreeview, plus the fake it built.
+
+    The Treeview and scrollbar are patched to fakes, and the Frame
+    call (the tree container) is patched to a Mock, so no display
+    is needed; the filter is real, so refresh_tree reads the rows
+    it returns. pack_data is the mapping the tree reads through
+    (a dict, or a callable returning one).
+    """
+    fake = FakeTreeview()
+    if pack_data is None:
+        pack_data = {}
+    if not callable(pack_data):
+        data = pack_data
+        pack_data = lambda: data
+    filt = make_filter(rows)
+    with patch("itgmania_library.library_tree.ttk.Treeview",
+               return_value=fake), patch(
+                   "itgmania_library.library_tree.ttk.Scrollbar",
+                   return_value=Mock()), patch(
+                       "itgmania_library.library_tree.tk.Frame",
+                       return_value=Mock()), patch(
+                           "itgmania_library.library_tree.tk.Label",
+                           return_value=Mock()):
+        tree = LibraryTree(Mock(), filt, 1.0, pack_data,
+                           show_rows or Mock(),
+                           on_open_song=on_open_song,
+                           is_active=is_active,
+                           count_label=count_label)
+    return tree, fake, filt
+
+
+def row(pack, title, subtitle="", course_path=None, difficulty="Challenge",
+        steps_type="dance-single"):
+    """One chart row, as the filter holds it.
+
+    Course path is the song folder, as the cache reader stores it
+    (the directory, not the chart file), so two charts for one song
+    share a course path and two songs never do.
+    """
+    return {"Pack": pack, "Title": title, "Subtitle": subtitle,
+            "Course path": course_path or f"/Songs/{pack}/{title}",
+            "Difficulty": difficulty, "Type": steps_type,
+            "Chart": "Single Challenge"}
+
+
+def info(pack, series="", display_title=None, sort_title=None,
+         ignored=False):
+    """A PackInfo for a pack, with the fields the tree shows.
+
+    folder is set (a real PackInfo from read_pack_data always has one
+    for a pack the roots hold); a PackInfo with folder None is a
+    "Series unknown" pack, which is what the unknown-group test wants.
+    """
+    from pathlib import Path
+    return packs.PackInfo(
+        pack=pack, series=series,
+        display_title=display_title if display_title is not None else pack,
+        sort_title=sort_title if sort_title is not None else pack,
+        folder=Path("/Songs") / pack, folders=(Path("/Songs") / pack,),
+        pack_ini_ignored=ignored)
+
+
+def tree_texts(fake, item=""):
+    """The tree's rows as (depth, text, values) tuples, in order."""
+    out = []
+    for child in fake.get_children(item):
+        values = fake.item(child, "values")
+        out.append((fake.item(child, "text"), values))
+        out.extend(tree_texts(fake, child))
+    return out
+
+
+class TreeStructureTests(unittest.TestCase):
+    def test_series_parents_pack_rows_and_song_rows(self):
+        rows = [row("Alpha", "Song A"), row("Alpha", "Song B"),
+                row("Beta", "Song C")]
+        data = {"Alpha": info("Alpha", series="Series 1"),
+                "Beta": info("Beta", series="Series 1")}
+        tree, fake, _ = make_tree(rows, data)
+        tree.refresh_tree()
+        texts = tree_texts(fake)
+        self.assertEqual(texts[0], ("Series 1", ("", 3)))
+        self.assertEqual(texts[1], ("Alpha", ("Alpha", 2)))
+        self.assertEqual(texts[2], ("Song A", ("", "")))
+        self.assertEqual(texts[3], ("Song B", ("", "")))
+        self.assertEqual(texts[4], ("Beta", ("Beta", 1)))
+        self.assertEqual(texts[5], ("Song C", ("", "")))
+
+    def test_each_row_shows_its_label_once_in_the_name_column(self):
+        # The label lives in the tree (#0) column, headed "Name" —
+        # there is no separate Name column repeating it.
+        tree, fake, _ = make_tree(
+            [row("Alpha", "Song A")],
+            {"Alpha": info("Alpha", series="S")})
+        tree.refresh_tree()
+        self.assertEqual(fake.headings.get("#0"), "Name")
+        self.assertEqual(sorted(fake.headings), ["#0", "Folder", "Songs"])
+        texts = tree_texts(fake)
+        self.assertEqual(texts[1], ("Alpha", ("Alpha", 1)))
+
+    def test_pack_row_shows_display_title_and_folder_name(self):
+        rows = [row("ddr-extreme", "Song A")]
+        data = {"ddr-extreme": info("ddr-extreme", series="DDR",
+                                     display_title="DDR EXTREME")}
+        tree, fake, _ = make_tree(rows, data)
+        tree.refresh_tree()
+        texts = tree_texts(fake)
+        self.assertEqual(texts[1],
+                         ("DDR EXTREME", ("ddr-extreme", 1)))
+
+    def test_pack_ini_ignored_hint_on_the_pack_row(self):
+        rows = [row("Alpha", "Song A")]
+        data = {"Alpha": info("Alpha", series="S", ignored=True)}
+        tree, fake, _ = make_tree(rows, data)
+        tree.refresh_tree()
+        texts = tree_texts(fake)
+        self.assertEqual(texts[1][0], "Alpha (Pack.ini ignored)")
+
+    def test_no_series_and_series_unknown_groups(self):
+        rows = [row("Alpha", "Song A"), row("Ghost", "Song B")]
+        data = {"Alpha": info("Alpha", series="")}
+        tree, fake, _ = make_tree(rows, data)
+        tree.refresh_tree()
+        texts = tree_texts(fake)
+        self.assertEqual(texts[0][0], "No series")
+        self.assertEqual(texts[3][0], "Series unknown")
+
+    def test_a_pack_missing_from_the_pack_data_is_series_unknown(self):
+        # The Pack.ini read has not covered this pack (a stale mapping
+        # after a load): it is unknown, never silently "No series".
+        rows = [row("Alpha", "Song A")]
+        tree, fake, _ = make_tree(rows, {})
+        tree.refresh_tree()
+        texts = tree_texts(fake)
+        self.assertEqual(texts[0][0], "Series unknown")
+
+    def test_counts_are_distinct_songs_not_chart_rows(self):
+        # Two charts for one song count once; two songs count twice.
+        rows = [row("Alpha", "Song A",
+                    course_path="/Songs/Alpha/A"),
+                row("Alpha", "Song A",
+                    course_path="/Songs/Alpha/A",
+                    difficulty="Hard"),
+                row("Alpha", "Song B",
+                    course_path="/Songs/Alpha/B")]
+        data = {"Alpha": info("Alpha", series="S")}
+        tree, fake, _ = make_tree(rows, data)
+        tree.refresh_tree()
+        texts = tree_texts(fake)
+        self.assertEqual(texts[0][1][1], 2)
+        self.assertEqual(texts[1][1][1], 2)
+
+    def test_songs_inside_a_pack_sort_by_title_not_load_order(self):
+        rows = [row("Alpha", "Zebra"), row("Alpha", "Apple"),
+                row("Alpha", "Mango")]
+        data = {"Alpha": info("Alpha", series="S")}
+        tree, fake, _ = make_tree(rows, data)
+        tree.refresh_tree()
+        texts = tree_texts(fake)
+        self.assertEqual([t[0] for t in texts[2:]],
+                         ["Apple", "Mango", "Zebra"])
+
+    def test_song_row_shows_the_subtitle(self):
+        rows = [row("Alpha", "Song A", subtitle="Remix")]
+        data = {"Alpha": info("Alpha", series="S")}
+        tree, fake, _ = make_tree(rows, data)
+        tree.refresh_tree()
+        texts = tree_texts(fake)
+        self.assertEqual(texts[2][0], "Song A — Remix")
+
+    def test_empty_rows_give_an_empty_tree(self):
+        tree, fake, _ = make_tree([], {})
+        tree.refresh_tree()
+        self.assertEqual(tree_texts(fake), [])
+
+
+class TreeCountTests(unittest.TestCase):
+    def test_refresh_writes_the_footer_count_in_the_tables_shape(self):
+        rows = [row("Alpha", "Song A"), row("Alpha", "Song B"),
+                row("Beta", "Song C")]
+        label = _ValueVar("0 charts")
+        tree, _, _ = make_tree(
+            rows, {"Alpha": info("Alpha", series="S"),
+                   "Beta": info("Beta", series="S")},
+            count_label=label)
+        tree.refresh_tree()
+        self.assertEqual(label.get(), "3 songs shown · 3 total")
+
+    def test_refresh_counts_a_song_once_no_matter_its_charts(self):
+        # The tree's rows are songs, so the footer counts distinct
+        # songs — a song with two charts is one shown song, not two.
+        rows = [row("Alpha", "Song A", difficulty="Challenge"),
+                row("Alpha", "Song A", difficulty="Hard"),
+                row("Beta", "Song B")]
+        label = _ValueVar("0 charts")
+        tree, _, _ = make_tree(
+            rows, {"Alpha": info("Alpha", series="S"),
+                   "Beta": info("Beta", series="S")},
+            count_label=label)
+        tree.refresh_tree()
+        self.assertEqual(label.get(), "2 songs shown · 2 total")
+
+    def test_refresh_writes_the_invalid_search_hint(self):
+        # An unreadable directive matches nothing, so the tree is
+        # empty — but the footer still names the unreadable value,
+        # in the table's shape.
+        rows = [row("Alpha", "Song A")]
+        label = _ValueVar("0 charts")
+        tree, _, filt = make_tree(
+            rows, {"Alpha": info("Alpha", series="S")},
+            count_label=label)
+        filt.search_var.set("meter:abc")
+        tree.refresh_tree()
+        self.assertEqual(
+            label.get(),
+            "0 songs shown · 1 total — Can't read the value in "
+            "meter:abc")
+
+    def test_refresh_with_no_count_label_writes_nothing(self):
+        tree, _, _ = make_tree([row("Alpha", "Song A")], {})
+        tree.refresh_tree()  # no error, no label to write
+
+
+class TreeFilterTests(unittest.TestCase):
+    def test_a_filter_change_re_renders_the_tree(self):
+        rows = [row("Alpha", "Song A"), row("Beta", "Song B")]
+        data = {"Alpha": info("Alpha", series="S"),
+                "Beta": info("Beta", series="S")}
+        tree, fake, filt = make_tree(rows, data)
+        tree.refresh_tree()
+        self.assertEqual(len(tree_texts(fake)), 5)
+        filt.set_rows([rows[0]])
+        tree.refresh_on_filter_change()
+        self.assertEqual(len(tree_texts(fake)), 3)
+
+    def test_the_tree_pushes_the_filtered_rows_to_the_panel(self):
+        rows = [row("Alpha", "Song A"), row("Beta", "Song B")]
+        pushed = []
+        tree, _, _ = make_tree(rows, {}, show_rows=pushed.append)
+        tree.refresh_tree()
+        self.assertEqual(pushed, [rows])
+
+    def test_refresh_does_nothing_when_the_tree_is_not_active(self):
+        rows = [row("Alpha", "Song A")]
+        tree, fake, _ = make_tree(rows, {}, is_active=lambda: False)
+        tree.refresh_on_filter_change()
+        self.assertEqual(tree_texts(fake), [])
+
+    def test_refresh_runs_when_the_tree_is_active(self):
+        rows = [row("Alpha", "Song A")]
+        tree, fake, _ = make_tree(rows, {}, is_active=lambda: True)
+        tree.refresh_on_filter_change()
+        self.assertEqual(len(tree_texts(fake)), 3)
+
+
+class TreeOpenSongTests(unittest.TestCase):
+    def _song_item(self, fake):
+        # The first song row: series -> pack -> song.
+        series = fake.get_children("")[0]
+        pack = fake.get_children(series)[0]
+        return fake.get_children(pack)[0]
+
+    def test_opening_a_song_row_hands_over_its_chart_rows(self):
+        rows = [row("Alpha", "Song A",
+                    course_path="/Songs/Alpha/A"),
+                row("Alpha", "Song A",
+                    course_path="/Songs/Alpha/A",
+                    difficulty="Hard"),
+                row("Alpha", "Song B",
+                    course_path="/Songs/Alpha/B")]
+        opened = []
+        tree, fake, _ = make_tree(
+            rows, {"Alpha": info("Alpha", series="S")},
+            on_open_song=opened.append)
+        tree.refresh_tree()
+        song_item = self._song_item(fake)
+        tree._open_song(song_item)
+        self.assertEqual(len(opened), 1)
+        self.assertEqual(len(opened[0]), 2)
+        self.assertEqual({r["Difficulty"] for r in opened[0]},
+                         {"Challenge", "Hard"})
+
+    def test_opening_a_series_or_pack_row_does_nothing(self):
+        rows = [row("Alpha", "Song A")]
+        opened = []
+        tree, fake, _ = make_tree(
+            rows, {"Alpha": info("Alpha", series="S")},
+            on_open_song=opened.append)
+        tree.refresh_tree()
+        series = fake.get_children("")[0]
+        pack = fake.get_children(series)[0]
+        tree._open_song(series)
+        tree._open_song(pack)
+        self.assertEqual(opened, [])
+
+    def test_opening_with_no_callback_does_nothing(self):
+        rows = [row("Alpha", "Song A")]
+        tree, fake, _ = make_tree(rows, {"Alpha": info("Alpha", series="S")})
+        tree.refresh_tree()
+        song_item = self._song_item(fake)
+        tree._open_song(song_item)  # no error, no callback
+
+    def test_double_click_on_a_heading_opens_nothing(self):
+        rows = [row("Alpha", "Song A")]
+        opened = []
+        tree, fake, _ = make_tree(
+            rows, {"Alpha": info("Alpha", series="S")},
+            on_open_song=opened.append)
+        tree.refresh_tree()
+        fake.focus(self._song_item(fake))
+        fake.region = "heading"
+        tree._open_focused_song(Mock())
+        self.assertEqual(opened, [])
+
+    def test_double_click_on_blank_space_opens_nothing(self):
+        rows = [row("Alpha", "Song A")]
+        opened = []
+        tree, fake, _ = make_tree(
+            rows, {"Alpha": info("Alpha", series="S")},
+            on_open_song=opened.append)
+        tree.refresh_tree()
+        fake.focus(self._song_item(fake))
+        fake.region = "nothing"
+        tree._open_focused_song(Mock())
+        self.assertEqual(opened, [])
+
+    def test_double_click_on_a_cell_opens_the_focused_song(self):
+        rows = [row("Alpha", "Song A")]
+        opened = []
+        tree, fake, _ = make_tree(
+            rows, {"Alpha": info("Alpha", series="S")},
+            on_open_song=opened.append)
+        tree.refresh_tree()
+        fake.focus(self._song_item(fake))
+        fake.region = "cell"
+        tree._open_focused_song(Mock())
+        self.assertEqual(len(opened), 1)
+
+    def test_double_click_on_the_name_opens_the_focused_song(self):
+        # Greptile P1 on #298 (Revision 4 regression): the label lives
+        # in the tree (#0) column, which Tk reports as the "tree"
+        # region, so a double-click on the song's name must open the
+        # page just as a double-click on a data cell does.
+        rows = [row("Alpha", "Song A")]
+        opened = []
+        tree, fake, _ = make_tree(
+            rows, {"Alpha": info("Alpha", series="S")},
+            on_open_song=opened.append)
+        tree.refresh_tree()
+        fake.focus(self._song_item(fake))
+        fake.region = "tree"
+        tree._open_focused_song(Mock())
+        self.assertEqual(len(opened), 1)
+
+    def test_enter_opens_the_focused_song_without_a_mouse_position(self):
+        # The key path has no mouse position, so it keeps opening the
+        # focused row even when the pointer sits over a heading.
+        rows = [row("Alpha", "Song A")]
+        opened = []
+        tree, fake, _ = make_tree(
+            rows, {"Alpha": info("Alpha", series="S")},
+            on_open_song=opened.append)
+        tree.refresh_tree()
+        fake.focus(self._song_item(fake))
+        fake.region = "heading"
+        tree._open_focused_song_key()
+        self.assertEqual(len(opened), 1)

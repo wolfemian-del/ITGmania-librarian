@@ -42,6 +42,7 @@ TK_MODULES = frozenset((
     "distribution_panel",
     "library_loader",
     "library_table",
+    "library_tree",
     "library_librarian",
     "song_page",
 ))
@@ -52,6 +53,7 @@ TK_MODULES = frozenset((
 LAYERS = {
     "library_librarian": 5,
     "library_table": 4,
+    "library_tree": 4,
     "library_loader": 3,
     "library_stores": 3,
     "advanced_search": 3,
