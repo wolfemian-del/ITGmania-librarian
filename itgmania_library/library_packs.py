@@ -1,0 +1,554 @@
+"""Pack and series data (Proposal 0025, stage 1b).
+
+Tk-free helpers for the pack/series view: reading Pack.ini from each
+pack's real folder, resolving pack and series banners, grouping packs
+into series runs in the game's order, and the ordered-songs seam the
+song-page Previous/Next navigation (issue #263) will use. The cache
+carries no Series, so this is the one new read: one small Pack.ini per
+pack folder, plus a directory listing per pack for the banner search.
+It runs after a scan and when the view opens, never inside the scan
+worker, and never touches the snapshot (Proposal 0025, D8).
+
+The parser copies the engine's IniFile rules (v1.3.0, IniFile.cpp
+and Group.cpp, read by Claude 2026-11-22): exact `[Group]`, case
+-sensitive keys, trim only `\\r\\n\\t `, first `=` splits, last
+duplicate wins, comments and line continuation as the engine has
+them. The `Version=` gate, the banner rules and the sort order are
+the engine's too (see the functions' docstrings).
+
+Tests: tests/test_library_packs.py.
+"""
+
+import dataclasses
+import os
+from pathlib import Path
+
+__all__ = [
+    "PackInfo",
+    "SeriesGroup",
+    "SongEntry",
+    "group_packs",
+    "make_sort_string",
+    "ordered_songs",
+    "parse_pack_ini",
+    "read_pack_data",
+    "resolve_series_banner",
+]
+
+# The Pack.ini fields the view reads (Group.cpp:98-117). Year is read
+# for free with the rest; Version is read only for the gate (a Pack.ini
+# without a non-empty Version= is ignored whole); TranslitTitle is not
+# needed (the tree uses Title/Subtitle as the sort approximation,
+# Proposal 0025 §4).
+_PACK_INI_FIELDS = ("DisplayTitle", "SortTitle", "Series", "Banner",
+                    "SeriesBanner", "Year", "Version")
+
+# The banner extensions, in the order the pack-banner search tries
+# them (Proposal 0025 §4).
+_BANNER_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".bmp")
+
+# The characters the engine's Trim strips (RageUtil.h:443).
+_TRIM_CHARS = "\r\n\t "
+
+
+def parse_pack_ini(text):
+    """A Pack.ini text as its [Group] fields, or {} with no [Group].
+
+    The engine's IniFile rules (IniFile.cpp:37-114): a UTF-8 BOM is
+    removed per line; a line ending in `\\` joins with the next (any
+    trailing backslash, one erased), and a continuation still pending
+    at end of file is dropped; lines split only at `\\n` (a preceding
+    `\\r` is dropped); blank lines and lines starting `;`, `#`, `//`
+    or `--` are comments; a section header is a line that starts with
+    `[` and ends with `]`, its name untrimmed and case-sensitive, and
+    a repeated header re-opens the first section; a `key=value` line
+    before any header is ignored; the line splits at the first `=`;
+    only the key is trimmed here, and a line with no `=` or an empty
+    key is skipped. Keys are exact and case-sensitive, and a duplicate
+    key is last-wins. Values are trimmed of `\\r\\n\\t ` when read
+    (Group.cpp:98-117), which this does for the [Group] values.
+    """
+    if not isinstance(text, str):
+        return {}
+    # Join line continuations first (a trailing backslash joins the
+    # next line), then split into lines; the BOM is stripped per line.
+    lines = []
+    pending = ""
+    for raw in text.split("\n"):
+        line = raw.removesuffix("\r").lstrip("\ufeff")
+        if line.endswith("\\"):
+            pending += line[:-1]
+            continue
+        lines.append(pending + line)
+        pending = ""
+    sections = {}
+    current = None
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith((";", "#", "//", "--")):
+            continue
+        # A section header starts with `[` and ends with `]` on the raw
+        # line — leading or trailing whitespace breaks it — and the
+        # name is everything between, untrimmed and case-sensitive.
+        if line.startswith("[") and line.endswith("]"):
+            current = line[1:-1]
+            sections.setdefault(current, {})
+            continue
+        if current is None or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip(_TRIM_CHARS)
+        if not key:
+            continue
+        sections[current][key] = value.strip(_TRIM_CHARS)
+    group = sections.get("Group", {})
+    return {key: group[key] for key in _PACK_INI_FIELDS if key in group}
+
+
+def _read_pack_ini_file(path):
+    """A Pack.ini file as its [Group] fields, or {} when unreadable.
+
+    The engine reads bytes and never decodes, so a Pack.ini saved
+    in an older Windows encoding (Notepad's "ANSI") still reads;
+    try UTF-8 first, then Windows-1252, which decodes every byte.
+    """
+    for encoding in ("utf-8-sig", "cp1252"):
+        try:
+            text = Path(path).read_text(encoding=encoding)
+        except UnicodeError:
+            continue
+        except OSError:
+            return {}
+        return parse_pack_ini(text)
+    return {}
+
+
+def _find_in_dir(directory, name):
+    """An entry in a directory by case-insensitive name, or None.
+
+    The engine's file layer matches names case-insensitively
+    (RageUtil_FileDB.cpp:24-30), so on a case-sensitive filesystem
+    the listing is compared lower-cased. `name` is a single entry
+    name, not a path.
+    """
+    try:
+        entries = os.listdir(directory)
+    except OSError:
+        return None
+    wanted = name.lower()
+    for entry in entries:
+        if entry.lower() == wanted:
+            return Path(directory) / entry
+    return None
+
+
+def _star_match(name, mask):
+    """Whether a name matches a mask where only `*` is a wildcard.
+
+    The engine's wildcard is `*` only, one or two of them
+    (SongManager.cpp:407-411); `?` and `[...]` are literal
+    characters, unlike fnmatch. Both sides arrive lower-cased.
+    """
+    parts = mask.split("*")
+    if len(parts) == 1:
+        return name == mask
+    if not name.startswith(parts[0]):
+        return False
+    rest = name[len(parts[0]):]
+    for part in parts[1:-1]:
+        found = rest.find(part)
+        if found < 0:
+            return False
+        rest = rest[found + len(part):]
+    return rest.endswith(parts[-1])
+
+
+def _resolve_in_dir(directory, value):
+    """A SeriesBanner value resolved in a directory, or None.
+
+    The engine's rule (SongManager.cpp:407-411): a directory listing
+    finds an entry with that name, file or folder, matched
+    case-insensitively, with one or two `*` wildcards allowed — and
+    `*` is the only wildcard: `?` and `[...]` are literal characters.
+    The value is relative to the directory; a subfolder such as
+    `art/series.png` works, the last element being the mask. Returns
+    the matched path, or None when nothing matches.
+    """
+    if not value:
+        return None
+    parts = value.replace("\\", "/").split("/")
+    parent = Path(directory)
+    for part in parts[:-1]:
+        if not part or part == ".":
+            continue
+        found = _find_in_dir(parent, part)
+        if found is None or not found.is_dir():
+            return None
+        parent = found
+    mask = parts[-1]
+    if not mask:
+        return None
+    if "*" not in mask:
+        return _find_in_dir(parent, mask)
+    try:
+        entries = os.listdir(parent)
+    except OSError:
+        return None
+    wanted = mask.lower()
+    for entry in sorted(entries, key=str.lower):
+        if entry.startswith("._"):
+            continue
+        if _star_match(entry.lower(), wanted):
+            return parent / entry
+    return None
+
+
+@dataclasses.dataclass(frozen=True)
+class PackInfo:
+    """What one pack's Pack.ini says, and where it came from.
+
+    pack:             the folder name, the join key everywhere
+    series:           the Series text ("" when the pack has none)
+    display_title:    DisplayTitle, falling back to the folder name
+    sort_title:       SortTitle, falling back to the folder name
+    banner:           the Banner= value ("" when none)
+    series_banner:    the SeriesBanner= value ("" when none)
+    year:             the Year= value ("" when none)
+    folder:           the pack folder that was found, or None when the
+                      folder is in no known Songs root ("Series unknown")
+    folders:          every root holding the pack folder, in root order
+                      — the merged view the banner search uses
+    pack_ini_found:   a Pack.ini file exists in that folder
+    pack_ini_ignored: a Pack.ini exists but lacks a valid Version=,
+                      so the game ignores the whole file (the tree shows
+                      a hint for this)
+    banner_path:      the resolved pack banner file, or None
+    """
+    pack: str
+    series: str = ""
+    display_title: str = ""
+    sort_title: str = ""
+    banner: str = ""
+    series_banner: str = ""
+    year: str = ""
+    folder: object = None
+    folders: tuple = ()
+    pack_ini_found: bool = False
+    pack_ini_ignored: bool = False
+    banner_path: object = None
+
+
+def _first_entry_with_ext(directory, ext):
+    """The first entry (file or folder) with an extension, or None.
+
+    The engine's GetDirListing returns entries in filesystem order;
+    sorting by name is the deterministic stand-in, case-insensitively
+    like the engine's file set (ordered by lower-cased name). The
+    match is case-insensitive, like the engine's file layer. Entries
+    starting with `._` are macOS AppleDouble companion files, not
+    images, so they are skipped — otherwise `._banner.png` sorts
+    before `banner.png` and wins.
+    """
+    try:
+        entries = os.listdir(directory)
+    except OSError:
+        return None
+    wanted = ext.lower()
+    for entry in sorted(entries, key=str.lower):
+        if entry.startswith("._"):
+            continue
+        if entry.lower().endswith(wanted):
+            return Path(directory) / entry
+    return None
+
+
+def _resolve_pack_banner_across(folders, banner_value, pack):
+    """The pack banner file for a pack's folders, or None.
+
+    The engine's rule (SongManager.cpp:625-678, AddGroup): the
+    explicit Banner= value first (a directory listing with the value
+    as the pattern), then any *.png file in the pack folder, then
+    *.jpg, *.jpeg, *.gif, *.bmp, then the same extensions for a file
+    named after the pack beside the pack folder. The first match in
+    that order wins; a match that is a folder, not a file, is a
+    placeholder, not a banner (it blocks later candidates). The pack
+    folder is a merged view over the roots that hold it, so each step
+    searches the folders in root order.
+    """
+    if banner_value:
+        for folder in folders:
+            match = _resolve_in_dir(folder, banner_value)
+            if match is not None:
+                return match if match.is_file() else None
+    for ext in _BANNER_EXTENSIONS:
+        for folder in folders:
+            match = _first_entry_with_ext(folder, ext)
+            if match is not None:
+                return match if match.is_file() else None
+    for ext in _BANNER_EXTENSIONS:
+        for folder in folders:
+            match = _find_in_dir(Path(folder).parent, pack + ext)
+            if match is not None:
+                return match if match.is_file() else None
+    return None
+
+
+def _pack_info_for(pack, roots):
+    """The PackInfo for one pack folder name, from the ordered roots.
+
+    The pack folder is taken from the first root (in song_roots order,
+    highest first) that holds it — the winning mount (G6: the later
+    mount wins, same as for media). The Pack.ini is opened through
+    the merged view, so the first root holding one wins, and a pack
+    split across roots takes the winning mount's Pack.ini; when the
+    first root's folder has none, a later root's is used. The banner
+    search uses the same merged view. A folder found in no root is
+    "Series unknown", never silently "No series".
+    """
+    folders = []
+    for root in roots:
+        candidate = Path(root) / pack
+        if candidate.is_dir():
+            folders.append(candidate)
+    if not folders:
+        return PackInfo(pack=pack, display_title=pack, sort_title=pack)
+    folder = folders[0]
+    pack_ini = None
+    for candidate in folders:
+        ini = _find_in_dir(candidate, "Pack.ini")
+        if ini is not None and ini.is_file():
+            pack_ini = ini
+            break
+    pack_ini_found = pack_ini is not None
+    fields = _read_pack_ini_file(pack_ini) if pack_ini_found else {}
+    # The Version= gate (Group.cpp:87-93,142-147): only a non-empty
+    # Version= lets the rest of the file be read. Any non-empty text
+    # counts, even "abc". Without it the whole file is ignored, Series
+    # included, and the pack carries the ignored hint.
+    ignored = bool(pack_ini_found) and not fields.get("Version", "")
+    if ignored:
+        fields = {}
+    series = fields.get("Series", "")
+    display_title = fields.get("DisplayTitle", "") or pack
+    sort_title = fields.get("SortTitle", "") or pack
+    banner_value = fields.get("Banner", "")
+    return PackInfo(
+        pack=pack,
+        series=series,
+        display_title=display_title,
+        sort_title=sort_title,
+        banner=banner_value,
+        series_banner=fields.get("SeriesBanner", ""),
+        year=fields.get("Year", ""),
+        folder=folder,
+        folders=tuple(folders),
+        pack_ini_found=pack_ini_found,
+        pack_ini_ignored=ignored,
+        banner_path=_resolve_pack_banner_across(
+            folders, banner_value, pack),
+    )
+
+
+def read_pack_data(pack_names, roots):
+    """The pack → PackInfo mapping for the given packs and roots.
+
+    A small Tk-free data function (Proposal 0025, D8): given the set
+    of Pack values from the loaded rows and the ordered song roots, it
+    returns what each pack's Pack.ini says and which banner the game
+    would choose. It does not touch the snapshot, the table, or the
+    filter. Pack.ini is read fresh each time, matching how the game
+    only reads it at load/reload.
+    """
+    return {pack: _pack_info_for(pack, roots) for pack in pack_names}
+
+
+def resolve_series_banner(series, pack_infos):
+    """The series banner file for a series, or None.
+
+    The engine's rule (SongManager.cpp:399-413,834-857): the first
+    pack in byte-order of folder name whose SeriesBanner value
+    resolves (a directory listing finds an entry with that name, file
+    or folder) wins. A value that resolves to a folder, or to a
+    non-image file, counts as resolved — it blocks later packs — but
+    shows a placeholder, not an image, so this returns None for it.
+    When no pack supplies a working banner, the fallback is the
+    alphabetically-first pack's ordinary banner, without skipping a
+    bannerless first pack. `pack_infos` is the packs in this series.
+    """
+    ordered = sorted(
+        [info for info in pack_infos if info.series == series],
+        key=lambda info: info.pack)
+    for info in ordered:
+        if not info.series_banner or not info.folders:
+            continue
+        resolved = None
+        for folder in info.folders:
+            resolved = _resolve_in_dir(folder, info.series_banner)
+            if resolved is not None:
+                break
+        if resolved is None:
+            continue
+        # It resolved, so later packs cannot supply one — but a folder
+        # or a non-image file is a placeholder, not a banner.
+        if resolved.is_file() and resolved.suffix.lower() in _BANNER_EXTENSIONS:
+            return resolved
+        return None
+    if not ordered:
+        return None
+    return ordered[0].banner_path
+
+
+def make_sort_string(text):
+    """The engine's MakeSortString (SongUtil.cpp:450-463).
+
+    Upper-cases the string, drops one leading `.`, and prefixes `~`
+    (char 126) when the first character is not A-Z or 0-9, so names
+    starting with a symbol sort last. An empty string stays empty:
+    the engine only prefixes `~` inside `if (s.size() > 0)`, so a
+    song with no subtitle sorts before one with a subtitle.
+    """
+    upper = (text or "").upper()
+    if not upper:
+        return ""
+    if upper.startswith("."):
+        upper = upper[1:]
+    if not upper or not (("A" <= upper[0] <= "Z")
+                         or ("0" <= upper[0] <= "9")):
+        return "~" + upper
+    return upper
+
+
+def pack_sort_key(info):
+    """A pack's sort key in the game's order (SongUtil.cpp:946-975).
+
+    `"1" + MakeSortString(series) + '\\x01' + MakeSortString(sort
+    title)` for a pack with a series, `"1" + MakeSortString(sort
+    title)` for a pack without one.
+    """
+    sort_title = make_sort_string(info.sort_title)
+    if info.series:
+        return "1" + make_sort_string(info.series) + "\x01" + sort_title
+    return "1" + sort_title
+
+
+@dataclasses.dataclass(frozen=True)
+class SeriesGroup:
+    """One run of packs under a series (or the no-series / unknown
+    buckets) in the tree's order.
+
+    series:  the Series text, "" for "No series", None for
+             "Series unknown"
+    packs:   the PackInfos in this group, in SortTitle order
+    """
+    series: object
+    packs: tuple
+
+
+def group_packs(pack_infos):
+    """The packs grouped into series runs in the game's order.
+
+    Sorts the packs by the engine's composite key, then groups by
+    runs of equal Series — so case-variant series ("ITL Online" vs
+    "ITL online") give repeated parent rows, not one merged group
+    (D9, G2). Packs with no Series sit under one "No series" group,
+    and packs whose folder was not found sit under one "Series
+    unknown" group, after the series groups: the series are the
+    primary organisation, the ungrouped packs follow, and the
+    unfound packs are last as the "couldn't find" bucket.
+    """
+    series_packs = [info for info in pack_infos
+                    if info.folder is not None and info.series]
+    no_series = [info for info in pack_infos
+                 if info.folder is not None and not info.series]
+    unknown = [info for info in pack_infos if info.folder is None]
+    groups = []
+    for info in sorted(series_packs, key=pack_sort_key):
+        if groups and groups[-1].series == info.series:
+            groups[-1] = SeriesGroup(
+                groups[-1].series, groups[-1].packs + (info,))
+        else:
+            groups.append(SeriesGroup(info.series, (info,)))
+    by_sort_title = lambda info: make_sort_string(info.sort_title)
+    if no_series:
+        groups.append(SeriesGroup(
+            "", tuple(sorted(no_series, key=by_sort_title))))
+    if unknown:
+        groups.append(SeriesGroup(
+            None, tuple(sorted(unknown, key=by_sort_title))))
+    return groups
+
+
+@dataclasses.dataclass(frozen=True)
+class SongEntry:
+    """One song in the active view's order, with its chart rows.
+
+    pack:        the pack folder name the song belongs to
+    song_folder: the song folder (the "Course path" directory)
+    rows:        the chart rows for that song, in the table's order
+    """
+    pack: str
+    song_folder: str
+    rows: tuple
+
+
+def ordered_songs(rows, pack_data):
+    """The songs in the active view's order, as SongEntries.
+
+    A pure function over the filtered chart rows plus the pack map —
+    the shared seam for the song-page Previous/Next accessor (issue
+    #263): that accessor returns the active view's order, the table's
+    in flat mode and the tree's in tree mode, and neither order is
+    read back from a Treeview. Songs are grouped by song folder within
+    each pack, ordered by the game's title rule (the transliterated
+    main title, then the transliterated subtitle, through
+    MakeSortString, ties by song file path, case-insensitively), using
+    Title/Subtitle as the approximation — the cache keeps no
+    transliterated fields (Proposal 0025 §4).
+    """
+    by_pack = {}
+    for row in rows:
+        by_pack.setdefault(row.get("Pack") or "", []).append(row)
+    known_packs = [pack for pack in by_pack if pack in pack_data]
+    groups = group_packs([pack_data[pack] for pack in known_packs])
+    entries = []
+    seen = set()
+    for group in groups:
+        for info in group.packs:
+            seen.add(info.pack)
+            entries.extend(_song_entries_for_pack(info.pack, by_pack))
+    # Packs the pack map does not know (no Pack.ini read yet) keep
+    # their rows, after the grouped packs, in Pack order.
+    for pack in sorted(set(by_pack) - seen):
+        entries.extend(_song_entries_for_pack(pack, by_pack))
+    return entries
+
+
+def _song_entries_for_pack(pack, by_pack):
+    """A pack's songs as SongEntries, in the game's title order."""
+    songs = {}
+    for row in by_pack.get(pack, []):
+        # "Course path" already is the song directory (the cache
+        # reader strips the .sm filename), so it is the song key
+        # as-is — stripping one more component would merge every
+        # song in the pack into one entry.
+        folder = row.get("Course path") or ""
+        songs.setdefault(folder, []).append(row)
+    return [SongEntry(pack=pack, song_folder=folder,
+                      rows=tuple(songs[folder]))
+            for folder in sorted(
+                songs, key=lambda f: _song_sort_key(f, songs[f]))]
+
+
+def _song_sort_key(folder, rows):
+    """A song folder's sort key: the game's title rule.
+
+    The transliterated main title, then the transliterated subtitle,
+    through MakeSortString, ties by song folder path,
+    case-insensitively — using Title/Subtitle as the approximation
+    (the cache keeps no transliterated fields). The first row carries
+    the song's title.
+    """
+    first = rows[0] if rows else {}
+    return (make_sort_string(first.get("Title") or ""),
+            make_sort_string(first.get("Subtitle") or ""),
+            folder.lower())

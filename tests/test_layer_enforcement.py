@@ -63,6 +63,7 @@ LAYERS = {
     "library_dialog_query": 2,
     "library_distribution": 2,
     "library_media": 2,
+    "library_packs": 2,
     "song_page": 2,
     "library_format": 1,
     "library_search": 1,

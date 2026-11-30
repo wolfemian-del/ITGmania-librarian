@@ -1,0 +1,679 @@
+"""Tests for the pack and series data module (Proposal 0025, stage 1b)."""
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from itgmania_library import library_packs as packs
+
+
+def _pack_ini(**fields):
+    lines = ["[Group]", "Version=2"]
+    for key, value in fields.items():
+        lines.append(f"{key}={value}")
+    return "\n".join(lines) + "\n"
+
+
+class ParsePackIniTests(unittest.TestCase):
+    """The Pack.ini parser against the engine's IniFile rules."""
+
+    def test_basic_fields(self):
+        self.assertEqual(
+            packs.parse_pack_ini(_pack_ini(
+                Series="ITL Online", DisplayTitle="ITL",
+                SortTitle="ITL", Banner="banner.png",
+                SeriesBanner="series.png", Year="2020")),
+            {"DisplayTitle": "ITL", "SortTitle": "ITL",
+             "Series": "ITL Online", "Banner": "banner.png",
+             "SeriesBanner": "series.png", "Year": "2020",
+             "Version": "2"})
+
+    def test_no_group_section(self):
+        self.assertEqual(packs.parse_pack_ini("[Other]\nSeries=X\n"), {})
+        self.assertEqual(packs.parse_pack_ini("Series=X\n"), {})
+        self.assertEqual(packs.parse_pack_ini(""), {})
+
+    def test_section_name_is_case_sensitive(self):
+        self.assertEqual(
+            packs.parse_pack_ini("[group]\nVersion=2\nSeries=X\n"), {})
+        self.assertEqual(
+            packs.parse_pack_ini("[GROUP]\nVersion=2\nSeries=X\n"), {})
+
+    def test_key_names_are_case_sensitive(self):
+        parsed = packs.parse_pack_ini(
+            "[Group]\nVersion=2\nseries=lower\nSERIES=upper\n")
+        self.assertEqual(parsed, {"Version": "2"})
+
+    def test_values_are_trimmed_of_cr_lf_tab_space_only(self):
+        parsed = packs.parse_pack_ini(
+            "[Group]\nVersion=2\nSeries=\t ITL Online \r\n")
+        self.assertEqual(parsed["Series"], "ITL Online")
+
+    def test_first_equals_splits(self):
+        parsed = packs.parse_pack_ini(
+            "[Group]\nVersion=2\nSeries=A=B=C\n")
+        self.assertEqual(parsed["Series"], "A=B=C")
+
+    def test_last_duplicate_wins(self):
+        parsed = packs.parse_pack_ini(
+            "[Group]\nVersion=2\nSeries=Alpha\nSeries=Beta\n")
+        self.assertEqual(parsed["Series"], "Beta")
+
+    def test_comments(self):
+        parsed = packs.parse_pack_ini(
+            "[Group]\nVersion=2\n; a comment\n# another\n// third\n"
+            "-- fourth\nSeries=X\n")
+        self.assertEqual(parsed["Series"], "X")
+
+    def test_line_continuation(self):
+        parsed = packs.parse_pack_ini(
+            "[Group]\nVersion=2\nSeries=ITL \\\nOnline\n")
+        self.assertEqual(parsed["Series"], "ITL Online")
+
+    def test_a_double_backslash_is_still_a_continuation(self):
+        # The engine continues on any trailing backslash, erasing
+        # one — a line ending in \\ joins with the next, so the
+        # DisplayTitle line is swallowed into the Series value.
+        parsed = packs.parse_pack_ini(
+            "[Group]\nVersion=2\nSeries=Foo\\\\\nDisplayTitle=Bar\n")
+        self.assertEqual(parsed["Series"], "Foo\\DisplayTitle=Bar")
+        self.assertNotIn("DisplayTitle", parsed)
+
+    def test_a_continuation_pending_at_end_of_file_is_dropped(self):
+        # The engine drops a pending continuation at end of file
+        # rather than keeping the partial line.
+        parsed = packs.parse_pack_ini(
+            "[Group]\nVersion=2\nSeries=Foo\\")
+        self.assertNotIn("Series", parsed)
+
+    def test_only_a_newline_splits_a_line(self):
+        # str.splitlines() also splits on a form feed and other
+        # control characters; the engine splits only at \n, so a
+        # form feed inside a value stays part of the value.
+        parsed = packs.parse_pack_ini(
+            "[Group]\nVersion=2\nSeries=Foo\x0cBar\n")
+        self.assertEqual(parsed["Series"], "Foo\x0cBar")
+
+    def test_repeated_group_section_merges(self):
+        parsed = packs.parse_pack_ini(
+            "[Group]\nVersion=2\nSeries=X\n[Group]\nDisplayTitle=Y\n")
+        self.assertEqual(parsed["Series"], "X")
+        self.assertEqual(parsed["DisplayTitle"], "Y")
+
+    def test_key_before_any_section_is_ignored(self):
+        parsed = packs.parse_pack_ini("Series=X\n[Group]\nVersion=2\n")
+        self.assertNotIn("Series", parsed)
+
+    def test_line_without_equals_is_skipped(self):
+        parsed = packs.parse_pack_ini(
+            "[Group]\nVersion=2\nSeries\nDisplayTitle=Y\n")
+        self.assertEqual(parsed, {"Version": "2", "DisplayTitle": "Y"})
+
+    def test_leading_whitespace_breaks_the_section_header(self):
+        # The engine tests line[0] == '[' on the raw line.
+        self.assertEqual(
+            packs.parse_pack_ini("  [Group]\nVersion=2\nSeries=X\n"), {})
+
+    def test_trailing_whitespace_breaks_the_section_header(self):
+        self.assertEqual(
+            packs.parse_pack_ini("[Group] \nVersion=2\nSeries=X\n"), {})
+
+    def test_version_with_any_nonempty_text_counts(self):
+        parsed = packs.parse_pack_ini("[Group]\nVersion=abc\nSeries=X\n")
+        self.assertEqual(parsed["Version"], "abc")
+
+
+class MakeSortStringTests(unittest.TestCase):
+    """MakeSortString (SongUtil.cpp:450-463)."""
+
+    def test_upper_cases(self):
+        self.assertEqual(packs.make_sort_string("abc"), "ABC")
+
+    def test_drops_one_leading_dot(self):
+        self.assertEqual(packs.make_sort_string(".hidden"), "HIDDEN")
+        self.assertEqual(packs.make_sort_string("..two"), "~.TWO")
+
+    def test_symbol_first_sorts_last(self):
+        self.assertEqual(packs.make_sort_string("!bang"), "~!BANG")
+        self.assertEqual(packs.make_sort_string("1st"), "1ST")
+        self.assertEqual(packs.make_sort_string(""), "")
+
+    def test_pack_sort_key(self):
+        with_series = packs.PackInfo(
+            pack="P", series="Foo", sort_title="Bar")
+        without = packs.PackInfo(pack="P", series="", sort_title="Bar")
+        self.assertEqual(packs.pack_sort_key(with_series), "1FOO\x01BAR")
+        self.assertEqual(packs.pack_sort_key(without), "1BAR")
+
+
+class ReadPackDataTests(unittest.TestCase):
+    """The pack → PackInfo mapping, from real folders."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.root = self.base / "Songs"
+        self.root.mkdir()
+
+    def _pack(self, name, ini=None, banner=None):
+        folder = self.root / name
+        folder.mkdir(exist_ok=True)
+        if ini is not None:
+            (folder / "Pack.ini").write_text(ini)
+        if banner is not None:
+            (folder / banner).write_bytes(b"\x89PNG")
+        return folder
+
+    def test_pack_with_a_series(self):
+        self._pack("ITL", _pack_ini(Series="ITL Online",
+                                     DisplayTitle="ITL Pack"))
+        info = packs.read_pack_data(["ITL"], [self.root])["ITL"]
+        self.assertEqual(info.series, "ITL Online")
+        self.assertEqual(info.display_title, "ITL Pack")
+        self.assertEqual(info.sort_title, "ITL")
+        self.assertTrue(info.pack_ini_found)
+        self.assertFalse(info.pack_ini_ignored)
+        self.assertEqual(info.folder, self.root / "ITL")
+
+    def test_pack_without_a_pack_ini_has_no_series(self):
+        self._pack("Bare")
+        info = packs.read_pack_data(["Bare"], [self.root])["Bare"]
+        self.assertEqual(info.series, "")
+        self.assertEqual(info.display_title, "Bare")
+        self.assertFalse(info.pack_ini_found)
+        self.assertFalse(info.pack_ini_ignored)
+
+    def test_pack_ini_without_version_is_ignored_whole(self):
+        self._pack("NoVersion", "[Group]\nSeries=ShouldNotApply\n")
+        info = packs.read_pack_data(["NoVersion"], [self.root])["NoVersion"]
+        self.assertEqual(info.series, "")
+        self.assertTrue(info.pack_ini_found)
+        self.assertTrue(info.pack_ini_ignored)
+
+    def test_a_pack_ini_with_an_empty_version_is_ignored(self):
+        # The literal line `Version=` with nothing after it counts
+        # as no Version at all — the whole Pack.ini is ignored.
+        self._pack("Empty", "[Group]\nVersion=\nSeries=X\n")
+        info = packs.read_pack_data(["Empty"], [self.root])["Empty"]
+        self.assertEqual(info.series, "")
+        self.assertTrue(info.pack_ini_found)
+        self.assertTrue(info.pack_ini_ignored)
+
+    def test_pack_ini_with_any_nonempty_version_counts(self):
+        self._pack("Abc", "[Group]\nVersion=abc\nSeries=X\n")
+        info = packs.read_pack_data(["Abc"], [self.root])["Abc"]
+        self.assertEqual(info.series, "X")
+        self.assertFalse(info.pack_ini_ignored)
+
+    def test_a_pack_ini_saved_in_windows_1252_still_reads(self):
+        # The engine reads bytes and never decodes, so a Pack.ini
+        # saved in an older Windows encoding (Notepad's "ANSI")
+        # still reads, including Series= — it is not thrown away
+        # whole for one non-UTF-8 byte.
+        folder = self.root / "Cafe"
+        folder.mkdir()
+        (folder / "Pack.ini").write_bytes(
+            b"[Group]\nVersion=2\nDisplayTitle=Caf\xe9\nSeries=Foo\n")
+        info = packs.read_pack_data(["Cafe"], [self.root])["Cafe"]
+        self.assertEqual(info.series, "Foo")
+        self.assertEqual(info.display_title, "Café")
+        self.assertTrue(info.pack_ini_found)
+        self.assertFalse(info.pack_ini_ignored)
+
+    def test_display_and_sort_titles_fall_back_to_the_folder_name(self):
+        self._pack("Plain", _pack_ini(Series="S"))
+        info = packs.read_pack_data(["Plain"], [self.root])["Plain"]
+        self.assertEqual(info.display_title, "Plain")
+        self.assertEqual(info.sort_title, "Plain")
+
+    def test_pack_in_no_known_root_is_series_unknown(self):
+        info = packs.read_pack_data(["Ghost"], [self.root])["Ghost"]
+        self.assertIsNone(info.folder)
+        self.assertEqual(info.series, "")
+        self.assertFalse(info.pack_ini_found)
+
+    def test_pack_split_across_roots_takes_the_first_roots_pack_ini(self):
+        # G6: the later mount wins, and song_roots order is highest
+        # first — so the first root holding the pack folder wins.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("Split", _pack_ini(Series="First"))
+        folder2 = second / "Split"
+        folder2.mkdir()
+        (folder2 / "Pack.ini").write_text(_pack_ini(Series="Second"))
+        info = packs.read_pack_data(
+            ["Split"], [self.root, second])["Split"]
+        self.assertEqual(info.series, "First")
+        self.assertEqual(info.folder, self.root / "Split")
+
+    def test_pack_ini_in_a_later_root_is_used_when_the_first_has_none(self):
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("Split")
+        folder2 = second / "Split"
+        folder2.mkdir()
+        (folder2 / "Pack.ini").write_text(_pack_ini(Series="Second"))
+        info = packs.read_pack_data(
+            ["Split"], [self.root, second])["Split"]
+        self.assertEqual(info.series, "Second")
+
+    def test_lowercase_pack_ini_is_found(self):
+        # The engine matches names case-insensitively, so on a
+        # case-sensitive filesystem a lowercase pack.ini still
+        # counts.
+        folder = self.root / "Lower"
+        folder.mkdir()
+        (folder / "pack.ini").write_text(_pack_ini(Series="S"))
+        info = packs.read_pack_data(["Lower"], [self.root])["Lower"]
+        self.assertEqual(info.series, "S")
+        self.assertTrue(info.pack_ini_found)
+        self.assertFalse(info.pack_ini_ignored)
+
+
+class PackBannerTests(unittest.TestCase):
+    """The pack banner resolution (Proposal 0025 §4)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.root = self.base / "Songs"
+        self.root.mkdir()
+
+    def _pack(self, name, ini=None, files=()):
+        folder = self.root / name
+        folder.mkdir(exist_ok=True)
+        if ini is not None:
+            (folder / "Pack.ini").write_text(ini)
+        for filename in files:
+            (folder / filename).write_bytes(b"x")
+        return folder
+
+    def _info(self, name):
+        return packs.read_pack_data([name], [self.root])[name]
+
+    def test_explicit_banner_wins(self):
+        self._pack("P", _pack_ini(Banner="custom.png"),
+                   files=["custom.png", "banner.png"])
+        self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "custom.png")
+
+    def test_explicit_banner_that_does_not_exist_falls_through(self):
+        self._pack("P", _pack_ini(Banner="missing.png"),
+                   files=["banner.png"])
+        self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "banner.png")
+
+    def test_extension_order_in_the_pack_folder(self):
+        self._pack("P", files=["banner.jpg", "banner.png"])
+        self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "banner.png")
+        self._pack("Q", files=["banner.bmp", "banner.jpg"])
+        self.assertEqual(self._info("Q").banner_path,
+                         self.root / "Q" / "banner.jpg")
+
+    def test_any_image_in_the_pack_folder_counts_not_just_banner(self):
+        # The engine lists *.png, not banner.png (SongManager.cpp:643).
+        self._pack("P", files=["other.png"])
+        self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "other.png")
+
+    def test_mixed_case_names_sort_case_insensitively(self):
+        # The engine's file set is ordered by lower-cased name, so
+        # apple.png comes before Banner.png even though capitals sort
+        # first in a case-sensitive listing.
+        self._pack("P", files=["Banner.png", "apple.png"])
+        self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "apple.png")
+
+    def test_a_folder_matching_an_extension_is_a_placeholder(self):
+        # The engine takes the first listing match even when it is a
+        # folder, and the image load then fails (SongManager.cpp:654).
+        folder = self._pack("P")
+        (folder / "art.png").mkdir()
+        (folder / "real.jpg").write_bytes(b"x")
+        self.assertIsNone(self._info("P").banner_path)
+
+    def test_an_explicit_banner_that_is_a_folder_blocks_the_search(self):
+        # A folder match for the explicit value counts as resolved
+        # and blocks the extension search, so the pack has no banner
+        # even though a .png sits in the folder.
+        folder = self._pack("P", _pack_ini(Banner="art"),
+                            files=["other.png"])
+        (folder / "art").mkdir()
+        self.assertIsNone(self._info("P").banner_path)
+
+    def test_a_banner_only_in_the_second_root_is_found(self):
+        # The banner search takes the merged view of a pack split
+        # across roots, not just the first root's folder.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("P")
+        folder2 = second / "P"
+        folder2.mkdir()
+        (folder2 / "banner.png").write_bytes(b"x")
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertEqual(info.banner_path, second / "P" / "banner.png")
+
+    def test_banner_beside_the_pack_folder(self):
+        self._pack("P")
+        (self.root / "P.png").write_bytes(b"x")
+        self.assertEqual(self._info("P").banner_path, self.root / "P.png")
+
+    def test_no_banner_anywhere(self):
+        self._pack("P")
+        self.assertIsNone(self._info("P").banner_path)
+
+    def test_banner_match_is_case_insensitive(self):
+        self._pack("P", files=["BANNER.PNG"])
+        self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "BANNER.PNG")
+
+    def test_macos_companion_file_does_not_win(self):
+        # A macOS `._banner.png` sorts before `banner.png` but is an
+        # AppleDouble companion, not an image.
+        self._pack("P", files=["._banner.png", "banner.png"])
+        self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "banner.png")
+
+
+class SeriesBannerTests(unittest.TestCase):
+    """The series banner resolution (SongManager.cpp:399-413,834-857)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.root = self.base / "Songs"
+        self.root.mkdir()
+
+    def _pack(self, name, series, series_banner=None, banner_file=None):
+        folder = self.root / name
+        folder.mkdir(exist_ok=True)
+        fields = {"Series": series}
+        if series_banner is not None:
+            fields["SeriesBanner"] = series_banner
+        (folder / "Pack.ini").write_text(_pack_ini(**fields))
+        if banner_file is not None:
+            (folder / banner_file).write_bytes(b"x")
+        return folder
+
+    def _infos(self, *names):
+        data = packs.read_pack_data(list(names), [self.root])
+        return [data[name] for name in names]
+
+    def test_first_pack_in_byte_order_whose_value_resolves_wins(self):
+        # "Zeta" sorts before "alpha" in byte order ('Z' < 'a'), but
+        # after it case-insensitively — so both packs must resolve, and
+        # Zeta's banner must win.
+        self._pack("alpha", "S", series_banner="series.png")
+        self._pack("Zeta", "S", series_banner="series.png")
+        (self.root / "alpha" / "series.png").write_bytes(b"x")
+        (self.root / "Zeta" / "series.png").write_bytes(b"x")
+        infos = self._infos("alpha", "Zeta")
+        self.assertEqual(packs.resolve_series_banner("S", infos),
+                         self.root / "Zeta" / "series.png")
+
+    def test_a_value_that_resolves_to_nothing_is_skipped(self):
+        self._pack("A", "S", series_banner="missing.png")
+        self._pack("B", "S", series_banner="series.png")
+        (self.root / "B" / "series.png").write_bytes(b"x")
+        infos = self._infos("A", "B")
+        self.assertEqual(packs.resolve_series_banner("S", infos),
+                         self.root / "B" / "series.png")
+
+    def test_fallback_is_the_first_packs_banner_without_skipping(self):
+        # No SeriesBanner anywhere: the alphabetically-first pack's
+        # ordinary banner, even when that pack has none.
+        self._pack("A", "S")
+        self._pack("B", "S", banner_file="banner.png")
+        infos = self._infos("A", "B")
+        self.assertIsNone(packs.resolve_series_banner("S", infos))
+
+    def test_fallback_uses_the_first_packs_banner_when_it_has_one(self):
+        self._pack("A", "S", banner_file="banner.png")
+        self._pack("B", "S", banner_file="banner.jpg")
+        infos = self._infos("A", "B")
+        self.assertEqual(packs.resolve_series_banner("S", infos),
+                         self.root / "A" / "banner.png")
+
+    def test_a_folder_counts_as_resolved_but_shows_a_placeholder(self):
+        self._pack("A", "S", series_banner="art")
+        (self.root / "A" / "art").mkdir()
+        self._pack("B", "S", series_banner="series.png")
+        (self.root / "B" / "series.png").write_bytes(b"x")
+        infos = self._infos("A", "B")
+        # A's folder blocks B, and the folder is a placeholder.
+        self.assertIsNone(packs.resolve_series_banner("S", infos))
+
+    def test_a_wildcard_value_resolves(self):
+        self._pack("A", "S", series_banner="series-banner.*")
+        (self.root / "A" / "series-banner.png").write_bytes(b"x")
+        infos = self._infos("A")
+        self.assertEqual(packs.resolve_series_banner("S", infos),
+                         self.root / "A" / "series-banner.png")
+
+    def test_a_wildcard_value_skips_a_macos_companion_file(self):
+        self._pack("A", "S", series_banner="*.png")
+        (self.root / "A" / "._banner.png").write_bytes(b"x")
+        (self.root / "A" / "banner.png").write_bytes(b"x")
+        infos = self._infos("A")
+        self.assertEqual(packs.resolve_series_banner("S", infos),
+                         self.root / "A" / "banner.png")
+
+    def test_brackets_in_a_wildcard_pattern_are_literal(self):
+        # The engine's wildcard is `*` only: `series[1]*.png` must
+        # match `series[1]-banner.png` and must NOT match
+        # `series1-banner.png` (fnmatch would treat [1] as a class
+        # matching "1", and the shorter name sorts first).
+        self._pack("A", "S", series_banner="series[1]*.png")
+        (self.root / "A" / "series1-banner.png").write_bytes(b"x")
+        (self.root / "A" / "series[1]-banner.png").write_bytes(b"x")
+        infos = self._infos("A")
+        self.assertEqual(packs.resolve_series_banner("S", infos),
+                         self.root / "A" / "series[1]-banner.png")
+
+    def test_a_series_with_no_packs_has_no_banner(self):
+        self.assertIsNone(packs.resolve_series_banner("S", []))
+
+
+class GroupPacksTests(unittest.TestCase):
+    """Sort-then-group-by-runs (D9, G2)."""
+
+    def _info(self, pack, series, folder=True, sort_title=None):
+        return packs.PackInfo(
+            pack=pack, series=series,
+            sort_title=sort_title if sort_title is not None else pack,
+            folder=Path("/Songs") / pack if folder else None)
+
+    def test_case_variant_series_give_repeated_parent_rows(self):
+        infos = [
+            self._info("A", "ITL Online", sort_title="A"),
+            self._info("B", "ITL online", sort_title="B"),
+            self._info("C", "ITL Online", sort_title="C"),
+        ]
+        groups = packs.group_packs(infos)
+        self.assertEqual([g.series for g in groups],
+                         ["ITL Online", "ITL online", "ITL Online"])
+        self.assertEqual([[p.pack for p in g.packs] for g in groups],
+                         [["A"], ["B"], ["C"]])
+
+    def test_packs_inside_a_series_sort_by_sort_title(self):
+        infos = [
+            self._info("Zebra", "S", sort_title="Zebra"),
+            self._info("Alpha", "S", sort_title="Alpha"),
+        ]
+        groups = packs.group_packs(infos)
+        self.assertEqual(len(groups), 1)
+        self.assertEqual([p.pack for p in groups[0].packs],
+                         ["Alpha", "Zebra"])
+
+    def test_no_series_packs_sit_under_one_group(self):
+        infos = [
+            self._info("B", "S"),
+            self._info("No1", ""),
+            self._info("A", "S"),
+            self._info("No2", ""),
+        ]
+        groups = packs.group_packs(infos)
+        self.assertEqual([g.series for g in groups], ["S", ""])
+        self.assertEqual([p.pack for p in groups[1].packs],
+                         ["No1", "No2"])
+
+    def test_unknown_packs_sit_under_one_group_last(self):
+        infos = [
+            self._info("Ghost", "", folder=False),
+            self._info("A", "S"),
+        ]
+        groups = packs.group_packs(infos)
+        self.assertEqual([g.series for g in groups], ["S", None])
+        self.assertEqual([p.pack for p in groups[1].packs], ["Ghost"])
+
+
+class OrderedSongsTests(unittest.TestCase):
+    """The ordered-songs seam for Previous/Next (issue #263)."""
+
+    def _row(self, pack, folder, title, subtitle=""):
+        # "Course path" is the song directory, as the cache reader
+        # stores it — not the .sm file path.
+        return {"Pack": pack, "Course path": f"{pack}/{folder}",
+                "Title": title, "Subtitle": subtitle}
+
+    def test_songs_inside_a_pack_sort_by_the_title_rule(self):
+        data = {
+            "P": packs.PackInfo(pack="P", series="S", sort_title="P",
+                                folder=Path("/Songs/P")),
+        }
+        rows = [
+            self._row("P", "Zebra", "Zebra"),
+            self._row("P", "Alpha", "Alpha"),
+            self._row("P", "Beta", "Beta", subtitle="Zed"),
+            self._row("P", "Beta2", "Beta", subtitle="Alpha"),
+        ]
+        entries = packs.ordered_songs(rows, data)
+        self.assertEqual([e.song_folder for e in entries],
+                         ["P/Alpha", "P/Beta2", "P/Beta", "P/Zebra"])
+
+    def test_a_song_with_no_subtitle_sorts_before_the_same_title_with_one(self):
+        # The engine's MakeSortString returns "" for an empty string,
+        # so a song with no subtitle sorts before the same title with
+        # one (a "Butterfly" before a "Butterfly (Remix)").
+        data = {
+            "P": packs.PackInfo(pack="P", series="S", sort_title="P",
+                                folder=Path("/Songs/P")),
+        }
+        rows = [self._row("P", "Remix", "Butterfly", subtitle="Remix"),
+                self._row("P", "Plain", "Butterfly")]
+        entries = packs.ordered_songs(rows, data)
+        self.assertEqual([e.song_folder for e in entries],
+                         ["P/Plain", "P/Remix"])
+
+    def test_a_symbol_first_title_sorts_last(self):
+        data = {
+            "P": packs.PackInfo(pack="P", series="S", sort_title="P",
+                                folder=Path("/Songs/P")),
+        }
+        rows = [self._row("P", "Sym", "!Bang"),
+                self._row("P", "Plain", "Apple")]
+        entries = packs.ordered_songs(rows, data)
+        self.assertEqual([e.song_folder for e in entries],
+                         ["P/Plain", "P/Sym"])
+
+    def test_songs_group_by_folder_not_by_chart(self):
+        data = {
+            "P": packs.PackInfo(pack="P", series="S", sort_title="P",
+                                folder=Path("/Songs/P")),
+        }
+        rows = [self._row("P", "One", "One"),
+                dict(self._row("P", "One", "One"), Difficulty="Hard")]
+        entries = packs.ordered_songs(rows, data)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(len(entries[0].rows), 2)
+
+    def test_three_songs_in_one_pack_stay_separate(self):
+        # Real-shape directory paths: three songs in one pack are
+        # three entries, not one merged entry.
+        data = {
+            "P": packs.PackInfo(pack="P", series="S", sort_title="P",
+                                folder=Path("/Songs/P")),
+        }
+        rows = [self._row("P", "Alpha", "Alpha"),
+                self._row("P", "Beta", "Beta"),
+                self._row("P", "Gamma", "Gamma")]
+        entries = packs.ordered_songs(rows, data)
+        self.assertEqual(len(entries), 3)
+        self.assertEqual([e.song_folder for e in entries],
+                         ["P/Alpha", "P/Beta", "P/Gamma"])
+
+    def test_packs_follow_the_group_order(self):
+        data = {
+            "B": packs.PackInfo(pack="B", series="S", sort_title="B",
+                                folder=Path("/Songs/B")),
+            "A": packs.PackInfo(pack="A", series="S", sort_title="A",
+                                folder=Path("/Songs/A")),
+        }
+        rows = [self._row("B", "Song", "Song"),
+                self._row("A", "Song", "Song")]
+        entries = packs.ordered_songs(rows, data)
+        self.assertEqual([e.pack for e in entries], ["A", "B"])
+
+    def test_unknown_packs_keep_their_rows_after_the_grouped_packs(self):
+        data = {
+            "A": packs.PackInfo(pack="A", series="S", sort_title="A",
+                                folder=Path("/Songs/A")),
+        }
+        rows = [self._row("Zed", "Song", "Song"),
+                self._row("A", "Song", "Song")]
+        entries = packs.ordered_songs(rows, data)
+        self.assertEqual([e.pack for e in entries], ["A", "Zed"])
+
+
+class CorpusShapeTests(unittest.TestCase):
+    """The corpus numbers from Proposal 0025 §2 as acceptance data.
+
+    207 packs, 185 with a Series, 10 distinct series, 1 one-pack
+    series, 0 SeriesBanner= values — reproduced synthetically, so the
+    module's counts match the shape of the owner's library.
+    """
+
+    def test_corpus_shape_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Songs"
+            root.mkdir()
+            # 10 series; 9 with many packs, 1 with a single pack.
+            series_packs = {}
+            for i in range(8):
+                series_packs[f"Series {i}"] = 20
+            series_packs["Series 8"] = 24
+            series_packs["Solo Series"] = 1
+            # 185 packs with a series, 22 without.
+            pack_names = []
+            for series, count in series_packs.items():
+                for j in range(count):
+                    name = f"{series} Pack {j}"
+                    folder = root / name
+                    folder.mkdir()
+                    (folder / "Pack.ini").write_text(
+                        _pack_ini(Series=series))
+                    pack_names.append(name)
+            for j in range(22):
+                name = f"No Series Pack {j}"
+                folder = root / name
+                folder.mkdir()
+                (folder / "Pack.ini").write_text(_pack_ini())
+                pack_names.append(name)
+            data = packs.read_pack_data(pack_names, [root])
+            with_series = [i for i in data.values() if i.series]
+            self.assertEqual(len(with_series), 185)
+            self.assertEqual(len({i.series for i in with_series}), 10)
+            groups = packs.group_packs(list(data.values()))
+            solo = [g for g in groups if g.series == "Solo Series"]
+            self.assertEqual(len(solo), 1)
+            self.assertEqual(len(solo[0].packs), 1)
+            self.assertEqual(
+                sum(1 for i in data.values() if i.series_banner), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
