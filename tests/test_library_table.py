@@ -1153,6 +1153,23 @@ class ClearSortTests(unittest.TestCase):
         table.refresh_table.assert_not_called()
         save_settings.assert_not_called()
 
+    def test_clear_sort_when_hidden_clears_keys_and_persists_without_refreshing(self):
+        # Issue #309: Clear sort in tree mode rewrote the footer in
+        # chart wording, because clear_sort called refresh_table on
+        # the hidden table. When the table is hidden the sort state
+        # is saved and the refresh waits until the table is visible
+        # again (the view switch refreshes it then).
+        save_settings = Mock()
+        table, _tree = make_table(sort_keys=[["Title", False]],
+                                  save_settings=save_settings,
+                                  is_active=lambda: False)
+        table.refresh_table = Mock()
+        table.clear_sort()
+        self.assertEqual(table._sort_keys, [])
+        self.assertEqual(table.layout_state()["sort_keys"], [])
+        table.refresh_table.assert_not_called()
+        save_settings.assert_called_once_with()
+
     def test_sort_by_from_the_empty_state(self):
         table, _tree = make_table(sort_keys=[])
         table.refresh_table = Mock()
