@@ -1061,6 +1061,7 @@ class LibraryApp:
         """
         if self._tree_view_active():
             self.table_frame.pack_forget()
+            self._table.cancel_pending_refresh()
             self.tree_frame.pack(side="left", fill="both", expand=True)
             self._refresh_pack_data()
             self._tree.refresh_tree()

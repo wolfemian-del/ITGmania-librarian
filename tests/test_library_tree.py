@@ -458,6 +458,22 @@ class TreeOpenSongTests(unittest.TestCase):
         tree._open_focused_song(Mock())
         self.assertEqual(len(opened), 1)
 
+    def test_double_click_on_the_name_opens_the_focused_song(self):
+        # Greptile P1 on #298 (Revision 4 regression): the label lives
+        # in the tree (#0) column, which Tk reports as the "tree"
+        # region, so a double-click on the song's name must open the
+        # page just as a double-click on a data cell does.
+        rows = [row("Alpha", "Song A")]
+        opened = []
+        tree, fake, _ = make_tree(
+            rows, {"Alpha": info("Alpha", series="S")},
+            on_open_song=opened.append)
+        tree.refresh_tree()
+        fake.focus(self._song_item(fake))
+        fake.region = "tree"
+        tree._open_focused_song(Mock())
+        self.assertEqual(len(opened), 1)
+
     def test_enter_opens_the_focused_song_without_a_mouse_position(self):
         # The key path has no mouse position, so it keeps opening the
         # focused row even when the pointer sits over a heading.

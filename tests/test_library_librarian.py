@@ -19,6 +19,7 @@ from itgmania_library.library_fonts import FontLoadResult
 from itgmania_library import library_media
 from itgmania_library import library_packs
 from itgmania_library import library_stores as stores
+from itgmania_library import library_table
 from itgmania_library import library_librarian as app
 from itgmania_library import theme
 from tests.window_fakes import main_window_fake, no_work_area, settle_opening
@@ -1704,6 +1705,49 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
                 self.assertEqual(
                     application._table.tree.item(table_child,
                                                  "values")[0], "One")
+        finally:
+            root.destroy()
+
+    def test_switching_to_the_tree_cancels_a_pending_table_refresh(self):
+        # Greptile P2 on #298: a table refresh already running in
+        # batches keeps going after the switch to the tree, and its
+        # last batch overwrites the footer with the table's older
+        # count. If the cancel were dropped, filtering the tree and
+        # then letting the pending batch land would put the table's
+        # count back in the footer.
+        if app.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError:
+            self.skipTest("No display available for Tk")
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                application = self._make_app(root, directory)
+                application._loader._load_generation = 1
+                # A zero insert budget makes the load's refresh
+                # schedule its continuation through after() instead
+                # of finishing in one batch.
+                with patch.object(library_table,
+                                  "ROW_INSERT_BUDGET_SECONDS", 0):
+                    application._on_library_changed(
+                        self._rows(("One", "P1"), ("Two", "P2")),
+                        preserve_selection=False)
+                    # No root.update() here: the continuation batch
+                    # must still be pending when the view switches.
+                    application.show_tree_view.set(True)
+                    application._switch_view()
+                # The filter change refreshes the tree synchronously,
+                # so the footer already shows the filtered count
+                # before the loop runs the pending table batch.
+                application._filter.pack_var.set("P1")
+                self.assertEqual(
+                    application.count_label.get(),
+                    "1 charts shown · 2 total")
+                root.update()
+                self.assertEqual(
+                    application.count_label.get(),
+                    "1 charts shown · 2 total")
         finally:
             root.destroy()
 

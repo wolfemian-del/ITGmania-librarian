@@ -232,14 +232,18 @@ class LibraryTree:
     def _open_focused_song(self, event=None):
         """Open the focused song row's page on double-click.
 
-        Only a cell opens the page — a heading, the empty space below
+        Only a row opens the page — a heading, the empty space below
         the rows, and the separators do not (the flat table's rule,
-        library_table.py). Without the guard a double-click on a
-        heading or blank space reopens whatever song is focused. An
-        eventless call (no mouse position) opens the focused row.
+        library_table.py). The label lives in the tree (#0) column,
+        which Tk reports as the "tree" region, and the data columns
+        report "cell", so both open the page. Without the guard a
+        double-click on a heading or blank space reopens whatever
+        song is focused. An eventless call (no mouse position) opens
+        the focused row.
         """
         if event is not None and \
-                self.tree.identify_region(event.x, event.y) != "cell":
+                self.tree.identify_region(event.x, event.y) not in (
+                    "tree", "cell"):
             return
         focused = self.tree.focus()
         self._open_song(focused)

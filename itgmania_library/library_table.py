@@ -562,6 +562,20 @@ class LibraryTable:
                 heading = column
             self.tree.heading(column, text=heading)
 
+    def cancel_pending_refresh(self):
+        """Stop a refresh already running in batches.
+
+        A refresh that streams rows in through after() callbacks stops
+        only when _render_generation changes, and a new refresh is the
+        only thing that changes it — so a refresh that started before
+        the table was hidden keeps running, and its last batch
+        overwrites the footer with the table's older count (Greptile
+        P2 on #298). Hiding the table bumps the generation, so the
+        pending batches return at once; the table refreshes normally
+        when it returns (the view switch calls refresh_table).
+        """
+        self._render_generation += 1
+
     def refresh_table(self, preserve_selection=False, changed_keys=None):
         """Rebuild the tree from the filter's rows, by diff (Proposal 0019).
 
