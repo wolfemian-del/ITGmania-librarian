@@ -28,10 +28,12 @@ from itgmania_library.library_geometry import scale_pixels
 
 __all__ = ["LibraryTree"]
 
-# The tree's columns: the label, the pack folder name (a pack row's
-# secondary label; blank on series and song rows), and the
-# distinct-song count (series and pack rows; blank on song rows).
-_COLUMNS = ("Name", "Folder", "Songs")
+# The tree's columns: the pack folder name (a pack row's secondary
+# label; blank on series and song rows), and the distinct-song count
+# (series and pack rows; blank on song rows). The label itself lives
+# in the tree (#0) column, headed "Name" — it is not repeated in a
+# Name column.
+_COLUMNS = ("Folder", "Songs")
 
 # The labels for the two synthetic groups (group_packs carries them
 # as "" and None).
@@ -100,10 +102,10 @@ class LibraryTree:
         container.pack(side="left", fill="both", expand=True)
         self.tree = ttk.Treeview(
             container, columns=_COLUMNS, show="tree headings")
+        self.tree.heading("#0", text="Name")
         for column in _COLUMNS:
             self.tree.heading(column, text=column)
         self.tree.column("#0", width=scale_pixels(280, self._dpi_scale))
-        self.tree.column("Name", width=scale_pixels(280, self._dpi_scale))
         self.tree.column("Folder", width=scale_pixels(160, self._dpi_scale))
         self.tree.column("Songs", width=scale_pixels(60, self._dpi_scale),
                          anchor="e")
@@ -182,18 +184,18 @@ class LibraryTree:
                 for info in group.packs)
             series_id = self.tree.insert(
                 "", "end", text=series_label,
-                values=(series_label, "", series_count))
+                values=("", series_count))
             for info in group.packs:
                 pack_label = self._pack_label(info)
                 pack_songs = songs_by_pack.get(info.pack, ())
                 pack_id = self.tree.insert(
                     series_id, "end", text=pack_label,
-                    values=(pack_label, info.pack, len(pack_songs)))
+                    values=(info.pack, len(pack_songs)))
                 for entry in pack_songs:
                     song_label = self._song_label(entry.rows)
                     song_id = self.tree.insert(
                         pack_id, "end", text=song_label,
-                        values=(song_label, "", ""))
+                        values=("", ""))
                     self._song_rows[song_id] = list(entry.rows)
 
     @staticmethod

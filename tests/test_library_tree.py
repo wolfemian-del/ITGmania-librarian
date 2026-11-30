@@ -68,6 +68,10 @@ class FakeTreeview:
         self._children = {"": []}
         self._focus = ""
         self._counter = 0
+        # The headings and columns the tree sets while being built,
+        # so tests can pin the layout (one label, in #0).
+        self.headings = {}
+        self.columns = {}
         # The region identify_region reports for any point; tests set
         # it to "heading" or "nothing" for the blank-click guard.
         self.region = "cell"
@@ -110,9 +114,12 @@ class FakeTreeview:
         return None
 
     def heading(self, column, text=None):
+        if text is not None:
+            self.headings[column] = text
         return None
 
     def column(self, column, **kwargs):
+        self.columns[column] = kwargs
         return None
 
     def bind(self, event, callback, add=None):
@@ -208,12 +215,24 @@ class TreeStructureTests(unittest.TestCase):
         tree, fake, _ = make_tree(rows, data)
         tree.refresh_tree()
         texts = tree_texts(fake)
-        self.assertEqual(texts[0], ("Series 1", ("Series 1", "", 3)))
-        self.assertEqual(texts[1], ("Alpha", ("Alpha", "Alpha", 2)))
-        self.assertEqual(texts[2], ("Song A", ("Song A", "", "")))
-        self.assertEqual(texts[3], ("Song B", ("Song B", "", "")))
-        self.assertEqual(texts[4], ("Beta", ("Beta", "Beta", 1)))
-        self.assertEqual(texts[5], ("Song C", ("Song C", "", "")))
+        self.assertEqual(texts[0], ("Series 1", ("", 3)))
+        self.assertEqual(texts[1], ("Alpha", ("Alpha", 2)))
+        self.assertEqual(texts[2], ("Song A", ("", "")))
+        self.assertEqual(texts[3], ("Song B", ("", "")))
+        self.assertEqual(texts[4], ("Beta", ("Beta", 1)))
+        self.assertEqual(texts[5], ("Song C", ("", "")))
+
+    def test_each_row_shows_its_label_once_in_the_name_column(self):
+        # The label lives in the tree (#0) column, headed "Name" —
+        # there is no separate Name column repeating it.
+        tree, fake, _ = make_tree(
+            [row("Alpha", "Song A")],
+            {"Alpha": info("Alpha", series="S")})
+        tree.refresh_tree()
+        self.assertEqual(fake.headings.get("#0"), "Name")
+        self.assertEqual(sorted(fake.headings), ["#0", "Folder", "Songs"])
+        texts = tree_texts(fake)
+        self.assertEqual(texts[1], ("Alpha", ("Alpha", 1)))
 
     def test_pack_row_shows_display_title_and_folder_name(self):
         rows = [row("ddr-extreme", "Song A")]
@@ -223,7 +242,7 @@ class TreeStructureTests(unittest.TestCase):
         tree.refresh_tree()
         texts = tree_texts(fake)
         self.assertEqual(texts[1],
-                         ("DDR EXTREME", ("DDR EXTREME", "ddr-extreme", 1)))
+                         ("DDR EXTREME", ("ddr-extreme", 1)))
 
     def test_pack_ini_ignored_hint_on_the_pack_row(self):
         rows = [row("Alpha", "Song A")]
@@ -264,8 +283,8 @@ class TreeStructureTests(unittest.TestCase):
         tree, fake, _ = make_tree(rows, data)
         tree.refresh_tree()
         texts = tree_texts(fake)
-        self.assertEqual(texts[0][1][2], 2)
-        self.assertEqual(texts[1][1][2], 2)
+        self.assertEqual(texts[0][1][1], 2)
+        self.assertEqual(texts[1][1][1], 2)
 
     def test_songs_inside_a_pack_sort_by_title_not_load_order(self):
         rows = [row("Alpha", "Zebra"), row("Alpha", "Apple"),

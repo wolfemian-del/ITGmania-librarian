@@ -17,6 +17,7 @@ from itgmania_library import distribution_panel as dp
 from itgmania_library import library_geometry as geometry
 from itgmania_library.library_fonts import FontLoadResult
 from itgmania_library import library_media
+from itgmania_library import library_packs
 from itgmania_library import library_stores as stores
 from itgmania_library import library_librarian as app
 from itgmania_library import theme
@@ -1479,6 +1480,230 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
                 saved = json.loads(settings_path.read_text(
                     encoding="utf-8"))
                 self.assertTrue(saved["show_tree_view"])
+        finally:
+            root.destroy()
+
+    def test_switching_to_the_tree_after_a_flat_load_re_reads_pack_data(self):
+        # Claude's finding 2 on #298: the interim Pack.ini-read state
+        # is safe only because opening the view re-reads. If
+        # _switch_view lost its _refresh_pack_data() call, a flat-mode
+        # load would leave the tree with stale pack data and no test
+        # would fail (the mutation survived).
+        if app.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError:
+            self.skipTest("No display available for Tk")
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                application = self._make_app(root, directory)
+                application._loader._load_generation = 1
+                reads = []
+                original = library_packs.read_pack_data
+
+                def counting(pack_names, roots):
+                    reads.append(1)
+                    return original(pack_names, roots)
+
+                with patch.object(library_packs, "read_pack_data",
+                                  counting):
+                    application._on_library_changed(
+                        self._rows(("One", "P1")),
+                        preserve_selection=False)
+                    root.update()
+                    self.assertEqual(reads, [])
+                    self.assertEqual(
+                        len(application._tree.tree.get_children()), 0)
+                    application.show_tree_view.set(True)
+                    application._switch_view()
+                    root.update()
+                    self.assertEqual(len(reads), 1)
+                    tree = application._tree.tree
+                    series = tree.get_children()
+                    self.assertEqual(len(series), 1)
+                    packs = tree.get_children(series[0])
+                    self.assertEqual(len(packs), 1)
+                    songs = tree.get_children(packs[0])
+                    self.assertEqual(len(songs), 1)
+        finally:
+            root.destroy()
+
+    def test_a_filter_change_in_tree_mode_rebuilds_the_tree_not_the_table(self):
+        # Claude's N1 and Grok's gap 2 on #298: the app subscribes
+        # the tree to the filter's change notification. If the
+        # subscribe line were dropped, a filter change in tree mode
+        # would leave the tree stale and no test would fail — the
+        # component test calls refresh by hand.
+        if app.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError:
+            self.skipTest("No display available for Tk")
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                application = self._make_app(root, directory)
+                application._loader._load_generation = 1
+                application._on_library_changed(
+                    self._rows(("One", "P1"), ("Two", "P2")),
+                    preserve_selection=False)
+                root.update()
+                application.show_tree_view.set(True)
+                application._switch_view()
+                root.update()
+                tree = application._tree.tree
+
+                def song_count():
+                    total = 0
+                    for series in tree.get_children():
+                        for pack in tree.get_children(series):
+                            total += len(tree.get_children(pack))
+                    return total
+
+                self.assertEqual(song_count(), 2)
+                self.assertEqual(
+                    len(application._table.tree.get_children()), 2)
+                application._filter.pack_var.set("P1")
+                root.update()
+                self.assertEqual(song_count(), 1)
+                self.assertEqual(
+                    tree.item(tree.get_children(
+                        tree.get_children()[0])[0], "text"), "P1")
+                # The paused table keeps the flat rows it had.
+                self.assertEqual(
+                    len(application._table.tree.get_children()), 2)
+        finally:
+            root.destroy()
+
+    def test_opening_a_song_from_the_tree_shows_every_chart(self):
+        # Claude's N2/N3 and Grok's gap 1 on #298: the tree hands the
+        # song's visible rows to _open_song_page_for_rows, which opens
+        # the page from the whole library — so a chart hidden by the
+        # filter still shows on the page.
+        if app.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError:
+            self.skipTest("No display available for Tk")
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                application = self._make_app(root, directory)
+                application._loader._load_generation = 1
+                rows = []
+                for difficulty in ("Challenge", "Hard"):
+                    row = {header: "" for header in app.HEADERS}
+                    row.update({"Title": "One", "Pack": "P1",
+                                "Type": "dance-single",
+                                "Difficulty": difficulty, "Meter": 10,
+                                "Course path": "P1/One"})
+                    rows.append(row)
+                application._on_library_changed(
+                    rows, preserve_selection=False)
+                root.update()
+                application._filter.diff_var.set("Challenge")
+                root.update()
+                application.show_tree_view.set(True)
+                application._switch_view()
+                root.update()
+                tree = application._tree.tree
+                series = tree.get_children()[0]
+                pack = tree.get_children(series)[0]
+                song = tree.get_children(pack)[0]
+                application._tree._open_song(song)
+                root.update()
+                page = application.song_page
+                self.assertIsNotNone(page._song)
+                self.assertEqual(
+                    sorted(chart["Difficulty"]
+                           for chart in page._song["charts"]),
+                    ["Challenge", "Hard"])
+        finally:
+            root.destroy()
+
+    def test_switching_back_to_flat_refreshes_the_table(self):
+        # Claude's N4 and GLM's gap 1 on #298: _switch_view's flat
+        # branch calls the table's refresh, so the table resumes with
+        # the current library. If the call were dropped, the table
+        # would return stale and no test would fail.
+        if app.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError:
+            self.skipTest("No display available for Tk")
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                application = self._make_app(root, directory)
+                application._loader._load_generation = 1
+                application._on_library_changed(
+                    self._rows(("One", "P1")),
+                    preserve_selection=False)
+                root.update()
+                self.assertEqual(
+                    len(application._table.tree.get_children()), 1)
+                application.show_tree_view.set(True)
+                application._switch_view()
+                root.update()
+                application._on_library_changed(
+                    self._rows(("Two", "P2"), ("Three", "P2")),
+                    preserve_selection=False)
+                root.update()
+                # The paused table still shows the old library.
+                self.assertEqual(
+                    len(application._table.tree.get_children()), 1)
+                application.show_tree_view.set(False)
+                application._switch_view()
+                root.update()
+                self.assertEqual(
+                    len(application._table.tree.get_children()), 2)
+                titles = [application._table.tree.item(child, "values")[0]
+                          for child in
+                          application._table.tree.get_children()]
+                self.assertEqual(sorted(titles), ["Three", "Two"])
+        finally:
+            root.destroy()
+
+    def test_a_sync_in_tree_mode_refreshes_the_tree_not_the_table(self):
+        # Claude's N6 on #298: a sync (preserve_selection) refreshes
+        # the active view — the tree in tree mode. If it refreshed
+        # the table instead, the tree would go stale and no test
+        # would fail.
+        if app.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError:
+            self.skipTest("No display available for Tk")
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                application = self._make_app(root, directory)
+                application._loader._load_generation = 1
+                application._on_library_changed(
+                    self._rows(("One", "P1")),
+                    preserve_selection=False)
+                root.update()
+                application.show_tree_view.set(True)
+                application._switch_view()
+                root.update()
+                rows = application._filter.library_rows()
+                rows[0]["Title"] = "One (edited)"
+                application._on_library_changed(
+                    rows, preserve_selection=True)
+                root.update()
+                tree = application._tree.tree
+                series = tree.get_children()[0]
+                pack = tree.get_children(series)[0]
+                song = tree.get_children(pack)[0]
+                self.assertEqual(tree.item(song, "text"),
+                                 "One (edited)")
+                # The table was not refreshed: it still shows the
+                # title as it was at load time.
+                table_child = application._table.tree.get_children()[0]
+                self.assertEqual(
+                    application._table.tree.item(table_child,
+                                                 "values")[0], "One")
         finally:
             root.destroy()
 
