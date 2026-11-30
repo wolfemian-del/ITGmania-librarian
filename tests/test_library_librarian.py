@@ -1743,11 +1743,83 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
                 application._filter.pack_var.set("P1")
                 self.assertEqual(
                     application.count_label.get(),
-                    "1 charts shown · 2 total")
+                    "1 songs shown · 2 total")
                 root.update()
                 self.assertEqual(
                     application.count_label.get(),
-                    "1 charts shown · 2 total")
+                    "1 songs shown · 2 total")
+        finally:
+            root.destroy()
+
+    def test_build_course_is_greyed_out_in_tree_mode(self):
+        # Ian's call on #298: a selected song does not import to the
+        # course builder (a difficulty-free song has no chart to
+        # queue), so the button is greyed out in tree mode until the
+        # course builder theme decides how a song import works.
+        # Export CSV stays enabled — it exports the same file in
+        # either view.
+        if app.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError:
+            self.skipTest("No display available for Tk")
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                application = self._make_app(root, directory)
+                application._loader._load_generation = 1
+                application._on_library_changed(
+                    self._rows(("One", "P1")),
+                    preserve_selection=False)
+                root.update()
+                self.assertEqual(
+                    application._course_button.cget("state"), "normal")
+                application.show_tree_view.set(True)
+                application._switch_view()
+                root.update()
+                self.assertEqual(
+                    application._course_button.cget("state"), "disabled")
+                application.show_tree_view.set(False)
+                application._switch_view()
+                root.update()
+                self.assertEqual(
+                    application._course_button.cget("state"), "normal")
+        finally:
+            root.destroy()
+
+    def test_pack_series_view_is_first_in_the_view_menu(self):
+        # Ian's placement call on #298: "Pack/Series view" sits at
+        # the top of the View menu, set apart by a divider — Columns
+        # and Clear sort are a related pair below it.
+        if app.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError:
+            self.skipTest("No display available for Tk")
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                application = self._make_app(root, directory)
+                root.update()
+                menubar = root.nametowidget(root["menu"])
+                view_menu = None
+                for i in range(menubar.index("end") + 1):
+                    if menubar.type(i) == "cascade" and \
+                            menubar.entrycget(i, "label") == "View":
+                        view_menu = root.nametowidget(
+                            menubar.entrycget(i, "menu"))
+                        break
+                self.assertIsNotNone(view_menu)
+                labels = []
+                for j in range(view_menu.index("end") + 1):
+                    kind = view_menu.type(j)
+                    labels.append(
+                        view_menu.entrycget(j, "label")
+                        if kind != "separator" else "---")
+                self.assertEqual(
+                    labels,
+                    ["Pack/Series view", "---", "Columns",
+                     "Clear sort", "---", "Show distribution panel"])
         finally:
             root.destroy()
 

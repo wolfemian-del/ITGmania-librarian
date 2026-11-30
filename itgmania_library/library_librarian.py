@@ -387,6 +387,7 @@ class LibraryApp:
         self.progress = None
         self.count_label = None
         self.load_button = None
+        self._course_button = None
         self._file_menu = None  # the File menu, built in _build_menubar
         # Window geometry remembered for the two dialogs, set in _build:
         self.course_geometry = None
@@ -567,7 +568,8 @@ class LibraryApp:
         self.load_button = self._button(bar, "Load / refresh", self.load_data, primary=True)
         self.load_button.pack(side="left", padx=scale_pixels(4, self._dpi_scale))
         self._button(bar, "Export CSV", self.export_csv).pack(side="left", padx=scale_pixels(4, self._dpi_scale))
-        self._button(bar, "Build course…", self.course_builder.open_dialog).pack(side="left", padx=scale_pixels(4, self._dpi_scale))
+        self._course_button = self._button(bar, "Build course…", self.course_builder.open_dialog)
+        self._course_button.pack(side="left", padx=scale_pixels(4, self._dpi_scale))
         # The filter pipeline (proposal 0009 Step 5): constructed once the search bar
         # widgets it takes exist. It installs the variable traces itself; the app
         # subscribes the table refresh to its change notification.
@@ -750,6 +752,17 @@ class LibraryApp:
         menubar.add_cascade(label="Edit", menu=edit_menu)
 
         view_menu = tk.Menu(menubar, tearoff=False)
+        # The pack/series tree view (Proposal 0025, stage 2): a view
+        # mode switched from the flat table. It sits at the top, set
+        # apart by a divider — Columns and Clear sort are a clear,
+        # related pair below it, and the tree switch is not part of
+        # that pair (the owner's placement call on #298).
+        view_menu.add_checkbutton(
+            label="Pack/Series view",
+            variable=self.show_tree_view,
+            command=self._switch_view,
+        )
+        view_menu.add_separator()
         columns_menu = tk.Menu(view_menu, tearoff=False)
         for group, columns in COLUMN_GROUPS.items():
             group_menu = tk.Menu(columns_menu, tearoff=False)
@@ -775,16 +788,6 @@ class LibraryApp:
                                  command=self._table.reset_column_layout)
         view_menu.add_cascade(label="Columns", menu=columns_menu)
         view_menu.add_command(label="Clear sort", command=self._table.clear_sort)
-        # The pack/series tree view (Proposal 0025, stage 2): a view
-        # mode switched from the flat table. The exact control is the
-        # owner's look-and-feel call; a View-menu item is the
-        # provisional switch, consistent with the menu's other view
-        # toggles, and moving it is a one-line change.
-        view_menu.add_checkbutton(
-            label="Pack/Series view",
-            variable=self.show_tree_view,
-            command=self._switch_view,
-        )
         view_menu.add_separator()
         view_menu.add_checkbutton(
             label="Show distribution panel",
@@ -1058,6 +1061,11 @@ class LibraryApp:
         active view refreshes, and the choice is saved. The flat
         table does not refresh while hidden — its subscribed refresh
         is gated on the view — and resumes when the flat view returns.
+        Build course is disabled in tree mode: a selected song does
+        not import to it (a difficulty-free song has no chart to
+        queue), and the course builder theme will decide how a song
+        import works — until then the button is greyed out rather
+        than silently doing nothing.
         """
         if self._tree_view_active():
             self.table_frame.pack_forget()
@@ -1065,10 +1073,14 @@ class LibraryApp:
             self.tree_frame.pack(side="left", fill="both", expand=True)
             self._refresh_pack_data()
             self._tree.refresh_tree()
+            if self._course_button is not None:
+                self._course_button.configure(state="disabled")
         else:
             self.tree_frame.pack_forget()
             self.table_frame.pack(side="left", fill="both", expand=True)
             self._table.refresh_table()
+            if self._course_button is not None:
+                self._course_button.configure(state="normal")
         self._save_settings()
 
     def _play_preview(self, path, start, length):

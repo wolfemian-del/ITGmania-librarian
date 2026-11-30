@@ -136,22 +136,26 @@ class LibraryTree:
         rows = self._filter.filter_rows()
         pack_data = self._pack_data() or {}
         self._rebuild(rows, pack_data)
-        self._set_final_count(rows)
+        self._set_final_count(pack_data)
         self._show_rows(rows)
 
-    def _set_final_count(self, rows):
+    def _set_final_count(self, pack_data):
         """The footer label's settled text, once a refresh has landed.
 
-        The table's text shape (LibraryTable._set_final_count): the
-        shown count against the library total, plus the invalid-search
-        hint when there is one. The tree is the writer in tree mode —
-        the table's refresh is gated off there — so without this the
-        footer sits at "0 charts" after a load in tree mode.
+        The tree's rows are songs, so the footer counts distinct
+        songs: the shown count is the songs the rebuild displayed,
+        the total is the songs in the whole library, in the table's
+        text shape, plus the invalid-search hint when there is one.
+        The tree is the writer in tree mode — the table's refresh is
+        gated off there — so without this the footer sits at "0 charts"
+        after a load in tree mode.
         """
         if self._count_label is None:
             return
-        total = len(self._filter.library_rows())
-        count_text = f"{len(rows):,} charts shown · {total:,} total"
+        shown = len(self._song_rows)
+        total = len(packs.ordered_songs(
+            self._filter.library_rows(), pack_data))
+        count_text = f"{shown:,} songs shown · {total:,} total"
         hint = self._filter.search_hint()
         if hint:
             count_text += f" — {hint}"

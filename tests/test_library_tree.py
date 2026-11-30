@@ -320,7 +320,21 @@ class TreeCountTests(unittest.TestCase):
                    "Beta": info("Beta", series="S")},
             count_label=label)
         tree.refresh_tree()
-        self.assertEqual(label.get(), "3 charts shown · 3 total")
+        self.assertEqual(label.get(), "3 songs shown · 3 total")
+
+    def test_refresh_counts_a_song_once_no_matter_its_charts(self):
+        # The tree's rows are songs, so the footer counts distinct
+        # songs — a song with two charts is one shown song, not two.
+        rows = [row("Alpha", "Song A", difficulty="Challenge"),
+                row("Alpha", "Song A", difficulty="Hard"),
+                row("Beta", "Song B")]
+        label = _ValueVar("0 charts")
+        tree, _, _ = make_tree(
+            rows, {"Alpha": info("Alpha", series="S"),
+                   "Beta": info("Beta", series="S")},
+            count_label=label)
+        tree.refresh_tree()
+        self.assertEqual(label.get(), "2 songs shown · 2 total")
 
     def test_refresh_writes_the_invalid_search_hint(self):
         # An unreadable directive matches nothing, so the tree is
@@ -335,7 +349,7 @@ class TreeCountTests(unittest.TestCase):
         tree.refresh_tree()
         self.assertEqual(
             label.get(),
-            "0 charts shown · 1 total — Can't read the value in "
+            "0 songs shown · 1 total — Can't read the value in "
             "meter:abc")
 
     def test_refresh_with_no_count_label_writes_nothing(self):
