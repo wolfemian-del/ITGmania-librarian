@@ -32,8 +32,12 @@ structure tests in tests/test_library_packs.py.
 
 import queue
 import threading
-import tkinter as tk
-from tkinter import ttk
+try:
+    import tkinter as tk
+    from tkinter import ttk
+except ImportError:
+    tk = None
+    ttk = None
 
 from itgmania_library import library_images as images
 from itgmania_library import library_packs as packs
@@ -104,8 +108,10 @@ class BannerStrip:
         self._count_label.pack(fill="x")
         self._frame.pack(side="right", fill="y")
         self._queue = queue.Queue()
+        self._results = queue.Queue()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
+        self._parent.after(30, self._poll)
         # The labels, kept for tests (the labels are Mocks headlessly).
         self.title = ""
         self.folder = ""
@@ -119,7 +125,8 @@ class BannerStrip:
         self._title_label.configure(text=title)
         self._folder_label.configure(text=folder)
         self._count_label.configure(
-            text=f"{count} songs" if count != "" else "")
+            text=(f"{count} song" if count == 1 else f"{count} songs")
+            if count != "" else "")
         self._generation += 1
         generation = self._generation
         if banner_path is None or self._cache is None:
@@ -138,8 +145,11 @@ class BannerStrip:
         Only the latest queued request matters, so the queue is
         drained before each decode, and a result for an older
         generation is ignored on arrival (see _on_decoded). The
-        decoded image is handed back through `after`, so the Tk image
-        is constructed on the UI thread — Tk is not thread-safe.
+        decoded image is handed back through a results queue the UI
+        thread drains on a timer (see _poll) — Tk is not
+        thread-safe, and calling `after` from a worker thread is
+        silently dropped by some Tk builds (Tk 9.0), so the worker
+        never touches Tk.
         """
         while True:
             generation, path, box = self._queue.get()
@@ -153,15 +163,33 @@ class BannerStrip:
             # replaced while it decoded, put discards the stale
             # pixels instead of caching them under the new file's
             # key.
-            key = images.image_cache_key(path, box)
-            image = images.decode_image(path)
-            resized = (images.resize_to_fit(image, box[0], box[1])
-                       if image is not None else None)
             try:
-                self._parent.after(0, self._on_decoded, generation,
-                                   path, box, resized, key)
-            except tk.TclError:
-                return
+                key = images.image_cache_key(path, box)
+                image = images.decode_image(path)
+                resized = (images.resize_to_fit(image, box[0], box[1])
+                           if image is not None else None)
+            except Exception:
+                # A decode that fails unexpectedly must not end the
+                # worker thread: the placeholder stays, and the next
+                # selection still decodes.
+                resized = None
+                key = None
+            self._results.put((generation, path, box, resized, key))
+
+    def _poll(self):
+        """Drain decoded banners to the strip, on the UI thread.
+
+        The worker hands results back through a queue (see _run),
+        and this poll — scheduled on a 30 ms timer, the loader's
+        pattern — delivers them. It runs for the life of the strip.
+        """
+        while True:
+            try:
+                generation, path, box, resized, key = self._results.get_nowait()
+            except queue.Empty:
+                break
+            self._on_decoded(generation, path, box, resized, key)
+        self._parent.after(30, self._poll)
 
     def _on_decoded(self, generation, path, box, resized, key=None):
         """Display a decoded banner, on the UI thread.

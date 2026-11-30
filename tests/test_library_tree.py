@@ -729,6 +729,33 @@ class BannerStripTests(unittest.TestCase):
             self.assertIsNone(strip._image)
             self.assertIsNone(strip._cache.peek(path, (700, 700)))
 
+    def test_an_uncached_banner_is_enqueued_for_the_worker(self):
+        # GLM (test adequacy): the headless strip tests never
+        # exercised the cache-miss → worker handoff — they primed
+        # the cache or called _on_decoded directly. Only the live
+        # test pins it, and that test is display-gated. So show()
+        # on a miss must enqueue the decode request for the worker.
+        with tempfile.TemporaryDirectory() as directory:
+            banner = write_image(Path(directory) / "banner.png")
+            strip, _label = make_strip(images.ImageCache(
+                Mock(side_effect=lambda i: f"photo-{i.size}")))
+            strip._queue = Mock()
+            strip.show(banner, "A", "a", 1)
+            strip._queue.put.assert_called_once_with(
+                (1, banner, strip._box))
+
+    def test_a_single_song_reads_1_song_not_1_songs(self):
+        # Claude: the strip's count read "1 songs" — no singular.
+        strip, _label = make_strip(None)
+        strip.show(Path("/tmp/a.png"), "A", "a", 1)
+        texts = [c.kwargs.get("text")
+                 for c in strip._count_label.configure.call_args_list]
+        self.assertIn("1 song", texts)
+        strip.show(Path("/tmp/b.png"), "A", "a", 2)
+        texts = [c.kwargs.get("text")
+                 for c in strip._count_label.configure.call_args_list]
+        self.assertIn("2 songs", texts)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -31,11 +31,12 @@ import csv
 import os
 import sys
 
-from PIL import ImageTk
 try:
+    from PIL import ImageTk
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
 except ImportError:
+    ImageTk = None
     tk = None
     filedialog = None
     messagebox = None
