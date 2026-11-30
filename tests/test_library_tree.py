@@ -8,10 +8,13 @@ the windows-ui job runs exactly two test files, and a new file would
 need a workflow edit only the owner can make.
 """
 
+import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from itgmania_library import library_images as images
 from itgmania_library import library_packs as packs
 from itgmania_library.library_filter import LibraryFilter
 from itgmania_library.library_tree import LibraryTree
@@ -133,14 +136,15 @@ class FakeTreeview:
 
 
 def make_tree(rows=(), pack_data=None, show_rows=None, on_open_song=None,
-              is_active=None, count_label=None):
+              is_active=None, count_label=None, image_cache=None):
     """A real LibraryTree on a FakeTreeview, plus the fake it built.
 
-    The Treeview and scrollbar are patched to fakes, and the Frame
-    call (the tree container) is patched to a Mock, so no display
-    is needed; the filter is real, so refresh_tree reads the rows
-    it returns. pack_data is the mapping the tree reads through
-    (a dict, or a callable returning one).
+    The Treeview and scrollbar are patched to fakes, and the Frame and
+    Label calls (the tree container and the banner strip) are patched
+    to Mocks, so no display is needed; the filter is real, so
+    refresh_tree reads the rows it returns. pack_data is the mapping
+    the tree reads through (a dict, or a callable returning one).
+    image_cache is the ImageCache the strip loads banners through.
     """
     fake = FakeTreeview()
     if pack_data is None:
@@ -161,7 +165,8 @@ def make_tree(rows=(), pack_data=None, show_rows=None, on_open_song=None,
                            show_rows or Mock(),
                            on_open_song=on_open_song,
                            is_active=is_active,
-                           count_label=count_label)
+                           count_label=count_label,
+                           image_cache=image_cache)
     return tree, fake, filt
 
 
@@ -308,6 +313,31 @@ class TreeStructureTests(unittest.TestCase):
         tree, fake, _ = make_tree([], {})
         tree.refresh_tree()
         self.assertEqual(tree_texts(fake), [])
+
+
+class TreePackOrderTests(unittest.TestCase):
+    def test_the_strip_is_packed_before_the_tree_container(self):
+        # Greptile on library_tree.py:262: the tree container was
+        # packed first (expanding), so at the 900 px minimum window
+        # the strip got the leftover slice and a banner was clipped
+        # to it. The Frame mock is shared by both frames, so the
+        # order of its pack calls is the order they were packed in.
+        fake = FakeTreeview()
+        frame_mock = Mock()
+        filt = make_filter([row("Alpha", "Song A")])
+        with patch("itgmania_library.library_tree.ttk.Treeview",
+                   return_value=fake), patch(
+                       "itgmania_library.library_tree.ttk.Scrollbar",
+                       return_value=Mock()), patch(
+                           "itgmania_library.library_tree.tk.Frame",
+                           return_value=frame_mock), patch(
+                               "itgmania_library.library_tree.tk.Label",
+                               return_value=Mock()):
+            LibraryTree(Mock(), filt, 1.0, lambda: {}, Mock())
+        sides = [call[2].get("side")
+                 for call in frame_mock.mock_calls
+                 if call[0] == "pack"]
+        self.assertEqual(sides, ["right", "left"])
 
 
 class TreeCountTests(unittest.TestCase):
@@ -501,3 +531,266 @@ class TreeOpenSongTests(unittest.TestCase):
         fake.region = "heading"
         tree._open_focused_song_key()
         self.assertEqual(len(opened), 1)
+
+def write_image(path, size=(100, 50), fmt="PNG", color=(200, 30, 30)):
+    """Write a solid-colour image in the given format."""
+    from PIL import Image
+    Image.new("RGB", size, color).save(path, format=fmt)
+    return Path(path)
+
+
+def make_strip(image_cache=None):
+    """A real BannerStrip on Mock Tk objects, plus its image label Mock.
+
+    The Frame and Label calls are patched to Mocks, so no display is
+    needed; the strip's worker thread starts but blocks on its queue.
+    The image label is the Mock the strip configures, so a test reads
+    its configure calls to see what the strip showed.
+    """
+    from itgmania_library.library_tree import BannerStrip
+    labels = []
+    def fake_label(parent, **kwargs):
+        label = Mock()
+        labels.append(label)
+        return label
+    with patch("itgmania_library.library_tree.tk.Frame",
+               return_value=Mock()), patch(
+                   "itgmania_library.library_tree.tk.Label",
+                   side_effect=fake_label):
+        strip = BannerStrip(Mock(), 1.0, image_cache)
+    return strip, labels[0]
+
+
+class BannerStripTests(unittest.TestCase):
+    def test_selecting_a_series_row_shows_its_banner(self):
+        with tempfile.TemporaryDirectory() as directory:
+            banner = write_image(Path(directory) / "series.png")
+            rows = [row("Alpha", "Song A")]
+            data = {"Alpha": info("Alpha", series="S")}
+            # The series banner resolves through the pack's SeriesBanner.
+            data["Alpha"] = packs.PackInfo(
+                pack="Alpha", series="S", display_title="Alpha",
+                sort_title="Alpha", series_banner="series.png",
+                folder=Path(directory), folders=(Path(directory),),
+                banner_path=banner)
+            cache = images.ImageCache(Mock(side_effect=lambda i: f"photo-{i.size}"))
+            tree, fake, _ = make_tree(rows, data, image_cache=cache)
+            tree.refresh_tree()
+            # Prime the cache so the strip displays at once (a hit).
+            cache.get(banner, (700, 700))
+            series = fake.get_children("")[0]
+            fake.focus(series)
+            tree._on_select()
+            self.assertEqual(tree.strip.title, "S")
+            self.assertEqual(tree.strip.count, 1)
+            self.assertIsNotNone(tree.strip._image)
+
+    def test_selecting_a_pack_row_shows_that_packs_banner(self):
+        with tempfile.TemporaryDirectory() as directory:
+            banner = write_image(Path(directory) / "banner.png")
+            rows = [row("Alpha", "Song A")]
+            data = {"Alpha": packs.PackInfo(
+                pack="Alpha", series="S", display_title="Alpha",
+                sort_title="Alpha", folder=Path(directory),
+                folders=(Path(directory),), banner_path=banner)}
+            cache = images.ImageCache(Mock(side_effect=lambda i: f"photo-{i.size}"))
+            tree, fake, _ = make_tree(rows, data, image_cache=cache)
+            tree.refresh_tree()
+            cache.get(banner, (700, 700))
+            series = fake.get_children("")[0]
+            pack = fake.get_children(series)[0]
+            fake.focus(pack)
+            tree._on_select()
+            self.assertEqual(tree.strip.title, "Alpha")
+            self.assertEqual(tree.strip.folder, "Alpha")
+            self.assertEqual(tree.strip.count, 1)
+            self.assertIsNotNone(tree.strip._image)
+
+    def test_selecting_a_song_row_shows_its_packs_banner(self):
+        with tempfile.TemporaryDirectory() as directory:
+            banner = write_image(Path(directory) / "banner.png")
+            rows = [row("Alpha", "Song A")]
+            data = {"Alpha": packs.PackInfo(
+                pack="Alpha", series="S", display_title="Alpha",
+                sort_title="Alpha", folder=Path(directory),
+                folders=(Path(directory),), banner_path=banner)}
+            cache = images.ImageCache(Mock(side_effect=lambda i: f"photo-{i.size}"))
+            tree, fake, _ = make_tree(rows, data, image_cache=cache)
+            tree.refresh_tree()
+            cache.get(banner, (700, 700))
+            series = fake.get_children("")[0]
+            pack = fake.get_children(series)[0]
+            song = fake.get_children(pack)[0]
+            fake.focus(song)
+            tree._on_select()
+            self.assertEqual(tree.strip.title, "Alpha")
+            self.assertIsNotNone(tree.strip._image)
+
+    def test_a_series_banner_resolving_to_a_folder_shows_a_placeholder(self):
+        with tempfile.TemporaryDirectory() as directory:
+            # The SeriesBanner value resolves to a folder, not a file:
+            # the engine counts it as resolved (it blocks later packs)
+            # but the strip shows a placeholder, not an image.
+            folder = Path(directory) / "art.png"
+            folder.mkdir()
+            rows = [row("Alpha", "Song A")]
+            data = {"Alpha": packs.PackInfo(
+                pack="Alpha", series="S", display_title="Alpha",
+                sort_title="Alpha", series_banner="art.png",
+                folder=Path(directory), folders=(Path(directory),))}
+            cache = images.ImageCache(Mock(side_effect=lambda i: f"photo-{i.size}"))
+            tree, fake, _ = make_tree(rows, data, image_cache=cache)
+            tree.refresh_tree()
+            series = fake.get_children("")[0]
+            fake.focus(series)
+            tree._on_select()
+            self.assertIsNone(tree.strip._image)
+
+    def test_a_stale_decode_is_ignored(self):
+        # A decode for an older generation (the selection moved on
+        # while it was decoding) never reaches the strip. The stale
+        # path is a real image, so without the generation check the
+        # decode would display — the check, not a missing file, is
+        # what keeps it off the strip.
+        with tempfile.TemporaryDirectory() as directory:
+            stale = write_image(Path(directory) / "stale.png")
+            current = write_image(Path(directory) / "current.png")
+            strip, _label = make_strip(images.ImageCache(
+                Mock(side_effect=lambda i: f"photo-{i.size}")))
+            strip.show(stale, "A", "a", 1)
+            generation = strip._generation
+            strip.show(current, "B", "b", 2)
+            from PIL import Image as _Image
+            resized = _Image.open(stale).convert("RGBA")
+            strip._on_decoded(generation, stale, (700, 700), resized)
+            self.assertEqual(strip.title, "B")
+            self.assertIsNone(strip._image)
+
+    def test_no_cache_means_always_a_placeholder(self):
+        strip, _label = make_strip(None)
+        strip.show(Path("/tmp/a.png"), "A", "a", 1)
+        self.assertIsNone(strip._image)
+        self.assertEqual(strip.title, "A")
+
+    def test_rebuilding_with_the_pack_removed_clears_the_strip(self):
+        # Greptile on library_tree.py:291: _rebuild cleared
+        # _strip_info but never the strip, so a removed pack's old
+        # banner, title, folder, and count lingered — and a decode
+        # queued before the rebuild could still display afterwards.
+        with tempfile.TemporaryDirectory() as directory:
+            banner = write_image(Path(directory) / "banner.png")
+            rows = [row("Alpha", "Song A")]
+            data = {"Alpha": packs.PackInfo(
+                pack="Alpha", series="S", display_title="Alpha",
+                sort_title="Alpha", folder=Path(directory),
+                folders=(Path(directory),), banner_path=banner)}
+            cache = images.ImageCache(
+                Mock(side_effect=lambda i: f"photo-{i.size}"))
+            tree, fake, filt = make_tree(rows, data, image_cache=cache)
+            tree.refresh_tree()
+            cache.get(banner, (700, 700))
+            pack = fake.get_children(fake.get_children("")[0])[0]
+            fake.focus(pack)
+            tree._on_select()
+            self.assertIsNotNone(tree.strip._image)
+            generation = tree.strip._generation
+            filt.set_rows([])
+            tree.refresh_tree()
+            self.assertIsNone(tree.strip._image)
+            self.assertEqual(tree.strip.title, "")
+            self.assertEqual(tree.strip.folder, "")
+            self.assertEqual(tree.strip.count, "")
+            # A decode queued before the rebuild must not display now.
+            from PIL import Image as _Image
+            resized = _Image.open(banner).convert("RGBA")
+            tree.strip._on_decoded(generation, banner, (700, 700),
+                                   resized)
+            self.assertIsNone(tree.strip._image)
+
+    def test_a_decode_for_a_file_replaced_before_put_does_not_display(self):
+        # Greptile on library_images.py:175: put() re-keyed at put
+        # time, so a banner replaced between the worker decode and
+        # the UI put was cached under the new file's key. The key
+        # captured before the decode travels with the result, and
+        # put discards it when the file changed in the meantime.
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_image(Path(directory) / "banner.png",
+                               color=(200, 30, 30))
+            strip, _label = make_strip(images.ImageCache(
+                Mock(side_effect=lambda i: f"photo-{i.size}")))
+            key = images.image_cache_key(path, (700, 700))
+            from PIL import Image as _Image
+            red = _Image.open(path).convert("RGBA")
+            strip.show(path, "A", "a", 1)
+            generation = strip._generation
+            time.sleep(0.01)
+            write_image(path, size=(200, 100), color=(30, 30, 200))
+            strip._on_decoded(generation, path, (700, 700), red, key)
+            self.assertIsNone(strip._image)
+            self.assertIsNone(strip._cache.peek(path, (700, 700)))
+
+    def test_an_uncached_banner_is_enqueued_for_the_worker(self):
+        # GLM (test adequacy): the headless strip tests never
+        # exercised the cache-miss → worker handoff — they primed
+        # the cache or called _on_decoded directly. Only the live
+        # test pins it, and that test is display-gated. So show()
+        # on a miss must enqueue the decode request for the worker.
+        with tempfile.TemporaryDirectory() as directory:
+            banner = write_image(Path(directory) / "banner.png")
+            strip, _label = make_strip(images.ImageCache(
+                Mock(side_effect=lambda i: f"photo-{i.size}")))
+            strip._queue = Mock()
+            strip.show(banner, "A", "a", 1)
+            strip._queue.put.assert_called_once_with(
+                (1, banner, strip._box))
+
+    def test_a_single_song_reads_1_song_not_1_songs(self):
+        # Claude: the strip's count read "1 songs" — no singular.
+        strip, _label = make_strip(None)
+        strip.show(Path("/tmp/a.png"), "A", "a", 1)
+        texts = [c.kwargs.get("text")
+                 for c in strip._count_label.configure.call_args_list]
+        self.assertIn("1 song", texts)
+        strip.show(Path("/tmp/b.png"), "A", "a", 2)
+        texts = [c.kwargs.get("text")
+                 for c in strip._count_label.configure.call_args_list]
+        self.assertIn("2 songs", texts)
+
+    def test_a_long_title_wraps_at_the_banners_width(self):
+        # Greptile P1: the strip's text labels had no width limit,
+        # so a long DisplayTitle widened the strip past the banner
+        # and squeezed the tree — at a 900-pixel window a very long
+        # title hid the tree entirely. The text wraps at the
+        # banner's display width instead.
+        def photo_factory(image):
+            photo = Mock()
+            photo.width.return_value = image.size[0]
+            return photo
+        with tempfile.TemporaryDirectory() as directory:
+            banner = write_image(Path(directory) / "banner.png",
+                                 size=(100, 50))
+            strip, _label = make_strip(
+                images.ImageCache(photo_factory))
+            strip._cache.get(banner, strip._box)
+            strip.show(banner, "X" * 120, "Y" * 120, 3)
+            for label in (strip._title_label, strip._folder_label,
+                          strip._count_label):
+                widths = [c.kwargs.get("wraplength")
+                          for c in label.configure.call_args_list]
+                self.assertIn(100, widths)
+
+    def test_a_long_title_wraps_at_the_default_width_without_a_banner(self):
+        # Without a banner the strip shows the placeholder, so the
+        # text wraps at the default width (256) instead of widening
+        # the strip.
+        strip, _label = make_strip(None)
+        strip.show(None, "X" * 120, "Y" * 120, 3)
+        for label in (strip._title_label, strip._folder_label,
+                      strip._count_label):
+            widths = [c.kwargs.get("wraplength")
+                      for c in label.configure.call_args_list]
+            self.assertIn(256, widths)
+
+
+if __name__ == "__main__":
+    unittest.main()
