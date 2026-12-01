@@ -415,8 +415,11 @@ class PackBannerTests(unittest.TestCase):
     def test_an_explicit_banner_with_a_dot_folder_resolves(self):
         # A leading ./ is not a folder in the rule's sense: the
         # game's normalized path is the pack folder itself, so the
-        # file resolves and shows.
-        self._pack("P", _pack_ini(Banner="./b.png"), files=["b.png"])
+        # file resolves and shows. a.png is there so the test only
+        # passes if the explicit value resolves — the extension
+        # search would pick a.png first.
+        self._pack("P", _pack_ini(Banner="./b.png"),
+                   files=["a.png", "b.png"])
         self.assertEqual(self._info("P").banner_path,
                          self.root / "P" / "b.png")
 

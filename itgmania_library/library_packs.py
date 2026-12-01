@@ -302,8 +302,15 @@ def _resolve_pack_banner_across(folders, banner_value, pack):
             # Issue #307: a plain or wildcard value is matched
             # against the merged listing, so the lowest lower-cased
             # name across the roots wins — the per-folder loop would
-            # take the first root with any match.
-            wanted = banner_value.lower()
+            # take the first root with any match. Leading ./ segments
+            # are not folders (issue #306): strip them first, as
+            # _resolve_in_dir does, or ./b.png would never match the
+            # leaf b.png and the extension search would pick the
+            # wrong file.
+            parts = banner_value.replace("\\", "/").split("/")
+            while parts and parts[0] in ("", "."):
+                parts.pop(0)
+            wanted = "/".join(parts).lower()
             for path in merged:
                 if _star_match(path.name.lower(), wanted):
                     return path if path.is_file() else None
