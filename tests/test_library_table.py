@@ -1170,6 +1170,33 @@ class ClearSortTests(unittest.TestCase):
         table.refresh_table.assert_not_called()
         save_settings.assert_called_once_with()
 
+    def test_clear_sort_when_hidden_leaves_the_footer_untouched(self):
+        # Issue #309, companion to the mock pin above: drive clear_sort
+        # unmocked while hidden, so the test pins the user-visible
+        # symptom rather than only asserting refresh_table is not
+        # called. With a large insert budget an unguarded clear would
+        # run the whole refresh synchronously: one row inserted, the
+        # count label set to "1 charts shown · 1 total", and show_rows
+        # called. (Gemini's review of PR #311.)
+        rows = [{"Title": "Song A", "Pack": "Pack1",
+                 "Type": "dance-single", "Difficulty": "Hard",
+                 "Grade": "", "Meter": 10, "Time": 60}]
+        count_label = Mock()
+        show_rows = Mock()
+        table, tree = make_table(rows=rows, count_label=count_label,
+                                 show_rows=show_rows,
+                                 sort_keys=[["Title", False]],
+                                 is_active=lambda: False)
+        # A plain Mock's selection() is not iterable, so say none;
+        # clear_sort preserves the selection.
+        tree.selection.return_value = []
+        with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
+            table.clear_sort()
+        self.assertEqual(table._sort_keys, [])
+        count_label.set.assert_not_called()
+        show_rows.assert_not_called()
+        tree.insert.assert_not_called()
+
     def test_sort_by_from_the_empty_state(self):
         table, _tree = make_table(sort_keys=[])
         table.refresh_table = Mock()
