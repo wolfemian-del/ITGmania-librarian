@@ -658,13 +658,12 @@ class LibraryTable:
                 if _chart_key(row, key_cache) in selected_keys
             }
             self._tree_tint.reset()
-            # The first build hides the tree while it streams in and
-            # uses the larger first-build budget (issue #310): the UI
-            # is not interactive yet, so there is nothing to keep
-            # responsive, and hiding the tree skips the redraw work
-            # per batch. _insert_batch shows the tree again once every
-            # row has landed, or if the insert is cancelled.
-            self.tree.grid_remove()
+            # The first build uses the larger first-build budget
+            # (issue #310): the UI is not interactive yet, so there
+            # is nothing to keep responsive. The table stays visible
+            # while it streams in — hiding it measured no better than
+            # the budget alone on Tk 9.0 (PR #313 review), and the
+            # blank area was not worth the restore hazards.
             self._insert_batch(visible, 0, generation, selected_rows,
                                key_cache,
                                budget=FIRST_BUILD_BUDGET_SECONDS)
@@ -1092,9 +1091,8 @@ class LibraryTable:
                       key_cache=None, budget=None):
         if generation != self._render_generation:
             # A first-build insert cancelled mid-stream (a new refresh
-            # bumped the generation): show the tree again, so it is not
-            # left hidden by a refresh that never finishes.
-            self.tree.grid()
+            # bumped the generation): stop, and let the newer refresh
+            # own the table from here.
             return
         # None means the module default, re-read each batch: a caller
         # that passes a budget threads it through the whole insert, so
@@ -1131,9 +1129,6 @@ class LibraryTable:
         else:
             # The count label is set by _insert_batch: a progress count while rows
             # are still streaming in, the final totals once the last batch lands.
-            # The first build hid the tree while it streamed in; show it
-            # again now that every row has landed.
-            self.tree.grid()
             self._set_final_count(rows)
 
     def selected_rows(self):

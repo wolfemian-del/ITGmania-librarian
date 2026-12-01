@@ -8,6 +8,7 @@ test files, and a new file would need a workflow edit only the owner can
 make; the drag and sort-click tests are headless in this file.
 """
 
+import itertools
 import json
 import tempfile
 import unittest
@@ -162,9 +163,7 @@ class FakeTreeview:
     The diff tests need a tree that actually keeps state — a Mock returns
     the same item for every insert and forgets deletes — so this fake
     models the parts LibraryTable uses: insert/delete/move/index/item,
-    get_children, and the selection set, plus grid/grid_remove and
-    winfo_ismapped for the first-build hide (issue #310). Everything
-    else is a no-op.
+    get_children, and the selection set. Everything else is a no-op.
     """
 
     def __init__(self):
@@ -173,8 +172,6 @@ class FakeTreeview:
         self._selection = set()
         self._focus = ""
         self._counter = 0
-        # Mapped until grid_remove hides it; grid shows it again.
-        self._mapped = True
         # How the table reordered rows: a test reads these to pin the
         # move arm (per-item moves to index for a small reorder, none
         # for a large one) and the insert arm (at-index for a small
@@ -317,18 +314,6 @@ class FakeTreeview:
 
     def winfo_width(self):
         return 300
-
-    def grid_remove(self):
-        """Hide the widget, remembering its grid options (issue #310):
-        the first build hides the tree while it streams in."""
-        self._mapped = False
-
-    def grid(self, **_kwargs):
-        """Show the widget again with its remembered grid options."""
-        self._mapped = True
-
-    def winfo_ismapped(self):
-        return 1 if self._mapped else 0
 
     def yview(self, *args, **kwargs):
         pass
@@ -788,26 +773,27 @@ class InsertBatchProgressTests(unittest.TestCase):
         table.count_label.set.assert_called_once_with("3 charts shown · 3 total")
         table._parent.after.assert_not_called()
 
-    def test_the_first_build_hides_the_tree_until_every_row_has_landed(self):
-        # Issue #310: the first build hides the tree while it streams
-        # in (skipping the redraw work per batch) and shows it again
-        # once every row has landed. A zero first-build budget splits
-        # the build into one row per batch, so the hidden intermediate
-        # state is observable: after the first batch one row has
-        # landed and the tree is still hidden; driving the scheduled
-        # continuations to the end lands every row and shows it again.
+    def test_the_first_build_keeps_its_budget_on_later_batches(self):
+        # Issue #310, PR #313 review (Claude): the first build must
+        # keep its larger budget past the first batch, not fall back
+        # to the 12 ms default. A fake clock makes the batch sizes
+        # deterministic: with a 2.5 s budget and one second per clock
+        # read, 7 rows land in batches of 3, 3 and 1, so two
+        # continuations run. A later batch on the 12 ms default would
+        # land one row at a time (four continuations).
         rows = [{"Title": f"Song {i}", "Difficulty": "Hard", "Time": 60}
-                for i in range(3)]
+                for i in range(7)]
         table, tree = make_diff_table(rows=rows)
-        with patch.object(table_module, "FIRST_BUILD_BUDGET_SECONDS", 0):
+        ticks = itertools.count(0.0, 1.0)
+        fake_time = SimpleNamespace(perf_counter=lambda: next(ticks))
+        with patch.object(table_module, "time", fake_time), \
+                patch.object(table_module,
+                             "FIRST_BUILD_BUDGET_SECONDS", 2.5):
             table.refresh_table()
-        self.assertEqual(len(tree.get_children()), 1)
-        self.assertEqual(tree.winfo_ismapped(), 0)
-        while len(tree.get_children()) < 3:
-            continuation = table._parent.after.call_args.args[1]
-            continuation()
-        self.assertEqual(len(tree.get_children()), 3)
-        self.assertEqual(tree.winfo_ismapped(), 1)
+            while len(tree.get_children()) < 7:
+                continuation = table._parent.after.call_args.args[1]
+                continuation()
+        self.assertEqual(table._parent.after.call_count, 2)
 
     def test_the_first_build_uses_the_larger_insert_budget(self):
         # Issue #310: the first build (the table owns nothing yet)
