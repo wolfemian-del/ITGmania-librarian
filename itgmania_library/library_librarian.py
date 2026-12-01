@@ -979,21 +979,25 @@ class LibraryApp:
         cache_dir = self.cache_var.get().strip()
         cache_path = (Path(cache_dir) if cache_dir
                       else first_existing_directory(cache_dir_candidates()))
-        # The install root, for the Static.ini override and the
-        # lowest-priority install Songs root (Proposal 0025, D6/D7):
-        # the discovered Songs folder's parent. Empty when the install
-        # cannot be found, which leaves song_roots as it was. A
-        # successful discovery is persisted into the setting, so the
-        # row fills in and the probes stop re-running on every
-        # song-page open; nothing found stays blank (D6).
+        # The install root, for the Static.ini override, and the
+        # install Songs folder, the lowest-priority root (Proposal
+        # 0025, D6/D7; Proposal 0026, D1-D4): the pair discovery
+        # found. Empty when the install cannot be found, which
+        # leaves song_roots as it was. A successful discovery is
+        # persisted into the setting, so the row fills in; nothing
+        # found stays blank (D6). The probes run on every call even
+        # when the setting is set, so a saved Songs folder that
+        # matches a fresh discovery run still yields its root (D4).
         saved = self._install_songs_dir_value().strip()
-        songs_dir = find_install_songs_dir(saved or None)
+        songs_dir, install_root = find_install_songs_dir(saved or None)
         if not saved and songs_dir is not None:
             self.install_songs_var.set(str(songs_dir))
             self._save_settings()
-        install_root = Path(songs_dir).parent if songs_dir else None
         media = build_song_media(
-            course_path, song_roots(cache_path, install_root), rows)
+            course_path,
+            song_roots(cache_path, install_root=install_root,
+                       install_songs_dir=songs_dir),
+            rows)
         song = {
             "title": row.get("Title") or "",
             "artist": row.get("Artist") or "",
@@ -1062,11 +1066,12 @@ class LibraryApp:
         cache_dir = cache_var.get().strip() if cache_var is not None else ""
         cache_path = (Path(cache_dir) if cache_dir
                       else first_existing_directory(cache_dir_candidates()))
-        songs_dir = find_install_songs_dir(
+        songs_dir, install_root = find_install_songs_dir(
             self._install_songs_dir_value().strip() or None)
-        install_root = Path(songs_dir).parent if songs_dir else None
         self._pack_data = library_packs.read_pack_data(
-            pack_names, song_roots(cache_path, install_root))
+            pack_names,
+            song_roots(cache_path, install_root=install_root,
+                       install_songs_dir=songs_dir))
 
     def _apply_view_controls(self):
         """Set the view-dependent controls from the active view.
