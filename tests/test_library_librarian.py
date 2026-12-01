@@ -1373,6 +1373,30 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
         finally:
             root.destroy()
 
+    def test_the_first_build_lands_all_rows(self):
+        # Issue #310: the first build (the table owns nothing yet)
+        # uses the larger first-build budget, so all three rows must
+        # land.
+        if app.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError:
+            self.skipTest("No display available for Tk")
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                application = self._make_app(root, directory)
+                application._loader._load_generation = 1
+                application._filter.set_rows(self._rows(
+                    ("One", "P1"), ("Two", "P1"), ("Three", "P2")))
+                self.pump_until(
+                    root, lambda: len(application._table.tree
+                                      .get_children()) >= 3)
+                self.assertEqual(
+                    len(application._table.tree.get_children()), 3)
+        finally:
+            root.destroy()
+
     def test_a_load_in_flat_mode_skips_the_pack_read(self):
         # The load-path pack read is skipped when the tree is not
         # active: nothing shows the data in flat mode, and the view
@@ -1728,11 +1752,13 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as directory:
                 application = self._make_app(root, directory)
                 application._loader._load_generation = 1
-                # A zero insert budget makes the load's refresh
+                # A zero first-build budget makes the load's refresh
                 # schedule its continuation through after() instead
-                # of finishing in one batch.
+                # of finishing in one batch. (The load is the table's
+                # first build, so it uses FIRST_BUILD_BUDGET_SECONDS,
+                # not the 12 ms responsive budget.)
                 with patch.object(library_table,
-                                  "ROW_INSERT_BUDGET_SECONDS", 0):
+                                  "FIRST_BUILD_BUDGET_SECONDS", 0):
                     application._on_library_changed(
                         self._rows(("One", "P1"), ("Two", "P2")),
                         preserve_selection=False)

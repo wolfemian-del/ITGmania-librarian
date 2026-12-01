@@ -8,6 +8,7 @@ test files, and a new file would need a workflow edit only the owner can
 make; the drag and sort-click tests are headless in this file.
 """
 
+import itertools
 import json
 import tempfile
 import unittest
@@ -771,6 +772,41 @@ class InsertBatchProgressTests(unittest.TestCase):
         self.assertEqual(table.tree.insert.call_count, 3)
         table.count_label.set.assert_called_once_with("3 charts shown · 3 total")
         table._parent.after.assert_not_called()
+
+    def test_the_first_build_keeps_its_budget_on_later_batches(self):
+        # Issue #310, PR #313 review (Claude): the first build must
+        # keep its larger budget past the first batch, not fall back
+        # to the 12 ms default. A fake clock makes the batch sizes
+        # deterministic: with a 2.5 s budget and one second per clock
+        # read, 7 rows land in batches of 3, 3 and 1, so two
+        # continuations run. A later batch on the 12 ms default would
+        # land one row at a time (four continuations).
+        rows = [{"Title": f"Song {i}", "Difficulty": "Hard", "Time": 60}
+                for i in range(7)]
+        table, tree = make_diff_table(rows=rows)
+        ticks = itertools.count(0.0, 1.0)
+        fake_time = SimpleNamespace(perf_counter=lambda: next(ticks))
+        with patch.object(table_module, "time", fake_time), \
+                patch.object(table_module,
+                             "FIRST_BUILD_BUDGET_SECONDS", 2.5):
+            table.refresh_table()
+            while len(tree.get_children()) < 7:
+                continuation = table._parent.after.call_args.args[1]
+                continuation()
+        self.assertEqual(table._parent.after.call_count, 2)
+
+    def test_the_first_build_uses_the_larger_insert_budget(self):
+        # Issue #310: the first build (the table owns nothing yet)
+        # passes the larger first-build budget to the inserter, not
+        # the 12 ms responsive budget — the UI is not interactive yet,
+        # so the small budget is pure overhead there.
+        rows = [{"Title": "Song A", "Difficulty": "Hard", "Time": 60}]
+        table, _tree = make_table(rows=rows)
+        table._insert_batch = Mock()
+        table.refresh_table()
+        self.assertEqual(
+            table._insert_batch.call_args.kwargs["budget"],
+            table_module.FIRST_BUILD_BUDGET_SECONDS)
 
     def test_non_finite_time_values_insert_as_blank_instead_of_crashing(self):
         # Issue #123: a snapshot row whose Time is "nan" or "1e999" used to
