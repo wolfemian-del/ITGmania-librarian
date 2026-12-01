@@ -2,11 +2,18 @@
 
 | | |
 |---|---|
-| **Status** | Draft — for review |
+| **Status** | Accepted — approved by the owner on 2026-12-01, with the review resolutions below |
 | **Author** | Muse Spark 1.3 |
 | **Date** | 2026-12-01 |
 | **Base** | main `ae099ba` (merge of PR #313, the #310 startup table build) |
 | **Related** | Issue #305; Proposal 0025 (D6, D7); Claude's finding 5 (nit) on the PR #296 Revision 2 panel review |
+
+## Review resolutions (2026-12-01)
+
+- **Q1 — no convenience default.** `install_songs_dir` does not default to `install_root / "Songs"` when only `install_root` is given. The strict split stands (Grok agreed).
+- **Q2 — the pair is the return shape.** `find_install_songs_dir` returns the pair `(songs_dir, install_root)`; a frozen dataclass is not adopted (Grok: the pair is fine, the dataclass is optional polish).
+- **Amendments reviewers required, all in Revision 1:** D4 added — the saved-setting discovery match — closing the persistence hole both Grok and Greptile found in the draft; the caller-level test added to §6 (Greptile's P2); the author field corrected to the model name and version (Greptile's P2).
+- **Reviews on Revision 1 (`a72452a`):** Grok — no correctness blockers, "Ready for acceptance from this lane"; Greptile — 5/5, "safe to merge with its stated limitation", zero findings. CI 7/7 green.
 
 ## Revision 1 (2026-12-01, from the Grok and Greptile reviews of the draft)
 
@@ -73,7 +80,7 @@ No new component boundary. `song_roots` still owns the root list in `library_med
 - **Mutation checks:** dropping the `install_root=None` for a bare pick (passing the parent instead) fails the new test; dropping the `install_songs_dir` append fails the bare-folder-appended-last assertion; dropping the D4 re-run (returning `(candidate, None)` for every saved directory) fails the D4 match test.
 - **Full suite expectation:** green under Xvfb, as today. No live smoke is needed beyond the usual: the change is in the root derivation, which is fully covered by the tests above, and the UI surface (Data paths, the song page, the tree) does not change.
 
-## 7. Open Questions for Reviewers
+## 7. Open Questions — Resolved
 
 - **Q1. Should `install_songs_dir` default to `install_root / "Songs"` when only `install_root` is given?** The recommendation is no — the strict split (each parameter does exactly one thing) is the point of D1, and the convenience default would leave a footgun: a future caller passing only `install_root` would silently get the old conflated behavior, and the existing tests would keep passing without ever exercising the split. The cost is updating the `StaticIniTests` that want the appended root to pass both arguments. If a reviewer prefers the default, the proposal should say so explicitly and the tests should pin the default.
 - **Q2. Is the pair the right return shape for `find_install_songs_dir`, or should the root travel some other way?** The recommendation is the pair (D3): it is the smallest change that carries the provenance the call sites need. An alternative is a small frozen dataclass with named fields (`songs_dir`, `install_root`) — more legible at the call sites, more ceremony for two fields. If a reviewer prefers the dataclass, that is a one-line change to §4, not a redesign.
