@@ -129,6 +129,23 @@ class MakeSortStringTests(unittest.TestCase):
     def test_upper_cases(self):
         self.assertEqual(packs.make_sort_string("abc"), "ABC")
 
+    def test_sharp_s_stays_one_character(self):
+        # Issue #308: the engine's MakeUpper is same-length only, so
+        # ß stays ß — Python's str.upper() would turn it into SS.
+        self.assertEqual(packs.make_sort_string("straße"), "STRAßE")
+
+    def test_latin_1_letters_upper_case_but_y_diaeresis_does_not(self):
+        # The engine's upper map covers à-þ except ÷: é → É and
+        # ø → Ø, but ÿ (U+00FF) stays ÿ.
+        self.assertEqual(packs.make_sort_string("café"), "CAFÉ")
+        self.assertEqual(packs.make_sort_string("øya"), "~ØYA")
+        self.assertEqual(packs.make_sort_string("ÿ"), "~ÿ")
+
+    def test_characters_above_latin_1_are_left_alone(self):
+        # The engine only maps code points below 256, so Greek stays
+        # lowercase — and, not being A-Z or 0-9, sorts last.
+        self.assertEqual(packs.make_sort_string("αβγ"), "~αβγ")
+
     def test_drops_one_leading_dot(self):
         self.assertEqual(packs.make_sort_string(".hidden"), "HIDDEN")
         self.assertEqual(packs.make_sort_string("..two"), "~.TWO")
@@ -343,6 +360,86 @@ class PackBannerTests(unittest.TestCase):
                             files=["other.png"])
         (folder / "art").mkdir()
         self.assertIsNone(self._info("P").banner_path)
+
+    def test_an_explicit_banner_in_a_subfolder_shows_no_banner(self):
+        # Issue #306: the game lists the explicit value with the leaf
+        # name only, so Banner=art/b.png records a path that does not
+        # exist — the pack shows no banner, and the extension search
+        # does not run, even though a .png sits in the folder.
+        folder = self._pack("P", _pack_ini(Banner="art/b.png"),
+                            files=["banner.png"])
+        (folder / "art").mkdir()
+        (folder / "art" / "b.png").write_bytes(b"x")
+        self.assertIsNone(self._info("P").banner_path)
+
+    def test_an_explicit_banner_in_a_subfolder_with_a_backslash(self):
+        # The same rule with a Windows-style separator: the value
+        # names a file in a subfolder, so the pack shows no banner.
+        folder = self._pack("P", _pack_ini(Banner="art\\b.png"),
+                            files=["banner.png"])
+        (folder / "art").mkdir()
+        (folder / "art" / "b.png").write_bytes(b"x")
+        self.assertIsNone(self._info("P").banner_path)
+
+    def test_an_explicit_banner_in_a_subfolder_that_is_missing_falls_through(self):
+        # The broken-leaf rule only bites when the subfolder file
+        # exists: when it does not, the game's listing is empty and
+        # the extension search runs, as it does for a missing plain
+        # value.
+        folder = self._pack("P", _pack_ini(Banner="art/missing.png"),
+                            files=["banner.png"])
+        (folder / "art").mkdir()
+        self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "banner.png")
+
+    def test_an_explicit_banner_with_a_dot_folder_resolves(self):
+        # A leading ./ is not a folder in the rule's sense: the
+        # game's normalized path is the pack folder itself, so the
+        # file resolves and shows.
+        self._pack("P", _pack_ini(Banner="./b.png"), files=["b.png"])
+        self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "b.png")
+
+    def test_a_split_pack_banner_uses_the_merged_listing(self):
+        # Issue #307: the extension steps run over one merged
+        # listing across the roots, sorted by lower-cased name — so
+        # the second root's aaa.png wins over the first root's
+        # zzz.png, not root order.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("P", files=["zzz.png"])
+        folder2 = second / "P"
+        folder2.mkdir()
+        (folder2 / "aaa.png").write_bytes(b"x")
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertEqual(info.banner_path, second / "P" / "aaa.png")
+
+    def test_extension_order_still_wins_across_roots(self):
+        # The merged listing keeps the extension order: the second
+        # root's .png beats the first root's .jpg.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("P", files=["banner.jpg"])
+        folder2 = second / "P"
+        folder2.mkdir()
+        (folder2 / "banner.png").write_bytes(b"x")
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertEqual(info.banner_path, second / "P" / "banner.png")
+
+    def test_a_folder_in_the_merged_listing_blocks_the_search(self):
+        # A folder matching an extension in the merged listing is a
+        # placeholder: the first root's banner.png folder blocks the
+        # second root's banner.png file.
+        second = self.base / "Second"
+        second.mkdir()
+        folder = self._pack("P")
+        (folder / "banner.png").mkdir()
+        folder2 = second / "P"
+        folder2.mkdir()
+        (folder2 / "banner.png").write_bytes(b"x")
+        (folder2 / "other.jpg").write_bytes(b"x")
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertIsNone(info.banner_path)
 
     def test_a_banner_only_in_the_second_root_is_found(self):
         # The banner search takes the merged view of a pack split

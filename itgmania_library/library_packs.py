@@ -238,28 +238,28 @@ class PackInfo:
     banner_path: object = None
 
 
-def _first_entry_with_ext(directory, ext):
-    """The first entry (file or folder) with an extension, or None.
+def _merged_listing(directories):
+    """The entries across directories as one merged listing.
 
-    The engine's GetDirListing returns entries in filesystem order;
-    sorting by name is the deterministic stand-in, case-insensitively
-    like the engine's file set (ordered by lower-cased name). The
-    match is case-insensitive, like the engine's file layer. Entries
-    starting with `._` are macOS AppleDouble companion files, not
-    images, so they are skipped — otherwise `._banner.png` sorts
-    before `banner.png` and wins.
+    The engine's file layer merges the mounts' listings this way
+    (RageFileManager.cpp GetDirListing): sorted by lower-cased name,
+    de-duplicated case-insensitively, the first root's copy winning
+    a name held by several roots. Entries starting with `._` are
+    macOS AppleDouble companion files, not images, so they are
+    skipped — otherwise `._banner.png` sorts before `banner.png`
+    and wins.
     """
-    try:
-        entries = os.listdir(directory)
-    except OSError:
-        return None
-    wanted = ext.lower()
-    for entry in sorted(entries, key=str.lower):
-        if entry.startswith("._"):
+    seen = {}
+    for directory in directories:
+        try:
+            entries = os.listdir(directory)
+        except OSError:
             continue
-        if entry.lower().endswith(wanted):
-            return Path(directory) / entry
-    return None
+        for entry in entries:
+            if entry.startswith("._"):
+                continue
+            seen.setdefault(entry.lower(), Path(directory) / entry)
+    return [seen[name] for name in sorted(seen)]
 
 
 def _resolve_pack_banner_across(folders, banner_value, pack):
@@ -272,19 +272,35 @@ def _resolve_pack_banner_across(folders, banner_value, pack):
     named after the pack beside the pack folder. The first match in
     that order wins; a match that is a folder, not a file, is a
     placeholder, not a banner (it blocks later candidates). The pack
-    folder is a merged view over the roots that hold it, so each step
-    searches the folders in root order.
+    folder is a merged view over the roots that hold it, so the
+    extension steps run over one merged listing across the roots
+    (issue #307), not root by root — a name that sorts first in the
+    merged listing wins over a name in an earlier root.
     """
     if banner_value:
+        # Issue #306: the game lists the explicit value with the leaf
+        # name only (AddGroup calls GetDirListing with bReturnPathToo
+        # at its default false), so a value naming a file in a
+        # subfolder records a path that does not exist — the pack
+        # shows no banner, and the extension search does not run.
+        # Mirror that: a resolved value with a folder in it is a
+        # broken banner, not a found one. A value that resolves
+        # nowhere still falls through to the extension search, as
+        # the game's empty listing would.
+        has_folder = any(
+            part not in ("", ".")
+            for part in banner_value.replace("\\", "/").split("/")[:-1])
         for folder in folders:
             match = _resolve_in_dir(folder, banner_value)
             if match is not None:
+                if has_folder:
+                    return None
                 return match if match.is_file() else None
+    merged = _merged_listing(folders)
     for ext in _BANNER_EXTENSIONS:
-        for folder in folders:
-            match = _first_entry_with_ext(folder, ext)
-            if match is not None:
-                return match if match.is_file() else None
+        for path in merged:
+            if path.name.lower().endswith(ext.lower()):
+                return path if path.is_file() else None
     for ext in _BANNER_EXTENSIONS:
         for folder in folders:
             match = _find_in_dir(Path(folder).parent, pack + ext)
@@ -398,6 +414,26 @@ def resolve_series_banner(series, pack_infos):
     return ordered[0].banner_path
 
 
+def _engine_upper(text):
+    """The engine's MakeUpper (RageUtil.cpp:1406-1422, g_UpperCase).
+
+    Same-length only: ASCII a-z and Latin-1 à-þ (U+00E0–U+00FE
+    except ÷ U+00F7) map up by 0x20; ß (U+00DF), ÷, ÿ (U+00FF) and
+    everything above U+00FF stay as they are. Python's str.upper()
+    would turn ß into SS (two characters), ÿ into Ÿ, and uppercase
+    Greek and Cyrillic, none of which the engine does.
+    """
+    out = []
+    for char in text:
+        code = ord(char)
+        if (0x61 <= code <= 0x7A) or (
+                0xE0 <= code <= 0xFE and code != 0xF7):
+            out.append(chr(code - 0x20))
+        else:
+            out.append(char)
+    return "".join(out)
+
+
 def make_sort_string(text):
     """The engine's MakeSortString (SongUtil.cpp:450-463).
 
@@ -407,7 +443,7 @@ def make_sort_string(text):
     the engine only prefixes `~` inside `if (s.size() > 0)`, so a
     song with no subtitle sorts before one with a subtitle.
     """
-    upper = (text or "").upper()
+    upper = _engine_upper(text or "")
     if not upper:
         return ""
     if upper.startswith("."):
