@@ -3553,8 +3553,9 @@ class OpenSongPageTests(unittest.TestCase):
         self.assertIs(instance._song_media, shown_media)
 
     def test_open_song_page_passes_the_install_root_to_song_roots(self):
-        """The song page passes the install root (Proposal 0025, D7):
-        the discovered Songs folder's parent."""
+        """The song page passes the install root and the install Songs
+        folder (Proposal 0025, D7; Proposal 0026, D1): the pair
+        discovery found."""
         opened = {"Title": "One", "Artist": "A", "Pack": "P",
                   "Course path": "P/One", "Music": "song.ogg",
                   "SongMusic": "song.ogg",
@@ -3568,14 +3569,46 @@ class OpenSongPageTests(unittest.TestCase):
             instance.install_songs_var.get.return_value = install_songs
             with patch.object(
                     app, "find_install_songs_dir",
-                    return_value=Path(install_songs)) as finder, \
+                    return_value=(Path(install_songs),
+                                  Path(tmp) / "install")) as finder, \
                     patch.object(app, "song_roots", return_value=[]) as roots, \
                     patch.object(app, "build_song_media") as builder:
                 builder.return_value = Mock()
                 instance._open_song_page(opened)
             finder.assert_called_once_with(install_songs)
             roots.assert_called_once_with(
-                Path(cache_dir), Path(tmp) / "install")
+                Path(cache_dir), install_root=Path(tmp) / "install",
+                install_songs_dir=Path(install_songs))
+
+    def test_open_song_page_passes_no_install_root_for_a_bare_songs_folder(self):
+        """Proposal 0026, issue #305: a bare Songs-folder setting
+        passes no install root, so Static.ini is not read from its
+        parent — while the bare folder stays in the roots. A test
+        that only calls song_roots directly would pass even if this
+        caller kept passing Path(songs_dir).parent, so the caller
+        itself is pinned."""
+        opened = {"Title": "One", "Artist": "A", "Pack": "P",
+                  "Course path": "P/One", "Music": "song.ogg",
+                  "SongMusic": "song.ogg",
+                  "Banner": "", "Background": "", "Jacket": "", "CDTitle": "",
+                  "SampleStart": 64.58, "SampleLength": 15.0, "Time": 93.987999}
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = str(Path(tmp) / "Cache" / "Songs")
+            bare_songs = Path(tmp) / "bare" / "Songs"
+            instance = self._instance([opened], cache_dir)
+            instance.install_songs_var = Mock()
+            instance.install_songs_var.get.return_value = str(bare_songs)
+            with patch.object(
+                    app, "find_install_songs_dir",
+                    return_value=(bare_songs, None)) as finder, \
+                    patch.object(app, "song_roots", return_value=[]) as roots, \
+                    patch.object(app, "build_song_media") as builder:
+                builder.return_value = Mock()
+                instance._open_song_page(opened)
+            finder.assert_called_once_with(str(bare_songs))
+            roots.assert_called_once_with(
+                Path(cache_dir), install_root=None,
+                install_songs_dir=bare_songs)
 
     def test_open_song_page_passes_none_when_no_install_is_found(self):
         opened = {"Title": "One", "Artist": "A", "Pack": "P",
@@ -3590,16 +3623,17 @@ class OpenSongPageTests(unittest.TestCase):
             instance.install_songs_var.get.return_value = ""
             with patch.object(
                     app, "find_install_songs_dir",
-                    return_value=None), \
+                    return_value=(None, None)), \
                     patch.object(app, "song_roots", return_value=[]) as roots, \
                     patch.object(app, "build_song_media") as builder:
                 builder.return_value = Mock()
                 instance._open_song_page(opened)
-            roots.assert_called_once_with(Path(cache_dir), None)
+            roots.assert_called_once_with(
+                Path(cache_dir), install_root=None, install_songs_dir=None)
 
     def test_open_song_page_persists_a_discovered_install_songs_dir(self):
         """A successful discovery is persisted (Proposal 0025, D6):
-        the row fills in and the probes stop re-running."""
+        the row fills in."""
         opened = {"Title": "One", "Artist": "A", "Pack": "P",
                   "Course path": "P/One", "Music": "song.ogg",
                   "SongMusic": "song.ogg",
@@ -3612,7 +3646,7 @@ class OpenSongPageTests(unittest.TestCase):
             instance._save_settings = Mock()
             with patch.object(
                     app, "find_install_songs_dir",
-                    return_value=install_songs), \
+                    return_value=(install_songs, Path(tmp) / "install")), \
                     patch.object(app, "song_roots", return_value=[]), \
                     patch.object(app, "build_song_media") as builder:
                 builder.return_value = Mock()
@@ -3634,7 +3668,7 @@ class OpenSongPageTests(unittest.TestCase):
             instance._save_settings = Mock()
             with patch.object(
                     app, "find_install_songs_dir",
-                    return_value=None), \
+                    return_value=(None, None)), \
                     patch.object(app, "song_roots", return_value=[]), \
                     patch.object(app, "build_song_media") as builder:
                 builder.return_value = Mock()
@@ -3657,13 +3691,48 @@ class OpenSongPageTests(unittest.TestCase):
             instance._save_settings = Mock()
             with patch.object(
                     app, "find_install_songs_dir",
-                    return_value=Path(install_songs)), \
+                    return_value=(Path(install_songs),
+                                  Path(tmp) / "install")), \
                     patch.object(app, "song_roots", return_value=[]), \
                     patch.object(app, "build_song_media") as builder:
                 builder.return_value = Mock()
                 instance._open_song_page(opened)
             instance.install_songs_var.set.assert_not_called()
             instance._save_settings.assert_not_called()
+
+
+class RefreshPackDataTests(unittest.TestCase):
+    """The tree's _refresh_pack_data (Proposal 0026, D1): it passes
+    the pair discovery found to song_roots, not the parent of the
+    Songs folder."""
+
+    def test_refresh_pack_data_passes_no_install_root_for_a_bare_songs_folder(self):
+        """Proposal 0026, issue #305: a bare Songs-folder setting
+        passes no install root, so Static.ini is not read from its
+        parent — while the bare folder stays in the roots."""
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = str(Path(tmp) / "Cache" / "Songs")
+            bare_songs = Path(tmp) / "bare" / "Songs"
+            instance = object.__new__(app.LibraryApp)
+            instance._filter = Mock()
+            instance._filter.library_rows.return_value = [
+                {"Pack": "P", "Title": "One"}]
+            instance.cache_var = Mock()
+            instance.cache_var.get.return_value = cache_dir
+            instance.install_songs_var = Mock()
+            instance.install_songs_var.get.return_value = str(bare_songs)
+            with patch.object(
+                    app, "find_install_songs_dir",
+                    return_value=(bare_songs, None)) as finder, \
+                    patch.object(app, "song_roots",
+                                 return_value=[]) as roots, \
+                    patch.object(library_packs, "read_pack_data",
+                                 return_value={}):
+                instance._refresh_pack_data()
+            finder.assert_called_once_with(str(bare_songs))
+            roots.assert_called_once_with(
+                Path(cache_dir), install_root=None,
+                install_songs_dir=bare_songs)
 
 
 class PlayPreviewShellTests(unittest.TestCase):

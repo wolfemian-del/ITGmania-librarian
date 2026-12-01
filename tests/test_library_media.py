@@ -150,18 +150,20 @@ class FindInstallSongsDirTests(unittest.TestCase):
         root = self._install("install")
         self.assertEqual(
             media.find_install_songs_dir(str(root / "Songs")),
-            root / "Songs")
+            (root / "Songs", None))
 
     def test_saved_setting_ignored_when_it_does_not_exist(self):
-        self.assertIsNone(
+        self.assertEqual(
             media.find_install_songs_dir(str(self.base / "nope" / "Songs"),
-                                         common_roots=[]))
+                                         common_roots=[]),
+            (None, None))
 
     def test_saved_setting_ignored_when_it_is_a_file(self):
         songs_file = self.base / "Songs"
         songs_file.write_text("not a dir")
-        self.assertIsNone(
-            media.find_install_songs_dir(str(songs_file), common_roots=[]))
+        self.assertEqual(
+            media.find_install_songs_dir(str(songs_file), common_roots=[]),
+            (None, None))
 
     def test_common_paths_tried_in_order(self):
         first = self._install("first")
@@ -169,7 +171,7 @@ class FindInstallSongsDirTests(unittest.TestCase):
         self.assertEqual(
             media.find_install_songs_dir(
                 None, common_roots=[first, second]),
-            first / "Songs")
+            (first / "Songs", first))
 
     def test_common_path_skipped_when_it_has_no_songs_folder(self):
         bare = self.base / "bare"
@@ -178,7 +180,7 @@ class FindInstallSongsDirTests(unittest.TestCase):
         self.assertEqual(
             media.find_install_songs_dir(
                 None, common_roots=[bare, with_songs]),
-            with_songs / "Songs")
+            (with_songs / "Songs", with_songs))
 
     def test_registry_root_tried_before_common_paths(self):
         root = self._install("registry-install")
@@ -189,7 +191,7 @@ class FindInstallSongsDirTests(unittest.TestCase):
             self.assertEqual(
                 media.find_install_songs_dir(
                     None, common_roots=[other]),
-                root / "Songs")
+                (root / "Songs", root))
 
     def test_registry_root_skipped_when_it_has_no_songs_folder(self):
         bare = self.base / "bare"
@@ -201,7 +203,7 @@ class FindInstallSongsDirTests(unittest.TestCase):
             self.assertEqual(
                 media.find_install_songs_dir(
                     None, common_roots=[other]),
-                other / "Songs")
+                (other / "Songs", other))
 
     def test_stale_hklm_key_does_not_shadow_valid_hkcu_key(self):
         stale = self.base / "stale-install"
@@ -222,7 +224,7 @@ class FindInstallSongsDirTests(unittest.TestCase):
                                   side_effect=_fake_registry):
             self.assertEqual(
                 media.find_install_songs_dir(None, common_roots=[]),
-                valid / "Songs")
+                (valid / "Songs", valid))
 
     def test_stale_hklm_uninstall_entry_does_not_shadow_valid_hkcu_uninstall_entry(self):
         stale = self.base / "stale-install"
@@ -245,7 +247,7 @@ class FindInstallSongsDirTests(unittest.TestCase):
                                   side_effect=_fake_registry):
             self.assertEqual(
                 media.find_install_songs_dir(None, common_roots=[]),
-                valid / "Songs")
+                (valid / "Songs", valid))
 
     def test_hklm_vendor_key_wins_over_hkcu(self):
         first = self._install("hklm-install")
@@ -265,7 +267,7 @@ class FindInstallSongsDirTests(unittest.TestCase):
                                   side_effect=_fake_registry):
             self.assertEqual(
                 media.find_install_songs_dir(None, common_roots=[]),
-                first / "Songs")
+                (first / "Songs", first))
 
     def test_uninstall_entry_found_by_display_icon_alone(self):
         valid = self._install("valid-install")
@@ -284,7 +286,7 @@ class FindInstallSongsDirTests(unittest.TestCase):
                                   side_effect=_fake_registry):
             self.assertEqual(
                 media.find_install_songs_dir(None, common_roots=[]),
-                valid / "Songs")
+                (valid / "Songs", valid))
 
     def test_uninstall_entry_found_by_uninstall_string_alone(self):
         valid = self._install("valid-install")
@@ -303,7 +305,7 @@ class FindInstallSongsDirTests(unittest.TestCase):
                                   side_effect=_fake_registry):
             self.assertEqual(
                 media.find_install_songs_dir(None, common_roots=[]),
-                valid / "Songs")
+                (valid / "Songs", valid))
 
     def test_saved_setting_exe_path_gives_its_songs_folder(self):
         root = self._install("install")
@@ -312,23 +314,25 @@ class FindInstallSongsDirTests(unittest.TestCase):
         exe.write_text("fake exe")
         self.assertEqual(
             media.find_install_songs_dir(str(exe), common_roots=[]),
-            root / "Songs")
+            (root / "Songs", root))
 
     def test_saved_setting_exe_without_a_songs_folder_falls_through(self):
         root = self.base / "bare-install"
         exe = root / "Program" / "ITGmania.exe"
         exe.parent.mkdir(parents=True)
         exe.write_text("fake exe")
-        self.assertIsNone(
-            media.find_install_songs_dir(str(exe), common_roots=[]))
+        self.assertEqual(
+            media.find_install_songs_dir(str(exe), common_roots=[]),
+            (None, None))
 
     def test_saved_setting_non_exe_file_does_not_derive_a_songs_folder(self):
         songs = self.base / "Songs"
         songs.mkdir()
         other = self.base / "notes.txt"
         other.write_text("not an exe")
-        self.assertIsNone(
-            media.find_install_songs_dir(str(other), common_roots=[]))
+        self.assertEqual(
+            media.find_install_songs_dir(str(other), common_roots=[]),
+            (None, None))
 
     def test_smzip_root_tried_after_registry(self):
         root = self._install("smzip-install")
@@ -338,7 +342,7 @@ class FindInstallSongsDirTests(unittest.TestCase):
                     media, "_install_root_from_smzip", return_value=root):
             self.assertEqual(
                 media.find_install_songs_dir(None, common_roots=[]),
-                root / "Songs")
+                (root / "Songs", root))
 
     def test_registry_root_wins_over_smzip_root(self):
         registry_root = self._install("registry-install")
@@ -351,10 +355,55 @@ class FindInstallSongsDirTests(unittest.TestCase):
                     return_value=smzip_root):
             self.assertEqual(
                 media.find_install_songs_dir(None, common_roots=[]),
-                registry_root / "Songs")
+                (registry_root / "Songs", registry_root))
 
-    def test_nothing_found_returns_none(self):
-        self.assertIsNone(media.find_install_songs_dir(None, common_roots=[]))
+    def test_nothing_found_returns_an_empty_pair(self):
+        self.assertEqual(
+            media.find_install_songs_dir(None, common_roots=[]),
+            (None, None))
+
+    def test_saved_songs_folder_matching_a_common_root_yields_its_root(self):
+        # Proposal 0026, D4: a saved Songs folder that a fresh
+        # discovery run identifies yields that install's root.
+        root = self._install("install")
+        self.assertEqual(
+            media.find_install_songs_dir(
+                str(root / "Songs"), common_roots=[root]),
+            (root / "Songs", root))
+
+    def test_saved_songs_folder_matching_no_discovery_yields_no_root(self):
+        # Proposal 0026, D4: a saved Songs folder no discovery
+        # source identifies yields no root.
+        root = self._install("install")
+        other = self._install("other")
+        self.assertEqual(
+            media.find_install_songs_dir(
+                str(root / "Songs"), common_roots=[other]),
+            (root / "Songs", None))
+
+    def test_saved_songs_folder_matching_the_registry_root_yields_it(self):
+        # Proposal 0026, D4: the registry source is re-run for the
+        # match too, not just the common paths.
+        root = self._install("registry-install")
+        with mock.patch.object(
+                media, "_install_root_from_registry",
+                return_value=root):
+            self.assertEqual(
+                media.find_install_songs_dir(
+                    str(root / "Songs"), common_roots=[]),
+                (root / "Songs", root))
+
+    @unittest.skipIf(os.name != "nt",
+                     "normcase lower-cases only on Windows")
+    def test_saved_songs_folder_match_is_case_insensitive(self):
+        # Proposal 0026, D4: the match compares after
+        # os.path.normcase, so a saved path spelled with different
+        # case still matches its install.
+        root = self._install("install")
+        saved = str(root / "Songs").swapcase()
+        self.assertEqual(
+            media.find_install_songs_dir(saved, common_roots=[root]),
+            (root / "Songs", root))
 
     @unittest.skipIf(os.name == "nt", "the registry step is Windows-only")
     def test_registry_step_is_skipped_off_windows(self):
@@ -548,7 +597,8 @@ class StaticIniTests(unittest.TestCase):
         self._write_static(
             "[Options]\n"
             f"AdditionalSongFoldersWritable={static_extra}\n")
-        roots = media.song_roots(self.cache_dir, self.install)
+        roots = media.song_roots(self.cache_dir,
+                                 install_root=self.install)
         self.assertEqual(roots[0], static_extra)
         self.assertNotIn(prefs_extra, roots)
 
@@ -560,7 +610,8 @@ class StaticIniTests(unittest.TestCase):
         self._write_static(
             "[Other]\n"
             f"AdditionalSongFoldersWritable={static_extra}\n")
-        roots = media.song_roots(self.cache_dir, self.install)
+        roots = media.song_roots(self.cache_dir,
+                                 install_root=self.install)
         self.assertEqual(roots[0], prefs_extra)
         self.assertNotIn(static_extra, roots)
 
@@ -574,7 +625,8 @@ class StaticIniTests(unittest.TestCase):
         self._write_static(
             "[ Options ]\n"
             f"AdditionalSongFoldersWritable={static_extra}\n")
-        roots = media.song_roots(self.cache_dir, self.install)
+        roots = media.song_roots(self.cache_dir,
+                                 install_root=self.install)
         self.assertEqual(roots[0], prefs_extra)
         self.assertNotIn(static_extra, roots)
 
@@ -589,7 +641,8 @@ class StaticIniTests(unittest.TestCase):
             "[Options]\n"
             f"AdditionalSongFoldersWritable={static_extra}\n",
             where=self.user_data / "Data" / "Static.ini")
-        roots = media.song_roots(self.cache_dir, self.install)
+        roots = media.song_roots(self.cache_dir,
+                                 install_root=self.install)
         self.assertEqual(roots[0], prefs_extra)
         self.assertNotIn(static_extra, roots)
 
@@ -597,20 +650,48 @@ class StaticIniTests(unittest.TestCase):
         prefs_extra = self.base / "prefs-extra"
         self._write_prefs(
             f"AdditionalSongFoldersWritable={prefs_extra}\n")
-        roots = media.song_roots(self.cache_dir, self.install)
+        roots = media.song_roots(self.cache_dir,
+                                 install_root=self.install)
         self.assertEqual(roots[0], prefs_extra)
 
     def test_install_songs_root_is_appended_last(self):
         self.assertEqual(
-            media.song_roots(self.cache_dir, self.install)[-1],
+            media.song_roots(
+                self.cache_dir, install_root=self.install,
+                install_songs_dir=self.install / "Songs")[-1],
             self.install / "Songs")
 
     def test_install_songs_root_dedupes_with_user_data_songs(self):
         # Portable mode: the install root IS the user-data root, so
         # <install>/Songs is <user-data>/Songs and appears once.
         self.assertEqual(
-            media.song_roots(self.cache_dir, self.user_data),
+            media.song_roots(
+                self.cache_dir, install_root=self.user_data,
+                install_songs_dir=self.user_data / "Songs"),
             [self.user_data / "Songs"])
+
+    def test_bare_songs_folder_parent_static_ini_is_not_read(self):
+        # Proposal 0026, issue #305: a bare Songs folder (picked
+        # directly, not under an install root) must not read
+        # Static.ini from its parent — while the bare folder itself
+        # is still appended last.
+        bare = self.base / "bare"
+        (bare / "Songs").mkdir(parents=True)
+        prefs_extra = self.base / "prefs-extra"
+        static_extra = self.base / "static-extra"
+        self._write_prefs(
+            f"AdditionalSongFoldersWritable={prefs_extra}\n")
+        (bare / "Data").mkdir(parents=True)
+        self._write_static(
+            "[Options]\n"
+            f"AdditionalSongFoldersWritable={static_extra}\n",
+            where=bare / "Data" / "Static.ini")
+        roots = media.song_roots(
+            self.cache_dir, install_root=None,
+            install_songs_dir=bare / "Songs")
+        self.assertEqual(roots[0], prefs_extra)
+        self.assertNotIn(static_extra, roots)
+        self.assertEqual(roots[-1], bare / "Songs")
 
     def test_install_root_none_leaves_roots_unchanged(self):
         prefs_extra = self.base / "prefs-extra"

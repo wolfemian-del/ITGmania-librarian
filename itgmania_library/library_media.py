@@ -295,46 +295,76 @@ def _common_install_roots():
             Path.home() / "Documents" / "ITGmania"]
 
 
-def find_install_songs_dir(saved_setting=None, common_roots=None):
-    """The game's install Songs folder, or None when it cannot be found.
+def _root_for_songs_dir(songs_dir, common_roots):
+    """The install root for a saved Songs folder, or None.
 
-    Discovery order (Proposal 0025, D6): the saved install_songs_dir
-    setting first, then the Windows registry, then the .smzip file
-    association, then common install paths. Every candidate is accepted
-    only if its Songs folder exists on disk. The saved setting may be
-    a Songs folder or an exe path (Program/ITGmania.exe, D6); an exe
-    gives the Songs folder beside it. The file-dialog fallback is a
-    UI step, not part of this function. The common_roots argument
-    exists so tests can supply fake roots; it defaults to the real
-    common install paths.
+    Proposal 0026, D4: a saved Songs-folder setting yields a root only
+    when it is one a fresh discovery run identifies. The registry,
+    .smzip, and common-path sources are re-run and the saved folder is
+    compared with each discovered install's Songs folder after
+    os.path.normcase (case-insensitive on Windows); a match returns
+    that install's root, no match returns None.
+    """
+    wanted = os.path.normcase(str(songs_dir))
+    for root in (_install_root_from_registry(), _install_root_from_smzip()):
+        if root is None:
+            continue
+        if os.path.normcase(str(Path(root) / "Songs")) == wanted:
+            return root
+    roots = (common_roots if common_roots is not None
+             else _common_install_roots())
+    for root in roots:
+        if os.path.normcase(str(Path(root) / "Songs")) == wanted:
+            return root
+    return None
+
+
+def find_install_songs_dir(saved_setting=None, common_roots=None):
+    """The game's install Songs folder and its install root.
+
+    Returns (songs_dir, install_root); (None, None) when nothing is
+    found. Discovery order (Proposal 0025, D6): the saved
+    install_songs_dir setting first, then the Windows registry, then
+    the .smzip file association, then common install paths. Every
+    candidate is accepted only if its Songs folder exists on disk. The
+    saved setting may be a Songs folder or an exe path
+    (Program/ITGmania.exe, D6); an exe gives the Songs folder beside
+    it. The file-dialog fallback is a UI step, not part of this
+    function. The common_roots argument exists so tests can supply
+    fake roots; it defaults to the real common install paths.
+
+    The install root is known only by provenance (Proposal 0026, D2):
+    it is the root the source identified. A saved Songs-folder setting
+    yields a root only when it matches a fresh discovery run (D4); a
+    bare Songs folder never yields a root by itself.
     """
     if saved_setting:
         candidate = Path(saved_setting)
         if candidate.is_dir():
-            return candidate
+            return candidate, _root_for_songs_dir(candidate, common_roots)
         # An exe path (the picker accepts Program/ITGmania.exe, D6):
         # the Songs folder beside it. A bad saved setting of either
         # kind falls through to discovery, as before.
         if candidate.suffix.lower() == ".exe":
             songs = install_songs_dir_for_exe(saved_setting)
             if songs is not None:
-                return songs
+                return songs, _install_root_from_exe_path(saved_setting)
     for root in (_install_root_from_registry(), _install_root_from_smzip()):
         if root is None:
             continue
         candidate = Path(root) / "Songs"
         if candidate.is_dir():
-            return candidate
+            return candidate, root
     roots = (common_roots if common_roots is not None
              else _common_install_roots())
     for root in roots:
         candidate = Path(root) / "Songs"
         if candidate.is_dir():
-            return candidate
-    return None
+            return candidate, root
+    return None, None
 
 
-def song_roots(cache_dir, install_root=None):
+def song_roots(cache_dir, install_root=None, install_songs_dir=None):
     """The ordered song-folder roots for a cache dir, highest first.
 
     Derived from Preferences.ini and the cache dir every time (Proposal
@@ -346,13 +376,15 @@ def song_roots(cache_dir, install_root=None):
     deprecated AdditionalSongFolders / AdditionalFolders value wins over
     its Writable one whenever it is nonempty (PrefsManager.cpp:548-556).
     A missing or unreadable Preferences.ini means no additional folders.
-    When install_root is given (Proposal 0025, D6/D7), Data/Static.ini
-    is read from <install_root>/Data/Static.ini and its [Options]
-    section overrides Preferences.ini, and the install Songs folder is
-    appended last, below the user-data Songs folder: it is the
-    lowest-priority mount, so a pack split across roots takes the later
-    mount's files (G6). Static.ini is only ever read from the install
-    folder, never from the user-data folder.
+    When install_root is given (Proposal 0025, D6/D7; Proposal 0026,
+    D1), Data/Static.ini is read from <install_root>/Data/Static.ini
+    and its [Options] section overrides Preferences.ini. When
+    install_songs_dir is given, the install Songs folder is appended
+    last, below the user-data Songs folder: it is the lowest-priority
+    mount, so a pack split across roots takes the later mount's files
+    (G6). The two are only the same folder when discovery identified
+    the install. Static.ini is only ever read from the install folder,
+    never from the user-data folder.
     """
     if cache_dir is None:
         return []
@@ -378,8 +410,8 @@ def song_roots(cache_dir, install_root=None):
     for entry in reversed(_split_list(prefs.get(_FOLDERS_READONLY_KEY, ""))):
         roots.append(Path(entry) / "Songs")
     roots.append(user_data_root / "Songs")
-    if install_root is not None:
-        roots.append(Path(install_root) / "Songs")
+    if install_songs_dir is not None:
+        roots.append(Path(install_songs_dir))
     seen = set()
     unique = []
     for root in roots:
