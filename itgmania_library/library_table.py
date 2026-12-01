@@ -544,6 +544,14 @@ class LibraryTable:
         if not self._sort_keys:
             return
         self._sort_keys = []
+        if self._is_active is not None and not self._is_active():
+            # The table is hidden (the tree view is active): the sort
+            # state is saved, and the refresh waits until the table
+            # is visible again — a refresh now would rewrite the
+            # shared footer in chart wording over the tree's song
+            # wording, and re-render a table nobody sees.
+            self._save_settings()
+            return
         # A sort changes order, not data, so no tuple is rebuilt
         # except the forced ones (Proposal 0022).
         self.refresh_table(preserve_selection=True, changed_keys=set())
