@@ -39,6 +39,13 @@ from itgmania_library.library_stores import _valid_column_width
 # window stays responsive while a big library streams in.
 ROW_INSERT_BUDGET_SECONDS = 0.012
 
+# The insert budget for the first build only (issue #310): on the initial
+# load the UI is not interactive yet, so there is nothing to keep
+# responsive, and the 12 ms budget is pure overhead — about 40% of a
+# 12-second startup build. A quarter of a second still yields often
+# enough for the window to paint and show the loading count.
+FIRST_BUILD_BUDGET_SECONDS = 0.25
+
 # Above this many rows to place, a diff walk goes through one
 # set_children call instead of per-item tree.index/tree.move and
 # insert-at-index (PR #271 Lane A, finding 2, and the §6 widen):
@@ -651,8 +658,16 @@ class LibraryTable:
                 if _chart_key(row, key_cache) in selected_keys
             }
             self._tree_tint.reset()
+            # The first build hides the tree while it streams in and
+            # uses the larger first-build budget (issue #310): the UI
+            # is not interactive yet, so there is nothing to keep
+            # responsive, and hiding the tree skips the redraw work
+            # per batch. _insert_batch shows the tree again once every
+            # row has landed, or if the insert is cancelled.
+            self.tree.grid_remove()
             self._insert_batch(visible, 0, generation, selected_rows,
-                               key_cache)
+                               key_cache,
+                               budget=FIRST_BUILD_BUDGET_SECONDS)
         else:
             self._apply_diff(visible, generation, selected_keys, key_cache,
                              changed_keys)
@@ -1074,14 +1089,26 @@ class LibraryTable:
         self.count_label.set(count_text)
 
     def _insert_batch(self, rows, start, generation, selected_rows=None,
-                      key_cache=None):
+                      key_cache=None, budget=None):
         if generation != self._render_generation:
+            # A first-build insert cancelled mid-stream (a new refresh
+            # bumped the generation): show the tree again, so it is not
+            # left hidden by a refresh that never finishes.
+            self.tree.grid()
             return
+        # None means the module default, re-read each batch: a caller
+        # that passes a budget threads it through the whole insert, so
+        # the first build keeps its larger budget past the first batch.
+        # (The lambda below passes the original argument, not the
+        # resolved value, so a None still re-reads the module global
+        # on the next batch — the batching tests patch it between
+        # batches and rely on that.)
+        effective = ROW_INSERT_BUDGET_SECONDS if budget is None else budget
         selected_rows = selected_rows or set()
         # Insert for a short time budget rather than a fixed count: fast
         # machines finish in fewer, fuller batches; slow ones stay responsive.
         # At least one row always goes in, so the loop cannot stall.
-        deadline = time.perf_counter() + ROW_INSERT_BUDGET_SECONDS
+        deadline = time.perf_counter() + effective
         stop = start
         while stop < len(rows):
             row = rows[stop]
@@ -1100,10 +1127,13 @@ class LibraryTable:
         if stop < len(rows):
             self.count_label.set(f"Loading {stop:,} of {len(rows):,} charts…")
             self._parent.after(1, lambda: self._insert_batch(
-                rows, stop, generation, selected_rows, key_cache))
+                rows, stop, generation, selected_rows, key_cache, budget))
         else:
             # The count label is set by _insert_batch: a progress count while rows
             # are still streaming in, the final totals once the last batch lands.
+            # The first build hid the tree while it streamed in; show it
+            # again now that every row has landed.
+            self.tree.grid()
             self._set_final_count(rows)
 
     def selected_rows(self):

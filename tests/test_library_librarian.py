@@ -1373,6 +1373,36 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
         finally:
             root.destroy()
 
+    def test_the_first_build_lands_all_rows_and_the_tree_is_visible_after(self):
+        # Issue #310: the first build hides the tree while it streams
+        # in and shows it again once every row has landed. The load
+        # below is the table's first build (it owns nothing yet), so
+        # all three rows must land and the tree must be mapped after.
+        if app.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError:
+            self.skipTest("No display available for Tk")
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                application = self._make_app(root, directory)
+                application._loader._load_generation = 1
+                application._filter.set_rows(self._rows(
+                    ("One", "P1"), ("Two", "P1"), ("Three", "P2")))
+                self.pump_until(
+                    root, lambda: len(application._table.tree
+                                      .get_children()) >= 3)
+                self.assertEqual(
+                    len(application._table.tree.get_children()), 3)
+                # The restore grids the tree again, but the mapping
+                # itself lands on the next event-loop turn.
+                root.update()
+                self.assertEqual(
+                    application._table.tree.winfo_ismapped(), 1)
+        finally:
+            root.destroy()
+
     def test_a_load_in_flat_mode_skips_the_pack_read(self):
         # The load-path pack read is skipped when the tree is not
         # active: nothing shows the data in flat mode, and the view
