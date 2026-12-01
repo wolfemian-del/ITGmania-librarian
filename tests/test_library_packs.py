@@ -384,8 +384,10 @@ class PackBannerTests(unittest.TestCase):
     def test_an_explicit_banner_in_a_subfolder_shows_no_banner(self):
         # Issue #306: the game lists the explicit value with the leaf
         # name only, so Banner=art/b.png records a path that does not
-        # exist — the pack shows no banner, and the extension search
-        # does not run, even though a .png sits in the folder.
+        # exist — the pack shows no banner. The extension search
+        # still runs, but the broken leaf already occupies slot 0,
+        # so no extension candidate can win, even though a .png
+        # sits in the folder.
         folder = self._pack("P", _pack_ini(Banner="art/b.png"),
                             files=["banner.png"])
         (folder / "art").mkdir()
@@ -464,17 +466,49 @@ class PackBannerTests(unittest.TestCase):
         info = packs.read_pack_data(["P"], [self.root, second])["P"]
         self.assertIsNone(info.banner_path)
 
+    def test_an_explicit_banner_with_a_leading_slash_resolves(self):
+        # Revision 4 (Claude's re-review): a leading / is stripped
+        # like a leading ./, so /b.png resolves — and a.png is there
+        # so the test only passes if the explicit value resolves.
+        self._pack("P", _pack_ini(Banner="/b.png"),
+                   files=["a.png", "b.png"])
+        self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "b.png")
+
+    def test_an_explicit_banner_with_a_backslash_dot_folder_resolves(self):
+        # Revision 4 (Claude's re-review): a leading .\ is stripped
+        # like a leading ./, so .\b.png resolves — and a.png is there
+        # so the test only passes if the explicit value resolves.
+        self._pack("P", _pack_ini(Banner=".\\b.png"),
+                   files=["a.png", "b.png"])
+        self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "b.png")
+
+    def test_an_explicit_banner_in_upper_case_resolves(self):
+        # Revision 4 (Claude's re-review): the explicit value is
+        # matched lower-cased, so B.PNG resolves — and a.png is there
+        # so the test only passes if the explicit value matches.
+        self._pack("P", _pack_ini(Banner="B.PNG"),
+                   files=["a.png", "b.png"])
+        self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "b.png")
+
     def test_an_explicit_wildcard_uses_the_merged_listing(self):
         # Issue #307, Revision 2: an explicit wildcard value is
         # matched against the merged listing, so the second root's
         # ba.png wins over the first root's bz.png — the per-folder
-        # loop would take the first root's match.
+        # loop would take the first root's match. aa.png is there so
+        # the test only passes if the wildcard matches: without it
+        # the extension search would pick aa.png first (Revision 4,
+        # Claude's re-review — the old layout passed with the
+        # wildcard step removed).
         second = self.base / "Second"
         second.mkdir()
         self._pack("P", _pack_ini(Banner="b*.png"), files=["bz.png"])
         folder2 = second / "P"
         folder2.mkdir()
         (folder2 / "ba.png").write_bytes(b"x")
+        (folder2 / "aa.png").write_bytes(b"x")
         info = packs.read_pack_data(["P"], [self.root, second])["P"]
         self.assertEqual(info.banner_path, second / "P" / "ba.png")
 

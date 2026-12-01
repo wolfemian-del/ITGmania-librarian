@@ -266,13 +266,14 @@ def _merged_listing(directories):
 def _resolve_pack_banner_across(folders, banner_value, pack):
     """The pack banner file for a pack's folders, or None.
 
-    The engine's rule (SongManager.cpp:625-678, AddGroup): the
-    explicit Banner= value first (a directory listing with the value
-    as the pattern), then any *.png file in the pack folder, then
-    *.jpg, *.jpeg, *.gif, *.bmp, then the same extensions for a file
-    named after the pack beside the pack folder. The first match in
-    that order wins; a match that is a folder, not a file, is a
-    placeholder, not a banner (it blocks later candidates). The pack
+    The engine's rule (SongManager.cpp:313, AddGroup — the explicit
+    and extension listings are at 340-351): the explicit Banner=
+    value first (a directory listing with the value as the pattern),
+    then any *.png file in the pack folder, then *.jpg, *.jpeg,
+    *.gif, *.bmp, then the same extensions for a file named after
+    the pack beside the pack folder. The first match in that order
+    wins; a match that is a folder, not a file, is a placeholder,
+    not a banner (within one root it blocks later candidates). The pack
     folder is a merged view over the roots that hold it, so the
     extension steps run over one merged listing across the roots
     (issue #307), not root by root — a name that sorts first in the
