@@ -316,6 +316,16 @@ class FindInstallSongsDirTests(unittest.TestCase):
             media.find_install_songs_dir(str(exe), common_roots=[]),
             (root / "Songs", root))
 
+    def test_saved_setting_exe_at_the_install_root_gives_its_songs_folder(self):
+        # Proposal 0026, D3: an exe at the install root, not under
+        # Program/, still pairs its Songs folder with the root.
+        root = self._install("install")
+        exe = root / "ITGmania.exe"
+        exe.write_text("fake exe")
+        self.assertEqual(
+            media.find_install_songs_dir(str(exe), common_roots=[]),
+            (root / "Songs", root))
+
     def test_saved_setting_exe_without_a_songs_folder_falls_through(self):
         root = self.base / "bare-install"
         exe = root / "Program" / "ITGmania.exe"
@@ -392,6 +402,46 @@ class FindInstallSongsDirTests(unittest.TestCase):
                 media.find_install_songs_dir(
                     str(root / "Songs"), common_roots=[]),
                 (root / "Songs", root))
+
+    def test_saved_songs_folder_matching_the_smzip_root_yields_it(self):
+        # Proposal 0026, D4: the .smzip source is re-run for the
+        # match too, not just the registry.
+        root = self._install("smzip-install")
+        with mock.patch.object(
+                media, "_install_root_from_registry",
+                return_value=None), \
+                mock.patch.object(
+                    media, "_install_root_from_smzip",
+                    return_value=root):
+            self.assertEqual(
+                media.find_install_songs_dir(
+                    str(root / "Songs"), common_roots=[]),
+                (root / "Songs", root))
+
+    def test_saved_songs_folder_matching_a_common_root_past_a_registry_root(self):
+        # Proposal 0026, D4: the match does not stop at a
+        # non-matching registry root; it keeps checking the common
+        # paths.
+        registry_root = self._install("registry-install")
+        common_root = self._install("common-install")
+        with mock.patch.object(
+                media, "_install_root_from_registry",
+                return_value=registry_root):
+            self.assertEqual(
+                media.find_install_songs_dir(
+                    str(common_root / "Songs"),
+                    common_roots=[common_root]),
+                (common_root / "Songs", common_root))
+
+    def test_saved_songs_folder_with_a_trailing_slash_still_matches(self):
+        # Proposal 0026, D4: Path strips the trailing slash before
+        # the comparison, so a saved path spelled with one still
+        # matches its install.
+        root = self._install("install")
+        saved = str(root / "Songs") + "/"
+        self.assertEqual(
+            media.find_install_songs_dir(saved, common_roots=[root]),
+            (root / "Songs", root))
 
     @unittest.skipIf(os.name != "nt",
                      "normcase lower-cases only on Windows")

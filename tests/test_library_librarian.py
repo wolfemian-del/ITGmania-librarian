@@ -3706,6 +3706,34 @@ class RefreshPackDataTests(unittest.TestCase):
     the pair discovery found to song_roots, not the parent of the
     Songs folder."""
 
+    def test_refresh_pack_data_passes_the_install_root_to_song_roots(self):
+        """The tree passes the install root and the install Songs
+        folder: the pair discovery found."""
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = str(Path(tmp) / "Cache" / "Songs")
+            install_songs = Path(tmp) / "install" / "Songs"
+            instance = object.__new__(app.LibraryApp)
+            instance._filter = Mock()
+            instance._filter.library_rows.return_value = [
+                {"Pack": "P", "Title": "One"}]
+            instance.cache_var = Mock()
+            instance.cache_var.get.return_value = cache_dir
+            instance.install_songs_var = Mock()
+            instance.install_songs_var.get.return_value = str(install_songs)
+            with patch.object(
+                    app, "find_install_songs_dir",
+                    return_value=(install_songs,
+                                  Path(tmp) / "install")) as finder, \
+                    patch.object(app, "song_roots",
+                                 return_value=[]) as roots, \
+                    patch.object(library_packs, "read_pack_data",
+                                 return_value={}):
+                instance._refresh_pack_data()
+            finder.assert_called_once_with(str(install_songs))
+            roots.assert_called_once_with(
+                Path(cache_dir), install_root=Path(tmp) / "install",
+                install_songs_dir=install_songs)
+
     def test_refresh_pack_data_passes_no_install_root_for_a_bare_songs_folder(self):
         """Proposal 0026, issue #305: a bare Songs-folder setting
         passes no install root, so Static.ini is not read from its
