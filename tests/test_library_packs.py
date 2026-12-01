@@ -129,6 +129,43 @@ class MakeSortStringTests(unittest.TestCase):
     def test_upper_cases(self):
         self.assertEqual(packs.make_sort_string("abc"), "ABC")
 
+    def test_sharp_s_stays_one_character(self):
+        # Issue #308: the game's sort key upper-cases ASCII letters
+        # only, so ß stays ß — Python's str.upper() would turn it
+        # into SS.
+        self.assertEqual(packs.make_sort_string("straße"), "STRAßE")
+
+    def test_only_ascii_letters_upper_case(self):
+        # Issue #308, Revision 2: MakeSortString calls the
+        # std::string overload of MakeUpper (StdString.h:38-43),
+        # which is toupper per byte in the "C" locale — ASCII only.
+        # é stays é, ø stays ø, ÿ stays ÿ, and so do ÷ and µ.
+        self.assertEqual(packs.make_sort_string("café"), "CAFé")
+        self.assertEqual(packs.make_sort_string("øya"), "~øYA")
+        self.assertEqual(packs.make_sort_string("ÿ"), "~ÿ")
+        self.assertEqual(packs.make_sort_string("÷"), "~÷")
+        self.assertEqual(packs.make_sort_string("µ"), "~µ")
+
+    def test_the_letter_z_upper_cases(self):
+        # The a-z range must reach z: a mutation stopping at y
+        # would leave "zebra" starting with a lowercase z.
+        self.assertEqual(packs.make_sort_string("zebra"), "ZEBRA")
+
+    def test_accented_case_orders_by_the_accent_itself(self):
+        # The game keeps É (U+00C9) and é (U+00E9) apart: a title
+        # starting with É sorts before one starting with é.
+        keys = [packs.make_sort_string(title) for title in
+                ["Éclair", "éa", "Eclair", "école", "Zebra"]]
+        self.assertEqual(
+            sorted(keys),
+            ["ECLAIR", "ZEBRA", "~ÉCLAIR", "~éA", "~éCOLE"])
+
+    def test_characters_above_latin_1_are_left_alone(self):
+        # The game's sort key upper-cases ASCII letters only, so
+        # Greek stays lowercase — and, not being A-Z or 0-9, sorts
+        # last.
+        self.assertEqual(packs.make_sort_string("αβγ"), "~αβγ")
+
     def test_drops_one_leading_dot(self):
         self.assertEqual(packs.make_sort_string(".hidden"), "HIDDEN")
         self.assertEqual(packs.make_sort_string("..two"), "~.TWO")
@@ -343,6 +380,177 @@ class PackBannerTests(unittest.TestCase):
                             files=["other.png"])
         (folder / "art").mkdir()
         self.assertIsNone(self._info("P").banner_path)
+
+    def test_an_explicit_banner_in_a_subfolder_shows_no_banner(self):
+        # Issue #306: the game lists the explicit value with the leaf
+        # name only, so Banner=art/b.png records a path that does not
+        # exist — the pack shows no banner. The extension search
+        # still runs, but the broken leaf already occupies slot 0,
+        # so no extension candidate can win, even though a .png
+        # sits in the folder.
+        folder = self._pack("P", _pack_ini(Banner="art/b.png"),
+                            files=["banner.png"])
+        (folder / "art").mkdir()
+        (folder / "art" / "b.png").write_bytes(b"x")
+        self.assertIsNone(self._info("P").banner_path)
+
+    def test_an_explicit_banner_in_a_subfolder_with_a_backslash(self):
+        # The same rule with a Windows-style separator: the value
+        # names a file in a subfolder, so the pack shows no banner.
+        folder = self._pack("P", _pack_ini(Banner="art\\b.png"),
+                            files=["banner.png"])
+        (folder / "art").mkdir()
+        (folder / "art" / "b.png").write_bytes(b"x")
+        self.assertIsNone(self._info("P").banner_path)
+
+    def test_an_explicit_banner_in_a_subfolder_that_is_missing_falls_through(self):
+        # The broken-leaf rule only bites when the subfolder file
+        # exists: when it does not, the game's listing is empty and
+        # the extension search runs, as it does for a missing plain
+        # value.
+        folder = self._pack("P", _pack_ini(Banner="art/missing.png"),
+                            files=["banner.png"])
+        (folder / "art").mkdir()
+        self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "banner.png")
+
+    def test_an_explicit_banner_with_a_dot_folder_resolves(self):
+        # A leading ./ is not a folder in the rule's sense: the
+        # game's normalized path is the pack folder itself, so the
+        # file resolves and shows. a.png is there so the test only
+        # passes if the explicit value resolves — the extension
+        # search would pick a.png first.
+        self._pack("P", _pack_ini(Banner="./b.png"),
+                   files=["a.png", "b.png"])
+        self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "b.png")
+
+    def test_a_split_pack_banner_uses_the_merged_listing(self):
+        # Issue #307: the extension steps run over one merged
+        # listing across the roots, sorted by lower-cased name — so
+        # the second root's aaa.png wins over the first root's
+        # zzz.png, not root order.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("P", files=["zzz.png"])
+        folder2 = second / "P"
+        folder2.mkdir()
+        (folder2 / "aaa.png").write_bytes(b"x")
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertEqual(info.banner_path, second / "P" / "aaa.png")
+
+    def test_extension_order_still_wins_across_roots(self):
+        # The merged listing keeps the extension order: the second
+        # root's .png beats the first root's .jpg.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("P", files=["banner.jpg"])
+        folder2 = second / "P"
+        folder2.mkdir()
+        (folder2 / "banner.png").write_bytes(b"x")
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertEqual(info.banner_path, second / "P" / "banner.png")
+
+    def test_a_folder_in_the_merged_listing_blocks_the_search(self):
+        # A folder matching an extension in the merged listing is a
+        # placeholder: the first root's banner.png folder blocks the
+        # second root's banner.png file.
+        second = self.base / "Second"
+        second.mkdir()
+        folder = self._pack("P")
+        (folder / "banner.png").mkdir()
+        folder2 = second / "P"
+        folder2.mkdir()
+        (folder2 / "banner.png").write_bytes(b"x")
+        (folder2 / "other.jpg").write_bytes(b"x")
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertIsNone(info.banner_path)
+
+    def test_an_explicit_banner_with_a_leading_slash_resolves(self):
+        # Revision 4 (Claude's re-review): a leading / is stripped
+        # like a leading ./, so /b.png resolves — and a.png is there
+        # so the test only passes if the explicit value resolves.
+        self._pack("P", _pack_ini(Banner="/b.png"),
+                   files=["a.png", "b.png"])
+        self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "b.png")
+
+    def test_an_explicit_banner_with_a_backslash_dot_folder_resolves(self):
+        # Revision 4 (Claude's re-review): a leading .\ is stripped
+        # like a leading ./, so .\b.png resolves — and a.png is there
+        # so the test only passes if the explicit value resolves.
+        self._pack("P", _pack_ini(Banner=".\\b.png"),
+                   files=["a.png", "b.png"])
+        self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "b.png")
+
+    def test_an_explicit_banner_in_upper_case_resolves(self):
+        # Revision 4 (Claude's re-review): the explicit value is
+        # matched lower-cased, so B.PNG resolves — and a.png is there
+        # so the test only passes if the explicit value matches.
+        self._pack("P", _pack_ini(Banner="B.PNG"),
+                   files=["a.png", "b.png"])
+        self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "b.png")
+
+    def test_an_explicit_wildcard_uses_the_merged_listing(self):
+        # Issue #307, Revision 2: an explicit wildcard value is
+        # matched against the merged listing, so the second root's
+        # ba.png wins over the first root's bz.png — the per-folder
+        # loop would take the first root's match. aa.png is there so
+        # the test only passes if the wildcard matches: without it
+        # the extension search would pick aa.png first (Revision 4,
+        # Claude's re-review — the old layout passed with the
+        # wildcard step removed).
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("P", _pack_ini(Banner="b*.png"), files=["bz.png"])
+        folder2 = second / "P"
+        folder2.mkdir()
+        (folder2 / "ba.png").write_bytes(b"x")
+        (folder2 / "aa.png").write_bytes(b"x")
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertEqual(info.banner_path, second / "P" / "ba.png")
+
+    def test_a_same_name_file_in_both_roots_keeps_the_first(self):
+        # De-duplication is first root's copy wins, pinned for a
+        # file-vs-file collision rather than only via a folder:
+        # root1's banner.png is the banner even though root2 holds
+        # the same name.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("P", files=["banner.png"])
+        folder2 = second / "P"
+        folder2.mkdir()
+        (folder2 / "banner.png").write_bytes(b"y")
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertEqual(info.banner_path, self.root / "P" / "banner.png")
+
+    def test_a_case_variant_name_in_the_second_root_does_not_win(self):
+        # De-duplication is case-insensitive: root2's Banner.png is
+        # the same name as root1's banner.png, so the first root's
+        # copy wins.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("P", files=["banner.png"])
+        folder2 = second / "P"
+        folder2.mkdir()
+        (folder2 / "Banner.png").write_bytes(b"y")
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertEqual(info.banner_path, self.root / "P" / "banner.png")
+
+    def test_a_split_pack_banner_sorts_case_insensitively_across_roots(self):
+        # Zebra.png in the first root and apple.png in the second:
+        # the merged listing sorts case-insensitively, so apple.png
+        # wins.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("P", files=["Zebra.png"])
+        folder2 = second / "P"
+        folder2.mkdir()
+        (folder2 / "apple.png").write_bytes(b"x")
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertEqual(info.banner_path, second / "P" / "apple.png")
 
     def test_a_banner_only_in_the_second_root_is_found(self):
         # The banner search takes the merged view of a pack split
