@@ -130,20 +130,40 @@ class MakeSortStringTests(unittest.TestCase):
         self.assertEqual(packs.make_sort_string("abc"), "ABC")
 
     def test_sharp_s_stays_one_character(self):
-        # Issue #308: the engine's MakeUpper is same-length only, so
-        # ß stays ß — Python's str.upper() would turn it into SS.
+        # Issue #308: the game's sort key upper-cases ASCII letters
+        # only, so ß stays ß — Python's str.upper() would turn it
+        # into SS.
         self.assertEqual(packs.make_sort_string("straße"), "STRAßE")
 
-    def test_latin_1_letters_upper_case_but_y_diaeresis_does_not(self):
-        # The engine's upper map covers à-þ except ÷: é → É and
-        # ø → Ø, but ÿ (U+00FF) stays ÿ.
-        self.assertEqual(packs.make_sort_string("café"), "CAFÉ")
-        self.assertEqual(packs.make_sort_string("øya"), "~ØYA")
+    def test_only_ascii_letters_upper_case(self):
+        # Issue #308, Revision 2: MakeSortString calls the
+        # std::string overload of MakeUpper (StdString.h:38-43),
+        # which is toupper per byte in the "C" locale — ASCII only.
+        # é stays é, ø stays ø, ÿ stays ÿ, and so do ÷ and µ.
+        self.assertEqual(packs.make_sort_string("café"), "CAFé")
+        self.assertEqual(packs.make_sort_string("øya"), "~øYA")
         self.assertEqual(packs.make_sort_string("ÿ"), "~ÿ")
+        self.assertEqual(packs.make_sort_string("÷"), "~÷")
+        self.assertEqual(packs.make_sort_string("µ"), "~µ")
+
+    def test_the_letter_z_upper_cases(self):
+        # The a-z range must reach z: a mutation stopping at y
+        # would leave "zebra" starting with a lowercase z.
+        self.assertEqual(packs.make_sort_string("zebra"), "ZEBRA")
+
+    def test_accented_case_orders_by_the_accent_itself(self):
+        # The game keeps É (U+00C9) and é (U+00E9) apart: a title
+        # starting with É sorts before one starting with é.
+        keys = [packs.make_sort_string(title) for title in
+                ["Éclair", "éa", "Eclair", "école", "Zebra"]]
+        self.assertEqual(
+            sorted(keys),
+            ["ECLAIR", "ZEBRA", "~ÉCLAIR", "~éA", "~éCOLE"])
 
     def test_characters_above_latin_1_are_left_alone(self):
-        # The engine only maps code points below 256, so Greek stays
-        # lowercase — and, not being A-Z or 0-9, sorts last.
+        # The game's sort key upper-cases ASCII letters only, so
+        # Greek stays lowercase — and, not being A-Z or 0-9, sorts
+        # last.
         self.assertEqual(packs.make_sort_string("αβγ"), "~αβγ")
 
     def test_drops_one_leading_dot(self):
@@ -440,6 +460,60 @@ class PackBannerTests(unittest.TestCase):
         (folder2 / "other.jpg").write_bytes(b"x")
         info = packs.read_pack_data(["P"], [self.root, second])["P"]
         self.assertIsNone(info.banner_path)
+
+    def test_an_explicit_wildcard_uses_the_merged_listing(self):
+        # Issue #307, Revision 2: an explicit wildcard value is
+        # matched against the merged listing, so the second root's
+        # ba.png wins over the first root's bz.png — the per-folder
+        # loop would take the first root's match.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("P", _pack_ini(Banner="b*.png"), files=["bz.png"])
+        folder2 = second / "P"
+        folder2.mkdir()
+        (folder2 / "ba.png").write_bytes(b"x")
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertEqual(info.banner_path, second / "P" / "ba.png")
+
+    def test_a_same_name_file_in_both_roots_keeps_the_first(self):
+        # De-duplication is first root's copy wins, pinned for a
+        # file-vs-file collision rather than only via a folder:
+        # root1's banner.png is the banner even though root2 holds
+        # the same name.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("P", files=["banner.png"])
+        folder2 = second / "P"
+        folder2.mkdir()
+        (folder2 / "banner.png").write_bytes(b"y")
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertEqual(info.banner_path, self.root / "P" / "banner.png")
+
+    def test_a_case_variant_name_in_the_second_root_does_not_win(self):
+        # De-duplication is case-insensitive: root2's Banner.png is
+        # the same name as root1's banner.png, so the first root's
+        # copy wins.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("P", files=["banner.png"])
+        folder2 = second / "P"
+        folder2.mkdir()
+        (folder2 / "Banner.png").write_bytes(b"y")
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertEqual(info.banner_path, self.root / "P" / "banner.png")
+
+    def test_a_split_pack_banner_sorts_case_insensitively_across_roots(self):
+        # Zebra.png in the first root and apple.png in the second:
+        # the merged listing sorts case-insensitively, so apple.png
+        # wins.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("P", files=["Zebra.png"])
+        folder2 = second / "P"
+        folder2.mkdir()
+        (folder2 / "apple.png").write_bytes(b"x")
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertEqual(info.banner_path, second / "P" / "apple.png")
 
     def test_a_banner_only_in_the_second_root_is_found(self):
         # The banner search takes the merged view of a pack split

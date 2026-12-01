@@ -242,9 +242,10 @@ def _merged_listing(directories):
     """The entries across directories as one merged listing.
 
     The engine's file layer merges the mounts' listings this way
-    (RageFileManager.cpp GetDirListing): sorted by lower-cased name,
-    de-duplicated case-insensitively, the first root's copy winning
-    a name held by several roots. Entries starting with `._` are
+    (RageFileManager.cpp GetDirListing): sorted by lower-cased name
+    and de-duplicated case-insensitively. A name held by several
+    roots keeps the first root's copy, matching the mount order
+    the pack folder is taken from. Entries starting with `._` are
     macOS AppleDouble companion files, not images, so they are
     skipped — otherwise `._banner.png` sorts before `banner.png`
     and wins.
@@ -277,26 +278,35 @@ def _resolve_pack_banner_across(folders, banner_value, pack):
     (issue #307), not root by root — a name that sorts first in the
     merged listing wins over a name in an earlier root.
     """
+    merged = _merged_listing(folders)
     if banner_value:
         # Issue #306: the game lists the explicit value with the leaf
         # name only (AddGroup calls GetDirListing with bReturnPathToo
         # at its default false), so a value naming a file in a
         # subfolder records a path that does not exist — the pack
-        # shows no banner, and the extension search does not run.
-        # Mirror that: a resolved value with a folder in it is a
-        # broken banner, not a found one. A value that resolves
-        # nowhere still falls through to the extension search, as
-        # the game's empty listing would.
+        # shows no banner. The extension listings are still appended
+        # after it, but the broken leaf already occupies slot 0, so
+        # no extension candidate can win. Mirror that: a resolved
+        # value with a folder in it is a broken banner, not a found
+        # one. A value that resolves nowhere still falls through to
+        # the extension search, as the game's empty listing would.
         has_folder = any(
             part not in ("", ".")
             for part in banner_value.replace("\\", "/").split("/")[:-1])
-        for folder in folders:
-            match = _resolve_in_dir(folder, banner_value)
-            if match is not None:
-                if has_folder:
+        if has_folder:
+            for folder in folders:
+                match = _resolve_in_dir(folder, banner_value)
+                if match is not None:
                     return None
-                return match if match.is_file() else None
-    merged = _merged_listing(folders)
+        else:
+            # Issue #307: a plain or wildcard value is matched
+            # against the merged listing, so the lowest lower-cased
+            # name across the roots wins — the per-folder loop would
+            # take the first root with any match.
+            wanted = banner_value.lower()
+            for path in merged:
+                if _star_match(path.name.lower(), wanted):
+                    return path if path.is_file() else None
     for ext in _BANNER_EXTENSIONS:
         for path in merged:
             if path.name.lower().endswith(ext.lower()):
@@ -414,20 +424,23 @@ def resolve_series_banner(series, pack_infos):
     return ordered[0].banner_path
 
 
-def _engine_upper(text):
-    """The engine's MakeUpper (RageUtil.cpp:1406-1422, g_UpperCase).
+def _ascii_upper(text):
+    """The engine's MakeUpper for a sort key (StdString.h:38-43).
 
-    Same-length only: ASCII a-z and Latin-1 à-þ (U+00E0–U+00FE
-    except ÷ U+00F7) map up by 0x20; ß (U+00DF), ÷, ÿ (U+00FF) and
-    everything above U+00FF stay as they are. Python's str.upper()
-    would turn ß into SS (two characters), ÿ into Ÿ, and uppercase
+    MakeSortString (SongUtil.cpp:450-451) calls MakeUpper on a
+    std::string, which takes the inline std::string& overload:
+    toupper per byte in the "C" locale — ASCII a-z only. The
+    g_UpperCase table (RageUtil.cpp:1406-1422) belongs to the
+    two-argument char* overload, which a one-argument call cannot
+    reach. So à-þ stay as they are (é stays é), and so do ß, ÷, ÿ,
+    µ and everything above U+00FF. Python's str.upper() would turn
+    ß into SS (two characters), ÿ into Ÿ, µ into Μ, and uppercase
     Greek and Cyrillic, none of which the engine does.
     """
     out = []
     for char in text:
         code = ord(char)
-        if (0x61 <= code <= 0x7A) or (
-                0xE0 <= code <= 0xFE and code != 0xF7):
+        if 0x61 <= code <= 0x7A:
             out.append(chr(code - 0x20))
         else:
             out.append(char)
@@ -443,7 +456,7 @@ def make_sort_string(text):
     the engine only prefixes `~` inside `if (s.size() > 0)`, so a
     song with no subtitle sorts before one with a subtitle.
     """
-    upper = _engine_upper(text or "")
+    upper = _ascii_upper(text or "")
     if not upper:
         return ""
     if upper.startswith("."):
