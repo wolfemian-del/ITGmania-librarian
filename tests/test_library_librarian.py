@@ -23,6 +23,7 @@ from itgmania_library import library_packs
 from itgmania_library import library_packs as packs
 from itgmania_library import library_stores as stores
 from itgmania_library import library_table
+from itgmania_library import library_tree
 from itgmania_library import library_librarian as app
 from itgmania_library import theme
 from tests.window_fakes import main_window_fake, no_work_area, settle_opening
@@ -1957,6 +1958,158 @@ class LiveBannerStripTests(unittest.TestCase):
                 root.mainloop()
                 self.assertIsNotNone(tree.strip._image)
                 self.assertEqual(tree.strip.title, "Alpha")
+        finally:
+            root.destroy()
+
+
+class LiveBannerStripWidthTests(unittest.TestCase):
+    """The strip's width cap, live (issue #303): at the 900-pixel
+    minimum window the tree keeps its minimum width no matter how
+    wide the selected banner is, with the distribution panel open
+    or closed, and the banner still displays (smaller, not clipped).
+
+    The wait runs through mainloop, not root.update() pumping (see
+    LiveBannerStripTests): the worker calls after() from its thread,
+    which Tk only allows while the main thread is inside mainloop.
+    """
+
+    def _make_app(self, root, directory):
+        settings_path = Path(directory) / "settings.json"
+        settings_path.write_text("{}", encoding="utf-8")
+        with patch.object(app.LibraryApp, "_settings_file_path",
+                         staticmethod(lambda: settings_path)):
+            return app.LibraryApp(root)
+
+    def _min_tree_width(self, application):
+        # The strip's measured minimum: the whole tree container
+        # (columns plus scrollbar and border), not just the column
+        # sum (issue #303, Revision 2).
+        return application._tree.strip._tree_min_width_px
+
+    def _wait_for_widths(self, root, application, timeout=10,
+                         expect_image=True):
+        """Run mainloop until the tree keeps its minimum width, or
+        the deadline — the async banner decode and the resize re-fit
+        both have to settle before the widths are measured."""
+        tree = application._tree
+        strip = tree.strip
+        min_tree = self._min_tree_width(application)
+        deadline = time.monotonic() + timeout
+
+        def check():
+            root.update_idletasks()
+            container = tree.tree.master
+            frame = tree._parent
+            if ((strip._image is not None) == expect_image
+                    and container.winfo_width() >= min_tree
+                    and strip._frame.winfo_width()
+                    <= frame.winfo_width() - min_tree) or \
+                    time.monotonic() > deadline:
+                root.quit()
+            else:
+                root.after(50, check)
+
+        root.after(50, check)
+        root.mainloop()
+
+    def _assert_widths(self, application, expect_image=True):
+        tree = application._tree
+        strip = tree.strip
+        min_tree = self._min_tree_width(application)
+        container = tree.tree.master
+        frame = tree._parent
+        if expect_image:
+            self.assertIsNotNone(strip._image)
+        else:
+            self.assertIsNone(strip._image)
+        self.assertGreaterEqual(container.winfo_width(), min_tree)
+        self.assertLessEqual(strip._frame.winfo_width(),
+                             frame.winfo_width() - min_tree)
+        # The columns keep their full configured width in total,
+        # not squeezed by the scrollbar (Revision 2): the minimum
+        # covers the whole tree container. Tk's stretch redistributes
+        # the individual widths through resize cycles, so the sum is
+        # the invariant, not each column — and every column stays
+        # readable, not collapsed to Tk's 20-pixel minimums.
+        self.assertGreaterEqual(
+            sum(tree.tree.column(c, "width")
+                for c in ("#0", "Folder", "Songs")),
+            sum(geometry.scale_pixels(w, application._dpi_scale)
+                for w in (280, 160, 60)))
+        for column in ("#0", "Folder", "Songs"):
+            self.assertGreater(tree.tree.column(column, "width"), 20)
+
+    def test_the_tree_keeps_its_minimum_width_at_900px(self):
+        if app.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError:
+            self.skipTest("No display available for Tk")
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                banner = Path(directory) / "banner.png"
+                Image.new("RGB", (1400, 400), (200, 30, 30)).save(
+                    banner)
+                application = self._make_app(root, directory)
+                root.geometry("900x550+0+0")
+                root.update()
+                application.show_tree_view.set(True)
+                application._switch_view()
+                root.update()
+                application._pack_data = {
+                    "Alpha": packs.PackInfo(
+                        pack="Alpha", series="S",
+                        display_title="Alpha", sort_title="Alpha",
+                        folder=Path(directory),
+                        folders=(Path(directory),),
+                        banner_path=banner),
+                    "Beta": packs.PackInfo(
+                        pack="Beta", series="S",
+                        display_title="Beta", sort_title="Beta",
+                        folder=Path(directory),
+                        folders=(Path(directory),),
+                        banner_path=None)}
+                application._filter.set_rows(
+                    LiveTreeViewSwitchTests._rows(
+                        ("Song A", "Alpha"), ("Song B", "Beta")))
+                root.update()
+                tree = application._tree
+
+                def select():
+                    # The startup snapshot load is deferred 50 ms and
+                    # rebuilds the tree (clearing the strip), so the
+                    # selection happens after it has run — selecting
+                    # before mainloop starts would be wiped by it.
+                    series = tree.tree.get_children("")[0]
+                    pack = tree.tree.get_children(series)[0]
+                    tree.tree.selection_set(pack)
+                    tree.tree.focus(pack)
+
+                root.after(200, select)
+                self._wait_for_widths(root, application)
+                self._assert_widths(application)
+                # The distribution panel open: the frame narrows
+                # further, and the strip re-fits instead of the tree.
+                application.distribution_panel.toggle()
+                root.update()
+                self._wait_for_widths(root, application)
+                self._assert_widths(application)
+                # A pack with no banner: the placeholder strip keeps
+                # the same widths — its "No banner" label wraps at
+                # the cap, not at its natural width (Revision 2).
+                def select_beta():
+                    series = tree.tree.get_children("")[0]
+                    for pack in tree.tree.get_children(series):
+                        if tree.tree.item(pack, "text") == "Beta":
+                            tree.tree.selection_set(pack)
+                            tree.tree.focus(pack)
+                            break
+
+                root.after(200, select_beta)
+                self._wait_for_widths(root, application,
+                                      expect_image=False)
+                self._assert_widths(application, expect_image=False)
         finally:
             root.destroy()
 

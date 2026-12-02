@@ -61,10 +61,20 @@ _SERIES_UNKNOWN_LABEL = "Series unknown"
 # banner's display size, capped at 700 px wide (the song page's cap,
 # song_page.py _BANNER_MAX_WIDTH), and 700 px tall so a tall image
 # fits too. The strip's width is the banner's display width, capped
-# at the same 700.
+# at the same 700 — and further capped so the tree keeps its minimum
+# width of the frame (issue #303, _TREE_MIN_WIDTH below): at the
+# 900-pixel minimum window a wide banner used to squeeze the tree
+# until its columns collapsed to Tk's 20-pixel minimums.
 _STRIP_MAX_WIDTH = 700
 _STRIP_MAX_HEIGHT = 700
 _STRIP_DEFAULT_WIDTH = 256
+# The tree's minimum width, in canonical 100% units: the sum of the
+# tree's column widths (280 + 160 + 60), so the tree keeps its
+# columns at their configured widths. The strip's banner is capped
+# so the tree keeps at least this much of the frame; with the
+# distribution panel open at the 900-pixel minimum the frame is
+# about 557, so the strip shrinks to about 57 there.
+_TREE_MIN_WIDTH = 500
 _NO_BANNER = "No banner"
 
 
@@ -95,16 +105,34 @@ class BannerStrip:
         self._cache = image_cache
         self._image = None
         self._generation = 0
-        self._box = (scale_pixels(_STRIP_MAX_WIDTH, dpi_scale),
-                     scale_pixels(_STRIP_MAX_HEIGHT, dpi_scale))
+        self._banner_path = None
+        self._full_box = (scale_pixels(_STRIP_MAX_WIDTH, dpi_scale),
+                          scale_pixels(_STRIP_MAX_HEIGHT, dpi_scale))
+        # The box the current banner is displayed at: the full box,
+        # capped so the tree keeps its minimum width (issue #303,
+        # _display_box). It changes when the frame is resized.
+        self._box = self._full_box
+        # The tree's minimum width in display pixels: the column sum
+        # by default, refined by LibraryTree once the tree and its
+        # scrollbar exist (see set_tree_min_width).
+        self._tree_min_width_px = scale_pixels(_TREE_MIN_WIDTH,
+                                               dpi_scale)
         self._frame = tk.Frame(parent, bg="white")
-        self._image_label = tk.Label(self._frame, text=_NO_BANNER)
+        # padx, borderwidth and highlightthickness are 0: a Label's
+        # default 1-pixel border would make the strip 2 pixels wider
+        # than the banner, and the tree 2 pixels narrower than its
+        # minimum (issue #303).
+        label_opts = {"anchor": "w", "padx": 0, "borderwidth": 0,
+                      "highlightthickness": 0}
+        self._image_label = tk.Label(self._frame, text=_NO_BANNER,
+                                     padx=0, borderwidth=0,
+                                     highlightthickness=0)
         self._image_label.pack(fill="x")
-        self._title_label = tk.Label(self._frame, anchor="w")
+        self._title_label = tk.Label(self._frame, **label_opts)
         self._title_label.pack(fill="x")
-        self._folder_label = tk.Label(self._frame, anchor="w")
+        self._folder_label = tk.Label(self._frame, **label_opts)
         self._folder_label.pack(fill="x")
-        self._count_label = tk.Label(self._frame, anchor="w")
+        self._count_label = tk.Label(self._frame, **label_opts)
         self._count_label.pack(fill="x")
         self._frame.pack(side="right", fill="y")
         self._queue = queue.Queue()
@@ -112,6 +140,10 @@ class BannerStrip:
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
         self._parent.after(30, self._poll)
+        # A narrower frame means a smaller banner (issue #303), so
+        # the strip re-fits when the frame is resized.
+        self._parent.bind("<Configure>", self._on_parent_resized,
+                          add="+")
         # The labels, kept for tests (the labels are Mocks headlessly).
         self.title = ""
         self.folder = ""
@@ -122,6 +154,7 @@ class BannerStrip:
         self.title = title
         self.folder = folder
         self.count = count
+        self._banner_path = banner_path
         self._title_label.configure(text=title)
         self._folder_label.configure(text=folder)
         self._count_label.configure(
@@ -132,11 +165,14 @@ class BannerStrip:
         if banner_path is None or self._cache is None:
             self._show_placeholder()
             return
+        self._box = self._display_box()
         photo = self._cache.peek(banner_path, self._box)
         if photo is not None:
             self._display(photo)
             return
-        self._show_placeholder()
+        # The frame is already at the display width while the decode
+        # runs, so the tree does not jump when the photo arrives.
+        self._show_placeholder(self._box[0])
         self._queue.put((generation, banner_path, self._box))
 
     def _run(self):
@@ -218,6 +254,7 @@ class BannerStrip:
         either — the generation bump makes _on_decoded ignore it.
         """
         self._generation += 1
+        self._banner_path = None
         self.title = ""
         self.folder = ""
         self.count = ""
@@ -232,12 +269,112 @@ class BannerStrip:
         self._image_label.configure(image=photo, text="")
         self._set_text_width(self._photo_width(photo))
 
-    def _show_placeholder(self):
-        """Show the placeholder where there is no banner to show."""
+    def _show_placeholder(self, width=None):
+        """Show the placeholder where there is no banner to show.
+
+        width is the width the strip is showing at: the placeholder
+        width by default, or the display box width while a banner is
+        decoding (so the frame is already at the display width when
+        the photo arrives). The image label wraps at the same width:
+        its "No banner" text would otherwise request more than the
+        cap at a narrow frame (issue #303, Revision 2).
+        """
         self._image = None
-        self._image_label.configure(image="", text=_NO_BANNER)
-        self._set_text_width(
-            scale_pixels(_STRIP_DEFAULT_WIDTH, self._dpi_scale))
+        if width is None:
+            width = self._placeholder_width()
+        self._image_label.configure(image="", text=_NO_BANNER,
+                                    wraplength=width)
+        self._set_text_width(width)
+
+    def _placeholder_width(self):
+        """The text width with no banner: the default, capped so the
+        strip keeps the tree's minimum width (issue #303)."""
+        width = scale_pixels(_STRIP_DEFAULT_WIDTH, self._dpi_scale)
+        available = self._available_width()
+        if available is None:
+            return width
+        return min(width, max(1, available - self._tree_min_width()))
+
+    def _display_box(self):
+        """The box a banner is decoded and displayed at.
+
+        The width is the banner's display width capped at 700, and
+        further capped so the tree keeps its minimum width of the
+        frame (issue #303): the strip's share shrinks instead of
+        the tree. Before the parent is laid out its width reads 1,
+        so the full box is the fallback — the first Configure event
+        re-fits it (see _on_parent_resized).
+        """
+        width, height = self._full_box
+        available = self._available_width()
+        if available is None:
+            return (width, height)
+        capped = max(1, available - self._tree_min_width())
+        return (min(width, capped), height)
+
+    def _available_width(self):
+        """The parent frame's width, or None before it is laid out.
+
+        A frame that has not been laid out yet reports a width of 1,
+        and a test double may not report a number at all — both read
+        as "unknown", and the strip falls back to its full box.
+        """
+        try:
+            width = self._parent.winfo_width()
+        except Exception:
+            return None
+        if not isinstance(width, int) or width < 2:
+            return None
+        return width
+
+    def _tree_min_width(self):
+        """The tree's minimum width in display pixels."""
+        return self._tree_min_width_px
+
+    def set_tree_min_width(self, width):
+        """Use a measured tree minimum instead of the column sum.
+
+        LibraryTree calls this once the tree and its scrollbar
+        exist: the container also holds the scrollbar and the
+        Treeview's border, so the columns sit at their configured
+        widths (issue #303, Revision 2). A value that is not a
+        usable number (a test double) leaves the default in place.
+        """
+        if isinstance(width, int) and width > 0:
+            self._tree_min_width_px = width
+
+    def _on_parent_resized(self, event):
+        """Re-fit the banner when the frame's width changes.
+
+        The strip's display width is capped so the tree keeps its
+        minimum width (issue #303), so a narrower frame means a
+        smaller banner: re-queue the current banner at the new box.
+        The generation bump makes a decode already in flight for
+        the old box stale, so it never displays. A resize that
+        leaves the box unchanged (a height-only change, or a width
+        change inside the 700 cap) does nothing, and the current
+        photo stays up while the new one decodes.
+        """
+        box = self._display_box()
+        if box == self._box:
+            return
+        shrinking = box[0] < self._box[0]
+        self._box = box
+        if self._banner_path is None or self._cache is None:
+            self._set_text_width(self._placeholder_width())
+            return
+        self._generation += 1
+        photo = self._cache.peek(self._banner_path, box)
+        if photo is not None:
+            self._display(photo)
+            return
+        if shrinking:
+            # Give up the old width at once: the old photo would
+            # keep the strip wide until the new size decodes, and
+            # a failed decode would leave it there indefinitely.
+            # The placeholder sits at the new width meanwhile.
+            self._show_placeholder(box[0])
+        self._queue.put((self._generation, self._banner_path, box))
 
     def _set_text_width(self, width):
         """Wrap the strip's text at the banner's display width.
@@ -357,6 +494,20 @@ class LibraryTree:
         vs.grid(row=0, column=1, sticky="ns")
         container.grid_rowconfigure(0, weight=1)
         container.grid_columnconfigure(0, weight=1)
+        # The strip's cap must leave room for the whole tree
+        # container, not just its columns (issue #303, Revision 2):
+        # the container also holds the scrollbar and the Treeview's
+        # border, so the columns sit at their configured widths.
+        # The widths are read from the widgets, so they track the
+        # theme and the DPI scale; a test double that reports no
+        # number leaves the column-sum default in place.
+        try:
+            tree_minimum = (self.tree.winfo_reqwidth()
+                            + vs.winfo_reqwidth())
+        except Exception:
+            tree_minimum = None
+        if tree_minimum is not None:
+            self.strip.set_tree_min_width(tree_minimum)
         self.tree.bind("<Double-Button-1>", self._open_focused_song,
                        add="+")
         self.tree.bind("<Return>", self._open_focused_song_key, add="+")
