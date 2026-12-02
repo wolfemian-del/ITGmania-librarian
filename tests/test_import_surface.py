@@ -1,6 +1,6 @@
 """The import-surface pin (Proposal 0010, Step 1).
 
-Every name the app consumes from the twelve modules, grouped by the
+Every name the app consumes from the thirteen modules, grouped by the
 module it lives in. The pin was built during the split so no move could
 silently drop a name: if a name stops resolving from its home module,
 this fails before the suite ever reaches the behaviour tests. With
@@ -23,6 +23,7 @@ fail loudly if they go missing, and they are not names this file defines.
 import unittest
 
 from itgmania_library import library_constants
+from itgmania_library import library_chart_fonts
 from itgmania_library import library_course
 from itgmania_library import library_format
 from itgmania_library import library_geometry
@@ -114,7 +115,9 @@ class ImportSurfaceTests(unittest.TestCase):
 
     def test_library_fonts_names_resolve(self):
         # Proposal 0017: the per-process loader for the bundled fonts.
-        self._assert_resolve(("FontLoadResult", "load_fonts"), module=library_fonts)
+        self._assert_resolve(
+            ("FontLoadResult", "barlow_font_files", "load_fonts"),
+            module=library_fonts)
 
     def test_course_names_resolve(self):
         # Re-pointed to library_course.py at Step 4.
@@ -180,6 +183,12 @@ class ImportSurfaceTests(unittest.TestCase):
             "chart_click_decision",
             "distribution_summary_stats",
         ), module=library_distribution)
+
+    def test_chart_fonts_names_resolve(self):
+        # Issue #267: the distribution chart's Barlow Condensed
+        # registration, called from the panel's lazy matplotlib load.
+        self._assert_resolve(("register_chart_fonts",),
+                             module=library_chart_fonts)
 
     def test_media_names_resolve(self):
         # Proposal 0011, stage 2: the song page's media helpers. The

@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from itgmania_library import distribution_panel as dp
+from itgmania_library import library_chart_fonts as chart_fonts
 from itgmania_library import library_distribution as data
 from itgmania_library import library_librarian as app
 from itgmania_library import theme
@@ -1288,6 +1289,109 @@ class LiveDistributionWiringTests(LiveWindowCase):
             handlers = [ref() for ref in
                         panel.dist_canvas.callbacks.callbacks["button_press_event"].values()]
             self.assertIn(panel._on_chart_click, handlers)
+
+
+class ChartFontRegistrationTests(unittest.TestCase):
+    """The chart's Barlow Condensed registration (issue #267).
+
+    The bundled files register with matplotlib's font manager on first
+    draw, and the chart family resolves to Barlow Condensed. Best
+    effort: a missing file leaves the chart on DejaVu Sans.
+    """
+
+    def _matplotlib_or_skip(self):
+        if importlib.util.find_spec("matplotlib") is None:
+            self.skipTest("matplotlib is not installed")
+        import matplotlib
+        from matplotlib import font_manager
+        return matplotlib, font_manager
+
+    def test_bundled_barlow_registers_and_the_family_resolves(self):
+        matplotlib, font_manager = self._matplotlib_or_skip()
+        before = matplotlib.rcParams["font.family"]
+        self.addCleanup(matplotlib.rcParams.__setitem__,
+                        "font.family", before)
+        self.assertTrue(chart_fonts.register_chart_fonts())
+        found = font_manager.findfont("Barlow Condensed",
+                                      fallback_to_default=False)
+        self.assertIn("BarlowCondensed-Regular.ttf", found)
+        # rcParams stores the family as a list, not a bare string.
+        self.assertEqual(matplotlib.rcParams["font.family"],
+                         ["Barlow Condensed"])
+
+    def test_missing_barlow_files_leave_the_chart_on_dejavu(self):
+        matplotlib, font_manager = self._matplotlib_or_skip()
+        before = matplotlib.rcParams["font.family"]
+        self.addCleanup(matplotlib.rcParams.__setitem__,
+                        "font.family", before)
+        # Start from the matplotlib default, so the fallback is pinned
+        # no matter which order the suite ran in: a live panel test may
+        # already have taken Barlow in this process.
+        matplotlib.rcParams["font.family"] = ["sans-serif"]
+        from itgmania_library import library_fonts
+        missing = [Path("/nonexistent/BarlowCondensed-Regular.ttf")]
+        with patch.object(library_fonts, "barlow_font_files",
+                          return_value=missing):
+            self.assertFalse(chart_fonts.register_chart_fonts())
+        self.assertEqual(matplotlib.rcParams["font.family"], ["sans-serif"])
+        # The fallback is not just an unchanged setting: a text drawn
+        # with the default family resolves to DejaVu Sans.
+        from matplotlib.figure import Figure
+        text = Figure().add_subplot(111).text(0.5, 0.5, "No charts match")
+        self.assertIn("DejaVuSans.ttf",
+                      font_manager.findfont(text.get_fontproperties()))
+
+    def test_system_barlow_still_takes_the_family(self):
+        # Grok: on a machine with a system Barlow Condensed, findfont
+        # returns the system path. The bundled files are still
+        # registered, so the family resolves to Barlow Condensed either
+        # way and the chart must take it, not stay on DejaVu Sans.
+        matplotlib, font_manager = self._matplotlib_or_skip()
+        before = matplotlib.rcParams["font.family"]
+        self.addCleanup(matplotlib.rcParams.__setitem__,
+                        "font.family", before)
+        with patch.object(font_manager, "findfont",
+                          return_value="/usr/share/fonts/BarlowCondensed-Regular.ttf"):
+            self.assertTrue(chart_fonts.register_chart_fonts())
+        self.assertEqual(matplotlib.rcParams["font.family"],
+                         ["Barlow Condensed"])
+
+    def test_drawn_chart_text_uses_barlow(self):
+        # The rcParams default must reach a real Text artist, not just
+        # the global setting: a figure's message text and y-tick labels
+        # report Barlow Condensed and resolve to a Barlow file.
+        matplotlib, font_manager = self._matplotlib_or_skip()
+        before = matplotlib.rcParams["font.family"]
+        self.addCleanup(matplotlib.rcParams.__setitem__,
+                        "font.family", before)
+        self.assertTrue(chart_fonts.register_chart_fonts())
+        from matplotlib.figure import Figure
+        ax = Figure().add_subplot(111)
+        text = ax.text(0.5, 0.5, "No charts match")
+        self.assertEqual(text.get_fontfamily(), ["Barlow Condensed"])
+        self.assertIn("BarlowCondensed",
+                      font_manager.findfont(text.get_fontproperties()))
+        ax.set_yticks([0, 1])
+        labels = ax.set_yticklabels(["Hard", "Medium"])
+        self.assertEqual(labels[0].get_fontfamily(), ["Barlow Condensed"])
+
+    def test_load_matplotlib_calls_the_registration(self):
+        # The lazy load wires the registration in, so a first draw takes
+        # the family without the caller remembering to register.
+        if importlib.util.find_spec("matplotlib") is None:
+            self.skipTest("matplotlib is not installed")
+        if dp.tk is None:
+            self.skipTest("tkinter is not available")
+        saved = (dp.Figure, dp.FigureCanvasTkAgg, dp.MATPLOTLIB_AVAILABLE)
+
+        def restore():
+            dp.Figure, dp.FigureCanvasTkAgg, dp.MATPLOTLIB_AVAILABLE = saved
+        self.addCleanup(restore)
+        dp.MATPLOTLIB_AVAILABLE = None
+        with patch.object(chart_fonts, "register_chart_fonts",
+                          return_value=True) as register:
+            self.assertTrue(dp._load_matplotlib())
+            register.assert_called_once_with()
 
 
 if __name__ == "__main__":

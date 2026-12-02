@@ -41,9 +41,14 @@ def _load_matplotlib():
         else:
             Figure, FigureCanvasTkAgg = figure_class, canvas_class
             MATPLOTLIB_AVAILABLE = True
+            # The chart's Barlow Condensed registration lives in the
+            # Tk-free chart-fonts module (issue #267); the panel only
+            # calls it here, on first matplotlib use.
+            library_chart_fonts.register_chart_fonts()
     return MATPLOTLIB_AVAILABLE
 
 from itgmania_library import theme
+from itgmania_library import library_chart_fonts
 from itgmania_library.library_distribution import (
     aggregate_bpm_distribution,
     aggregate_difficulty_distribution,
