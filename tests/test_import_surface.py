@@ -114,7 +114,9 @@ class ImportSurfaceTests(unittest.TestCase):
 
     def test_library_fonts_names_resolve(self):
         # Proposal 0017: the per-process loader for the bundled fonts.
-        self._assert_resolve(("FontLoadResult", "load_fonts"), module=library_fonts)
+        self._assert_resolve(
+            ("FontLoadResult", "barlow_font_files", "load_fonts"),
+            module=library_fonts)
 
     def test_course_names_resolve(self):
         # Re-pointed to library_course.py at Step 4.

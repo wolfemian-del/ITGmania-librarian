@@ -1290,5 +1290,46 @@ class LiveDistributionWiringTests(LiveWindowCase):
             self.assertIn(panel._on_chart_click, handlers)
 
 
+class ChartFontRegistrationTests(unittest.TestCase):
+    """The chart's Barlow Condensed registration (issue #267).
+
+    The bundled files register with matplotlib's font manager on first
+    draw, and the chart family resolves to Barlow Condensed. Best
+    effort: a missing file leaves the chart on DejaVu Sans.
+    """
+
+    def _matplotlib_or_skip(self):
+        if importlib.util.find_spec("matplotlib") is None:
+            self.skipTest("matplotlib is not installed")
+        import matplotlib
+        from matplotlib import font_manager
+        return matplotlib, font_manager
+
+    def test_bundled_barlow_registers_and_the_family_resolves(self):
+        matplotlib, font_manager = self._matplotlib_or_skip()
+        before = matplotlib.rcParams["font.family"]
+        self.addCleanup(matplotlib.rcParams.__setitem__,
+                        "font.family", before)
+        self.assertTrue(dp._register_chart_fonts())
+        found = font_manager.findfont("Barlow Condensed",
+                                      fallback_to_default=False)
+        self.assertIn("BarlowCondensed-Regular.ttf", found)
+        # rcParams stores the family as a list, not a bare string.
+        self.assertEqual(matplotlib.rcParams["font.family"],
+                         ["Barlow Condensed"])
+
+    def test_missing_barlow_files_leave_the_chart_on_dejavu(self):
+        matplotlib, font_manager = self._matplotlib_or_skip()
+        before = matplotlib.rcParams["font.family"]
+        self.addCleanup(matplotlib.rcParams.__setitem__,
+                        "font.family", before)
+        from itgmania_library import library_fonts
+        missing = [Path("/nonexistent/BarlowCondensed-Regular.ttf")]
+        with patch.object(library_fonts, "barlow_font_files",
+                          return_value=missing):
+            self.assertFalse(dp._register_chart_fonts())
+        self.assertEqual(matplotlib.rcParams["font.family"], before)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -53,6 +53,19 @@ def _default_fonts_dir() -> Path:
     return Path(__file__).resolve().parent.parent / "fonts"
 
 
+def barlow_font_files(fonts_dir=None):
+    """The bundled Barlow Condensed file paths (Proposal 0017).
+
+    fonts_dir defaults to the fonts/ directory beside the package.
+    The distribution panel reads these to register the family with
+    matplotlib (issue #267); the Tk loader above registers them with
+    the operating system instead, so the two paths stay separate.
+    """
+    directory = (Path(fonts_dir) if fonts_dir is not None
+                 else _default_fonts_dir())
+    return [directory / name for name in _BARLOW_FILES]
+
+
 def _windows_register(path: Path) -> bool:
     """Register one file with Windows for this process only."""
     add = ctypes.windll.gdi32.AddFontResourceExW
