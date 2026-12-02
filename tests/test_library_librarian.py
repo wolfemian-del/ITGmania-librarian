@@ -1416,10 +1416,15 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
                 application._pack_data = sentinel
                 application._on_library_changed(
                     self._rows(("One", "P1")), preserve_selection=False)
+                # The read runs on the worker (issue #302), so the
+                # data arrives after the load returns. The load clears
+                # the mapping first (Revision 2), so waiting for the
+                # sentinel to go would return at once — wait for the
+                # new pack to be in the data instead.
                 self.pump_until(
-                    root,
-                    lambda: application._pack_data is not sentinel)
+                    root, lambda: "P1" in application._pack_data)
                 self.assertIsNot(application._pack_data, sentinel)
+                self.assertIn("P1", application._pack_data)
                 self.assertEqual(
                     len(application._tree.tree.get_children()), 0)
         finally:
@@ -1435,19 +1440,30 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as directory:
                 application = self._make_app(root, directory)
+                application._filter.set_rows(self._rows(("One", "P1")))
                 application.show_tree_view.set(True)
                 application._switch_view()
-                root.update()
+                # Drain the switch's read first: its result must land
+                # before the sentinel is set, so it cannot satisfy the
+                # load's assertion below (Gemini's finding 1 on #322).
+                # This class's pump_until does not assert on a timeout,
+                # so the drain is checked explicitly.
+                self.pump_until(
+                    root, lambda: application._pack_data != {})
+                self.assertNotEqual(application._pack_data, {})
                 sentinel = {"sentinel": True}
                 application._pack_data = sentinel
                 application._on_library_changed(
                     self._rows(("One", "P1")), preserve_selection=False)
                 # The read runs on the worker (issue #302), so the
-                # data arrives after the load returns.
+                # data arrives after the load returns. The load clears
+                # the mapping first (Revision 2), so waiting for the
+                # sentinel to go would return at once — wait for the
+                # new pack to be in the data instead.
                 self.pump_until(
-                    root,
-                    lambda: application._pack_data is not sentinel)
+                    root, lambda: "P1" in application._pack_data)
                 self.assertIsNot(application._pack_data, sentinel)
+                self.assertIn("P1", application._pack_data)
         finally:
             root.destroy()
 
@@ -1554,10 +1570,20 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
                     self.assertEqual(len(reads), 1)
                     self.assertEqual(
                         len(application._tree.tree.get_children()), 0)
+                    # The switch's read must land, not just start:
+                    # clear the mapping first so its delayed result is
+                    # the only thing that can put the pack back.
+                    sentinel = {"sentinel": True}
+                    application._pack_data = sentinel
                     application.show_tree_view.set(True)
                     application._switch_view()
                     self.pump_until(root, lambda: len(reads) == 2)
                     self.assertEqual(len(reads), 2)
+                    self.pump_until(
+                        root,
+                        lambda: application._pack_data is not sentinel)
+                    self.assertIsNot(application._pack_data, sentinel)
+                    self.assertIn("P1", application._pack_data)
                     tree = application._tree.tree
                     series = tree.get_children()
                     self.assertEqual(len(series), 1)
@@ -2080,9 +2106,14 @@ class LiveBannerStripWidthTests(unittest.TestCase):
                 # the real read would drop the banner and the strip
                 # would show the placeholder. The return value is set
                 # before the view switch queues the read, so the
-                # worker cannot catch the mock unset.
-                snapshot = patch.object(app,
-                                        "_read_pack_data_snapshot")
+                # worker cannot catch the mock unset. The direct
+                # assignment below also makes worker delivery
+                # unobservable here — the test cannot tell whether the
+                # worker ever delivered — which is acceptable for a
+                # layout test; delivery itself is pinned by
+                # PackDataWorkerTests.
+                snapshot = patch.object(library_packs,
+                                        "read_pack_data")
                 snapshot_mock = snapshot.start()
                 self.addCleanup(snapshot.stop)
                 snapshot_mock.return_value = pack_data
@@ -3894,11 +3925,8 @@ class RefreshPackDataTests(unittest.TestCase):
                     return_value=(install_songs,
                                   Path(tmp) / "install")) as finder, \
                     patch.object(app, "song_roots",
-                                 return_value=[]) as roots, \
-                    patch.object(library_packs, "read_pack_data",
-                                 return_value={}):
-                app._read_pack_data_snapshot(
-                    {"P"}, cache_dir, str(install_songs))
+                                 return_value=[]) as roots:
+                app._pack_data_roots(cache_dir, str(install_songs))
             finder.assert_called_once_with(str(install_songs))
             roots.assert_called_once_with(
                 Path(cache_dir), install_root=Path(tmp) / "install",
@@ -3915,11 +3943,8 @@ class RefreshPackDataTests(unittest.TestCase):
                     app, "find_install_songs_dir",
                     return_value=(bare_songs, None)) as finder, \
                     patch.object(app, "song_roots",
-                                 return_value=[]) as roots, \
-                    patch.object(library_packs, "read_pack_data",
-                                 return_value={}):
-                app._read_pack_data_snapshot(
-                    {"P"}, cache_dir, str(bare_songs))
+                                 return_value=[]) as roots:
+                app._pack_data_roots(cache_dir, str(bare_songs))
             finder.assert_called_once_with(str(bare_songs))
             roots.assert_called_once_with(
                 Path(cache_dir), install_root=None,
@@ -3932,7 +3957,7 @@ class PackDataWorkerTests(unittest.TestCase):
 
     def _bare_instance(self, rows, tree_active=True):
         instance = object.__new__(app.LibraryApp)
-        instance._filter = Mock()
+        instance._filter = MagicMock()
         instance._filter.library_rows.return_value = rows
         instance.cache_var = Mock()
         instance.cache_var.get.return_value = ""
@@ -3943,6 +3968,13 @@ class PackDataWorkerTests(unittest.TestCase):
         instance.show_tree_view.get.return_value = tree_active
         return instance
 
+    def _wait_for_result(self, instance, timeout=5):
+        deadline = time.monotonic() + timeout
+        while instance._pack_data_results.empty():
+            if time.monotonic() > deadline:
+                self.fail("the worker never delivered the result")
+            time.sleep(0.01)
+
     def test_a_slow_read_does_not_block_the_ui_thread(self):
         # The request returns at once; the result is applied when the
         # worker finishes, and the tree refreshes then.
@@ -3950,30 +3982,35 @@ class PackDataWorkerTests(unittest.TestCase):
         started = threading.Event()
         release = threading.Event()
 
-        def slow_read(pack_names, cache_dir, install_songs_dir):
+        def slow_read(pack_names, roots):
             started.set()
             release.wait(timeout=10)
             return {"P": "data"}
 
-        with patch.object(app, "_read_pack_data_snapshot",
+        with patch.object(library_packs, "read_pack_data",
                           side_effect=slow_read):
-            instance._refresh_pack_data()
-            # The request returned while the read is still running.
-            self.assertTrue(started.wait(timeout=5))
-            self.assertFalse(hasattr(instance, "_pack_data"))
-            release.set()
-            deadline = time.monotonic() + 5
-            while instance._pack_data_results.empty():
-                if time.monotonic() > deadline:
-                    self.fail("the worker never delivered the result")
-                time.sleep(0.01)
+            try:
+                before = time.monotonic()
+                instance._refresh_pack_data()
+                elapsed = time.monotonic() - before
+                # The request returned at once, while the read is still
+                # blocked: a regression that waits for the worker would
+                # take the read's whole 10 seconds instead.
+                self.assertLess(elapsed, 1)
+                self.assertTrue(started.wait(timeout=5))
+                self.assertFalse(release.is_set())
+                self.assertFalse(hasattr(instance, "_pack_data"))
+            finally:
+                release.set()
+            self._wait_for_result(instance)
             instance._poll_pack_data()
         self.assertEqual(instance._pack_data, {"P": "data"})
         instance._tree.refresh_tree.assert_called_once()
 
-    def test_a_superseded_read_is_discarded(self):
-        # A result for an older generation — a load or view switch has
-        # since asked for a newer read — must not overwrite newer data.
+    def test_apply_discards_a_stale_generation(self):
+        # The focused guard: a result for an older generation — a load
+        # or view switch has since asked for a newer read — must not
+        # overwrite newer data.
         instance = self._bare_instance([{"Pack": "P", "Title": "One"}])
         instance._pack_data_generation = 2
         instance._pack_data = {"P": "old"}
@@ -3984,22 +4021,125 @@ class PackDataWorkerTests(unittest.TestCase):
         self.assertEqual(instance._pack_data, {"P": "new"})
         instance._tree.refresh_tree.assert_called_once()
 
-    def test_a_failed_read_leaves_the_tree_as_it_is(self):
-        # A read that raises must not end the worker or clear the data
-        # the tree already shows.
+    def test_a_superseded_read_is_discarded(self):
+        # The full scenario (ChatGPT-6's finding 3 and Gemini's
+        # finding 2 on #322): block request 1, queue request 2 while
+        # it is in flight, then release request 1 — its result must
+        # never land, and request 2's data is what the tree gets.
         instance = self._bare_instance([{"Pack": "P", "Title": "One"}])
         instance._pack_data = {"P": "old"}
-        with patch.object(app, "_read_pack_data_snapshot",
-                          side_effect=OSError("disk gone")):
-            instance._refresh_pack_data()
+        first_started = threading.Event()
+        release_first = threading.Event()
+        calls = []
+
+        def snapshot(pack_names, roots):
+            calls.append(1)
+            if len(calls) == 1:
+                first_started.set()
+                release_first.wait(timeout=10)
+                return {"P": "stale"}
+            return {"P": "new"}
+
+        with patch.object(library_packs, "read_pack_data",
+                          side_effect=snapshot):
+            try:
+                instance._refresh_pack_data()  # generation 1
+                self.assertTrue(first_started.wait(timeout=5))
+                instance._refresh_pack_data()  # generation 2
+            finally:
+                release_first.set()
             deadline = time.monotonic() + 5
-            while instance._pack_data_results.empty():
+            while instance._pack_data != {"P": "new"}:
+                instance._poll_pack_data()
                 if time.monotonic() > deadline:
-                    self.fail("the worker never delivered the result")
+                    self.fail("the second read never applied")
                 time.sleep(0.01)
+        self.assertEqual(instance._pack_data, {"P": "new"})
+        # The stale result never refreshed the tree — only the current
+        # one did.
+        instance._tree.refresh_tree.assert_called_once()
+
+    def test_a_failed_read_leaves_the_tree_as_it_is(self):
+        # A read that raises must not end the worker or clear the data
+        # the tree already shows — and the next read still applies.
+        instance = self._bare_instance([{"Pack": "P", "Title": "One"}])
+        instance._pack_data = {"P": "old"}
+        calls = []
+
+        def snapshot(pack_names, roots):
+            calls.append(1)
+            if len(calls) == 1:
+                raise OSError("disk gone")
+            return {"P": "new"}
+
+        with patch.object(library_packs, "read_pack_data",
+                          side_effect=snapshot):
+            instance._refresh_pack_data()  # generation 1, fails
+            self._wait_for_result(instance)
             instance._poll_pack_data()
-        self.assertEqual(instance._pack_data, {"P": "old"})
-        instance._tree.refresh_tree.assert_not_called()
+            self.assertEqual(instance._pack_data, {"P": "old"})
+            instance._tree.refresh_tree.assert_not_called()
+            # The worker survived: a second read applies.
+            instance._refresh_pack_data()  # generation 2, succeeds
+            deadline = time.monotonic() + 5
+            while instance._pack_data != {"P": "new"}:
+                instance._poll_pack_data()
+                if time.monotonic() > deadline:
+                    self.fail("the worker never delivered the second result")
+                time.sleep(0.01)
+        self.assertEqual(instance._pack_data, {"P": "new"})
+        instance._tree.refresh_tree.assert_called_once()
+
+    def test_a_load_clears_the_old_pack_data_until_the_new_read_lands(self):
+        # ChatGPT-6's finding 1 on #322: a new load must not show the
+        # previous library's series and banners while the new read is
+        # in flight — the tree shows placeholders instead.
+        instance = self._bare_instance([{"Pack": "P", "Title": "Two"}])
+        instance._table = Mock()
+        instance.course_builder = None
+        instance._pack_data = {"P": "old-library"}
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_read(pack_names, roots):
+            started.set()
+            release.wait(timeout=10)
+            return {"P": "new-library"}
+
+        with patch.object(library_packs, "read_pack_data",
+                          side_effect=slow_read):
+            try:
+                instance._on_library_changed(
+                    [{"Pack": "P", "Title": "Two"}], False)
+                # The load cleared the old mapping at once, while the
+                # new read is still blocked.
+                self.assertTrue(started.wait(timeout=5))
+                self.assertEqual(instance._pack_data, {})
+            finally:
+                release.set()
+            deadline = time.monotonic() + 5
+            while instance._pack_data != {"P": "new-library"}:
+                instance._poll_pack_data()
+                if time.monotonic() > deadline:
+                    self.fail("the new read never landed")
+                time.sleep(0.01)
+        self.assertEqual(instance._pack_data, {"P": "new-library"})
+
+    def test_a_failed_load_read_leaves_placeholders_not_stale_data(self):
+        # The load cleared the old mapping; a failed read leaves
+        # placeholders, not the old library's data.
+        instance = self._bare_instance([{"Pack": "P", "Title": "Two"}])
+        instance._table = Mock()
+        instance.course_builder = None
+        instance._pack_data = {"P": "old-library"}
+        with patch.object(library_packs, "read_pack_data",
+                          side_effect=OSError("disk gone")):
+            instance._on_library_changed(
+                [{"Pack": "P", "Title": "Two"}], False)
+            self.assertEqual(instance._pack_data, {})
+            self._wait_for_result(instance)
+            instance._poll_pack_data()
+            self.assertEqual(instance._pack_data, {})
 
     def test_a_load_in_flat_mode_still_reads_pack_data(self):
         # Proposal 0025, D8: the read is unconditional once it runs on
@@ -4012,6 +4152,7 @@ class PackDataWorkerTests(unittest.TestCase):
                           "_refresh_pack_data") as refresh:
             instance._on_library_changed([{"Pack": "P"}], False)
         refresh.assert_called_once()
+
 
 class PlayPreviewShellTests(unittest.TestCase):
     """The shell's play/stop callbacks (proposal 0011, stage 4): the

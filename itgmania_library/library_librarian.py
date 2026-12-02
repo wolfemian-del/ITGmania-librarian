@@ -99,25 +99,22 @@ from itgmania_library.library_stores import (
 )
 
 
-def _read_pack_data_snapshot(pack_names, cache_dir, install_songs_dir):
-    """The pack → PackInfo mapping for a load, read fresh from disk.
+def _pack_data_roots(cache_dir, install_songs_dir):
+    """The ordered song roots for a pack-data read.
 
-    A small Tk-free data function (Proposal 0025, D8): given the set
-    of Pack values, the cache dir, and the saved install Songs folder,
-    it finds the install root, builds the song roots, and reads each
-    pack's Pack.ini. It runs on the pack-data worker thread, never on
-    the UI thread, so a slow Songs folder cannot freeze the window.
-    Pack.ini is read fresh each time, matching how the game only reads
-    it at load/reload.
+    A small composition (Proposal 0025, D8; Proposal 0026, D1): the
+    cache dir gives the user-data root, and the saved install Songs
+    folder gives the install root. It runs on the UI thread, because
+    it needs the settings values, but it only does a handful of path
+    checks and two small INI reads — the slow part, reading each
+    pack's Pack.ini, stays on the worker in `library_packs`.
     """
     cache_path = (Path(cache_dir) if cache_dir
                   else first_existing_directory(cache_dir_candidates()))
     songs_dir, install_root = find_install_songs_dir(
         (install_songs_dir or "").strip() or None)
-    return library_packs.read_pack_data(
-        pack_names,
-        song_roots(cache_path, install_root=install_root,
-                   install_songs_dir=songs_dir))
+    return song_roots(cache_path, install_root=install_root,
+                      install_songs_dir=songs_dir)
 
 
 class LibraryApp:
@@ -1096,9 +1093,13 @@ class LibraryApp:
         install_var = getattr(self, "install_songs_var", None)
         install_songs_dir = (install_var.get()
                              if install_var is not None else "")
+        # The roots are built here, on the UI thread, and passed in:
+        # the worker only does the slow Pack.ini read. (The layer
+        # guard forbids the data modules importing each other, so the
+        # composition cannot live in library_packs.)
         self._pack_data_queue.put((
-            self._pack_data_generation, pack_names, cache_dir,
-            install_songs_dir))
+            self._pack_data_generation, pack_names,
+            _pack_data_roots(cache_dir, install_songs_dir)))
 
     def _ensure_pack_data_worker(self):
         """Start the pack-data worker (Proposal 0025, D8), once.
@@ -1141,10 +1142,9 @@ class LibraryApp:
                     request = self._pack_data_queue.get_nowait()
                 except queue.Empty:
                     break
-            generation, pack_names, cache_dir, install_songs_dir = request
+            generation, pack_names, roots = request
             try:
-                pack_data = _read_pack_data_snapshot(
-                    pack_names, cache_dir, install_songs_dir)
+                pack_data = library_packs.read_pack_data(pack_names, roots)
             except Exception:
                 pack_data = None
             self._pack_data_results.put((generation, pack_data))
@@ -1353,9 +1353,13 @@ class LibraryApp:
             # A load may have changed the packs, so the Pack.ini data
             # is re-read (Proposal 0025, D8): the read runs on the
             # worker thread, so it is unconditional now — in flat mode
-            # it no longer blocks the load for data nothing shows, and
-            # the tree's refresh on the batch exit sees the packs it
-            # already knows until the new data arrives.
+            # it no longer blocks the load for data nothing shows. The
+            # old mapping is cleared first, so the tree's refresh on
+            # the batch exit shows placeholders, not the previous
+            # library's series and banners, until the new data arrives
+            # — and a failed read leaves placeholders, not stale data
+            # (ChatGPT-6's finding 1 on #322).
+            self._pack_data = {}
             self._refresh_pack_data()
         if self.course_builder is not None:
             # A fresh library may no longer match a course queue built from the old
