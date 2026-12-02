@@ -1,6 +1,6 @@
 """The import-surface pin (Proposal 0010, Step 1).
 
-Every name the app consumes from the eleven modules, grouped by the
+Every name the app consumes from the twelve modules, grouped by the
 module it lives in. The pin was built during the split so no move could
 silently drop a name: if a name stops resolving from its home module,
 this fails before the suite ever reaches the behaviour tests. With
@@ -26,6 +26,7 @@ from itgmania_library import library_geometry
 from itgmania_library import library_dialog_query
 from itgmania_library import library_distribution
 from itgmania_library import library_fonts
+from itgmania_library import library_media
 from itgmania_library import library_search
 from itgmania_library import library_sources
 from itgmania_library import library_stores
@@ -176,3 +177,25 @@ class ImportSurfaceTests(unittest.TestCase):
             "chart_click_decision",
             "distribution_summary_stats",
         ), module=library_distribution)
+
+    def test_media_names_resolve(self):
+        # Proposal 0011, stage 2: the song page's media helpers. The
+        # issue lists eleven names; `find_install_songs_dir` and
+        # `install_songs_dir_for_exe` joined `__all__` later (Proposal
+        # 0025 D6, Proposal 0026) and are consumed by the app too, so
+        # the pin covers all thirteen.
+        self._assert_resolve((
+            "AUDIO_EXTENSIONS",
+            "IMAGE_EXTENSIONS",
+            "SongMedia",
+            "SongPreviewPlayer",
+            "build_song_media",
+            "charts_for_song",
+            "find_install_songs_dir",
+            "install_songs_dir_for_exe",
+            "normalize_sample_window",
+            "open_song_folder",
+            "player_available",
+            "resolve_media_file",
+            "song_roots",
+        ), module=library_media)
