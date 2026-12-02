@@ -966,6 +966,20 @@ class LibraryLoader:
         refreshed_at = ""
         with self._snapshot_lock:
             if self._load_is_stale(generation):
+                # A Load superseded this sync: the sync is over, but the
+                # flag is only cleared where a sync result is delivered,
+                # so queue the delivery and let the stale branch of
+                # _scores_synced clear it. Returning silently here used
+                # to leave _sync_in_flight set, so every later sync was
+                # refused until the app restarted (issue #279). The merge
+                # already rewrote the rows in place, and the stale branch
+                # refreshes the table from the current rows, so the
+                # payload is ignored there; no snapshot is written.
+                self._load_results.put(("scores_synced", (rows, changed, changed_keys), {
+                    "refreshed_at": "",
+                    "cache_error": "",
+                    "generation": generation,
+                }))
                 return
             try:
                 current_mtime = Path(stats_file).stat().st_mtime
