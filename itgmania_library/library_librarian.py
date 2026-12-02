@@ -1205,8 +1205,8 @@ class LibraryApp:
 
         The view switch (Proposal 0025, D1): the flat table's frame
         and the tree's frame trade places in the content area, the
-        active view refreshes, and the choice is saved. The flat
-        table does not refresh while hidden — its subscribed refresh
+        active view refreshes, the keyboard focus moves to the shown
+        view, and the choice is saved. The flat table does not refresh
         is gated on the view — and resumes when the flat view returns.
         Build course is disabled in tree mode: a selected song does
         not import to it (a difficulty-free song has no chart to
@@ -1220,10 +1220,15 @@ class LibraryApp:
             self.tree_frame.pack(side="left", fill="both", expand=True)
             self._refresh_pack_data()
             self._tree.refresh_tree()
+            # Issue #312: the switch swapped the frames but never moved
+            # focus, so the hidden table kept it and Enter opened a
+            # song page from its focused row.
+            self._tree.tree.focus_set()
         else:
             self.tree_frame.pack_forget()
             self.table_frame.pack(side="left", fill="both", expand=True)
             self._table.refresh_table()
+            self._table.tree.focus_set()
         self._apply_view_controls()
         self._save_settings()
 

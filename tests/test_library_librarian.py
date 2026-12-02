@@ -1493,6 +1493,38 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
         finally:
             root.destroy()
 
+    def test_switching_views_moves_the_keyboard_focus_to_the_shown_view(self):
+        # Issue #312: _switch_view swapped the frames but never moved
+        # focus, so after switching to the tree the flat table — now
+        # hidden — still had focus, and Enter opened a song page from
+        # its focused row.
+        if app.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError:
+            self.skipTest("No display available for Tk")
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                application = self._make_app(root, directory)
+                root.update()
+                application._table.tree.focus_set()
+                root.update()
+                self.assertIs(root.focus_get(),
+                              application._table.tree)
+                application.show_tree_view.set(True)
+                application._switch_view()
+                root.update()
+                self.assertIs(root.focus_get(),
+                              application._tree.tree)
+                application.show_tree_view.set(False)
+                application._switch_view()
+                root.update()
+                self.assertIs(root.focus_get(),
+                              application._table.tree)
+        finally:
+            root.destroy()
+
     def test_the_tree_is_wired_to_the_filter_and_the_panel(self):
         if app.tk is None:
             self.skipTest("Tkinter is not installed")
