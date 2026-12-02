@@ -691,6 +691,110 @@ class TreeExpandedStateTests(unittest.TestCase):
         self.assertEqual(tree.strip.title, "Alpha")
         self.assertEqual(tree.strip.folder, "Alpha")
 
+    def test_expansion_and_focus_return_to_the_same_series_run(self):
+        # Revision 2 (ChatGPT-6's Request changes, Greptile P1):
+        # case-variant series interleave by SortTitle, giving two
+        # parent rows with the same series string — the restore
+        # must tell the runs apart, not open the last one when
+        # the first was open.
+        rows = [row("APack1", "Song 1"), row("aPack2", "Song 2"),
+                row("APack3", "Song 3")]
+        tree, fake, _ = self._make(rows, {
+            "APack1": info("APack1", series="A", sort_title="m"),
+            "aPack2": info("aPack2", series="a", sort_title="n"),
+            "APack3": info("APack3", series="A", sort_title="o")})
+        first, middle, last = fake.get_children("")
+        self.assertEqual(
+            [fake.item(s, "text") for s in (first, middle, last)],
+            ["A", "a", "A"])
+        fake.item(first, open=True)
+        fake.focus(first)
+        tree.refresh_tree()
+        first, middle, last = fake.get_children("")
+        self.assertTrue(fake.item(first, "open"))
+        self.assertFalse(fake.item(middle, "open"))
+        self.assertFalse(fake.item(last, "open"))
+        self.assertEqual(fake.focus(), first)
+
+    def test_the_open_state_follows_the_run_number_when_an_earlier_run_goes(self):
+        # Revision 2: the run identity is the series string plus
+        # the run number among the runs of that string, so when
+        # the first "A" run disappears the surviving "A" run
+        # takes its number — and its open state.
+        rows = [row("APack1", "Song 1"), row("aPack2", "Song 2"),
+                row("APack3", "Song 3")]
+        tree, fake, filt = self._make(rows, {
+            "APack1": info("APack1", series="A", sort_title="m"),
+            "aPack2": info("aPack2", series="a", sort_title="n"),
+            "APack3": info("APack3", series="A", sort_title="o")})
+        first, _, _ = fake.get_children("")
+        fake.item(first, open=True)
+        filt.set_rows([row("aPack2", "Song 2"),
+                       row("APack3", "Song 3")])
+        tree.refresh_tree()
+        first, last = fake.get_children("")
+        self.assertEqual(fake.item(first, "text"), "a")
+        self.assertTrue(fake.item(last, "open"))
+
+    def test_a_multi_selection_survives_a_rebuild(self):
+        # Revision 2 (Gemini's test-adequacy gap): the selection
+        # tests only ever selected one row.
+        tree, fake, _ = self._two_pack_tree()
+        _, pack, song = self._rows(fake)
+        other = fake.get_children(pack)[1]
+        fake.selection_set(song, other)
+        tree.refresh_tree()
+        _, pack, song = self._rows(fake)
+        other = fake.get_children(pack)[1]
+        self.assertEqual(set(fake.selection()), {song, other})
+
+    def test_a_multi_selection_drops_only_the_filtered_out_row(self):
+        # Revision 2 (Gemini's test-adequacy gap): a partial
+        # filter drops one selected row and keeps the other.
+        tree, fake, filt = self._two_pack_tree()
+        _, pack, song = self._rows(fake)
+        other = fake.get_children(pack)[1]
+        fake.selection_set(song, other)
+        filt.set_rows([row("Alpha", "Song A")])
+        tree.refresh_tree()
+        _, _, song = self._rows(fake)
+        self.assertEqual(fake.selection(), (song,))
+
+    def test_an_open_pack_under_a_closed_series_survives_a_rebuild(self):
+        # Revision 2 (Gemini's test-adequacy gap): the snapshot
+        # walks a series' children even when the series is closed,
+        # so the pack's open bit must survive while the series
+        # stays closed.
+        tree, fake, _ = self._two_pack_tree()
+        series, pack, _ = self._rows(fake)
+        fake.item(pack, open=True)
+        tree.refresh_tree()
+        series, pack, _ = self._rows(fake)
+        self.assertFalse(fake.item(series, "open"))
+        self.assertTrue(fake.item(pack, "open"))
+
+    def test_a_rebuild_with_no_rows_drops_the_state(self):
+        # Revision 2 (Gemini's test-adequacy gap): the early return
+        # for an empty tree skips the restore, and the snapshot is
+        # local to that rebuild — the state must not come back
+        # when the rows return.
+        tree, fake, filt = self._two_pack_tree()
+        series, pack, song = self._rows(fake)
+        fake.item(series, open=True)
+        fake.item(pack, open=True)
+        fake.focus(song)
+        filt.set_rows([])
+        tree.refresh_tree()
+        self.assertEqual(fake.get_children(""), [])
+        self.assertEqual(fake.focus(), "")
+        self.assertEqual(fake.selection(), ())
+        filt.set_rows([row("Alpha", "Song A"), row("Alpha", "Song B"),
+                       row("Beta", "Song C")])
+        tree.refresh_tree()
+        series, pack, _ = self._rows(fake)
+        self.assertFalse(fake.item(series, "open"))
+        self.assertFalse(fake.item(pack, "open"))
+
 def write_image(path, size=(100, 50), fmt="PNG", color=(200, 30, 30)):
     """Write a solid-colour image in the given format."""
     from PIL import Image

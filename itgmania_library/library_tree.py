@@ -436,7 +436,17 @@ class LibraryTree:
         songs_by_pack = {}
         for entry in entries:
             songs_by_pack.setdefault(entry.pack, []).append(entry)
+        # A series is identified by its string plus its run number
+        # among the runs of that string (issue #301, Revision 2):
+        # case-variant series can interleave by SortTitle, giving
+        # repeated parent rows with the same series string, and the
+        # run number tells them apart while surviving a change in
+        # the run's membership. If a whole earlier run disappears,
+        # a later run takes its number and its open state.
+        run_counts = {}
         for group in groups:
+            run_index = run_counts.get(group.series, 0)
+            run_counts[group.series] = run_index + 1
             series_label = self._series_label(group.series)
             series_count = sum(
                 len(songs_by_pack.get(info.pack, ()))
@@ -444,7 +454,8 @@ class LibraryTree:
             series_id = self.tree.insert(
                 "", "end", text=series_label,
                 values=("", series_count))
-            self._item_identities[series_id] = ("series", group.series)
+            self._item_identities[series_id] = (
+                "series", group.series, run_index)
             # A real series has a series banner (explicit SeriesBanner
             # or the fallback); the "No series" and "Series unknown"
             # buckets have none, so their rows show the placeholder.
@@ -482,13 +493,20 @@ class LibraryTree:
         """The open rows, focus, and selection before a rebuild.
 
         Item ids are rebuilt with the rows, so the snapshot records
-        identities, not ids: a series by its series string, a pack
-        by its folder name, a song by its pack and song folder. A
+        identities, not ids: a series by its series string plus its
+        run number among the runs of that string, a pack by its
+        folder name, a song by its pack and song folder. A
         DisplayTitle can repeat across packs, and a song title can
         repeat within a pack, so the folder names are the exact
         form of the issue's "match by label" — the folder is the
         pack row's label in the Folder column, and the song folder
         is unique per song in a pack.
+        The series needs the run number as well: case-variant
+        series can interleave by SortTitle, giving repeated parent
+        rows with the same series string, and the run number tells
+        them apart while surviving a change in the run's
+        membership. If a whole earlier run disappears, a later run
+        takes its number and its open state.
         """
         open_series = set()
         open_packs = set()
@@ -497,12 +515,12 @@ class LibraryTree:
             if identity is None:
                 continue
             if self.tree.item(series_id, "open"):
-                open_series.add(identity[1])
+                open_series.add(identity)
             for pack_id in self.tree.get_children(series_id):
                 identity = self._item_identities.get(pack_id)
                 if identity is not None and self.tree.item(pack_id,
                                                             "open"):
-                    open_packs.add(identity[1])
+                    open_packs.add(identity)
         return {
             "open_series": open_series,
             "open_packs": open_packs,
@@ -534,12 +552,12 @@ class LibraryTree:
                     identity = self._item_identities.get(song_id)
                     if identity is not None:
                         by_identity[identity] = song_id
-        for series in snapshot["open_series"]:
-            item = by_identity.get(("series", series))
+        for identity in snapshot["open_series"]:
+            item = by_identity.get(identity)
             if item is not None:
                 self.tree.item(item, open=True)
-        for pack in snapshot["open_packs"]:
-            item = by_identity.get(("pack", pack))
+        for identity in snapshot["open_packs"]:
+            item = by_identity.get(identity)
             if item is not None:
                 self.tree.item(item, open=True)
         focused = by_identity.get(snapshot["focus"])
