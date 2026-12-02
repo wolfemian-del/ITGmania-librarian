@@ -118,7 +118,8 @@ def _default_column_width(column):
     if column in ("Title", "Subtitle", "Artist", "Pack"):
         return 130
     if column in ("Type", "Difficulty", "Meter", "Time", "BPM", "Score",
-                  "Grade", "Best %", "Plays", "Jumps", "Holds", "Rolls",
+                  "Grade", "Best %", "Machine Grade", "Machine Best %",
+                  "Plays", "Jumps", "Holds", "Rolls",
                   "Mines", "Hands", "Lifts", "W1", "W2", "W3", "W4", "W5",
                   "Miss"):
         return 76

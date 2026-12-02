@@ -67,6 +67,42 @@ def stats_index(stats_file: Path) -> dict[tuple, dict]:
     return result
 
 
+def machine_stats_path(stats_file: Path) -> Path | None:
+    """The machine Stats.xml for a player Stats.xml, or None.
+
+    The machine profile lives at Save/MachineProfile/Stats.xml, next to
+    the player profiles (issue #262). Walk up from the player file to
+    the Save folder by name — not by a fixed number of levels, since the
+    profile folder may be LocalProfiles or LocalProfile — then down into
+    MachineProfile/Stats.xml. None when no Save folder is above the
+    file, so a player Stats.xml kept elsewhere simply has no machine
+    file to read.
+    """
+    for parent in Path(stats_file).parents:
+        if parent.name.casefold() == "save":
+            return parent / "MachineProfile" / "Stats.xml"
+    return None
+
+
+def machine_stats_index(stats_file: Path) -> dict[tuple, dict]:
+    """The machine profile's scores index, or {} when there is none.
+
+    A missing machine file (a fresh install, or a Stats.xml that has
+    never recorded a play) reads as no machine scores, not an error —
+    the same as a player profile with no scores (issue #262). A file
+    that cannot be read or parsed is treated the same way: the machine
+    scores are secondary data, and a bad machine file must not fail a
+    load whose player scores are fine.
+    """
+    machine_file = machine_stats_path(stats_file)
+    if machine_file is None:
+        return {}
+    try:
+        return stats_index(machine_file)
+    except (OSError, ET.ParseError):
+        return {}
+
+
 def edit_fallback_index(scores: dict) -> dict[tuple, list[dict]]:
     """Group the scores dict's entries by their 3-tuple base key, once.
 
@@ -160,6 +196,23 @@ def _apply_score_fields(row: dict, score: dict) -> None:
     row["Max combo"] = number(score.get("MaxCombo")) if score else ""
 
 
+def _apply_machine_score_fields(row: dict, score: dict) -> None:
+    """Rewrite a row's machine score fields from one machine Stats.xml entry.
+
+    Only the machine Best % and Grade (issue #262): the raw machine
+    Score is dance-points-based and only comparable within one chart,
+    so it is not a column. A missing entry blanks them, the way
+    _apply_score_fields blanks the player fields for an unscored chart.
+    """
+    percent = number(score.get("PercentDP")) * 100
+    row["Machine Grade"] = GRADE_NAMES.get(score.get("Grade", ""), score.get("Grade", ""))
+    row["Machine Best %"] = round(percent, 2) if score else ""
+
+
+# The fields _apply_machine_score_fields owns, used to count changed rows.
+_MACHINE_SCORE_FIELDS = ("Machine Grade", "Machine Best %")
+
+
 # The fields _apply_score_fields owns, used to count changed rows.
 _SCORE_FIELDS = ("Score", "Grade", "Best %", "Plays", "Last played",
                  *TAP_FIELDS, "Max combo")
@@ -213,8 +266,10 @@ def any_scores_match(rows: list[dict], scores: dict, edit_index: dict | None = N
     return any("PercentDP" in _score_for_row(scores, row, edit_index) for row in rows)
 
 
-def merge_scores(rows: list[dict], scores: dict, edit_index: dict | None = None
-               ) -> tuple[int, set[tuple[str, str, str, str]]]:
+def merge_scores(rows: list[dict], scores: dict, edit_index: dict | None = None,
+                 machine_scores: dict | None = None,
+                 machine_edit_index: dict | None = None
+                 ) -> tuple[int, set[tuple[str, str, str, str]]]:
     """Re-derive the score fields of already-parsed rows, in place.
 
     The score key is re-derived from each row: the base key
@@ -239,16 +294,61 @@ def merge_scores(rows: list[dict], scores: dict, edit_index: dict | None = None
     for a row that somehow lacks the field. `edit_index` is the
     once-per-run index edit_fallback_index built from `scores`; a
     caller without one gets a fresh index for this call (issue #203).
+
+    `machine_scores` is the machine Stats.xml index (issue #262): when
+    given, each row's machine Best % and Grade are re-derived in the
+    same pass, and a row counts as changed when its player or its
+    machine fields changed (never twice — one row is one chart
+    updated, however many of its scores moved). `machine_edit_index`
+    is the once-per-run index built from `machine_scores` the same way.
     """
     if edit_index is None:
         edit_index = edit_fallback_index(scores)
+    if machine_scores is not None and machine_edit_index is None:
+        machine_edit_index = edit_fallback_index(machine_scores)
     changed = 0
     changed_keys = set()
     for row in rows:
         before = tuple(row.get(field) for field in _SCORE_FIELDS)
+        machine_before = tuple(row.get(field) for field in _MACHINE_SCORE_FIELDS)
         score = _score_for_row(scores, row, edit_index)
         _apply_score_fields(row, score)
-        if tuple(row.get(field) for field in _SCORE_FIELDS) != before:
+        if machine_scores is not None:
+            machine_score = _score_for_row(machine_scores, row, machine_edit_index)
+            _apply_machine_score_fields(row, machine_score)
+        if (tuple(row.get(field) for field in _SCORE_FIELDS) != before
+                or tuple(row.get(field) for field in _MACHINE_SCORE_FIELDS) != machine_before):
+            changed += 1
+            changed_keys.add((row.get("Course path", ""),
+                              row.get("Type", ""),
+                              row.get("Difficulty", ""),
+                              row.get("Chart", "")))
+    return changed, changed_keys
+
+
+def merge_machine_scores(rows: list[dict], machine_scores: dict,
+                         machine_edit_index: dict | None = None
+                         ) -> tuple[int, set[tuple[str, str, str, str]]]:
+    """Re-derive the machine score fields of already-parsed rows, in place.
+
+    The machine counterpart of merge_scores (issue #262): the same join
+    (_score_for_row over the machine index), writing only the machine
+    fields. Returns (changed, changed_keys) in the same shape, so the
+    table's diff can rebuild the machine columns for the rows that
+    changed. Rows are never added or removed. `machine_edit_index` is
+    the once-per-run index edit_fallback_index built from
+    `machine_scores`; a caller without one gets a fresh index for this
+    call (issue #203).
+    """
+    if machine_edit_index is None:
+        machine_edit_index = edit_fallback_index(machine_scores)
+    changed = 0
+    changed_keys = set()
+    for row in rows:
+        before = tuple(row.get(field) for field in _MACHINE_SCORE_FIELDS)
+        score = _score_for_row(machine_scores, row, machine_edit_index)
+        _apply_machine_score_fields(row, score)
+        if tuple(row.get(field) for field in _MACHINE_SCORE_FIELDS) != before:
             changed += 1
             changed_keys.add((row.get("Course path", ""),
                               row.get("Type", ""),
@@ -258,17 +358,26 @@ def merge_scores(rows: list[dict], scores: dict, edit_index: dict | None = None
 
 
 def parse_cache_file(path: Path, scores: dict,
-                     edit_index: dict | None = None) -> tuple[list[dict], int]:
+                     edit_index: dict | None = None,
+                     machine_scores: dict | None = None,
+                     machine_edit_index: dict | None = None
+                     ) -> tuple[list[dict], int]:
     """Parse a cache file into chart rows, and count skipped chart blocks.
 
     Returns (rows, skipped_blocks): skipped_blocks counts chart blocks
     dropped for missing #STEPSTYPE/#DIFFICULTY metadata (issue #18).
     `edit_index` is the once-per-run index edit_fallback_index built
     from `scores`; a caller without one gets a fresh index for this
-    file (issue #203).
+    file (issue #203). `machine_scores` is the machine Stats.xml index
+    (issue #262): when given, each row also carries its machine Best %
+    and Grade; when None, the machine fields are blank. A caller that
+    passes it should also pass `machine_edit_index`, built the same
+    way from `machine_scores`.
     """
     if edit_index is None:
         edit_index = edit_fallback_index(scores)
+    if machine_scores is not None and machine_edit_index is None:
+        machine_edit_index = edit_fallback_index(machine_scores)
     # Cache files are UTF-8 Simfile text; split away the song metadata before chart parsing.
     text = path.read_text(encoding="utf-8-sig", errors="replace")
     chunks = re.split(r"(?m)^#NOTEDATA:;\s*\r?\n", text)
@@ -317,6 +426,10 @@ def parse_cache_file(path: Path, scores: dict,
         score_description = tags.get("DESCRIPTION", "").strip() or tags.get("CHARTNAME", "").strip()
         base_key = (song_dir.casefold(), chart_type.casefold(), difficulty.casefold())
         score = _score_for_chart(scores, base_key, difficulty, score_description, edit_index)
+        machine_score = {}
+        if machine_scores is not None:
+            machine_score = _score_for_chart(
+                machine_scores, base_key, difficulty, score_description, machine_edit_index)
         row = {
             "Title": song_tags.get("TITLE", path.stem),
             "Subtitle": song_tags.get("SUBTITLE", ""), "Artist": song_tags.get("ARTIST", ""),
@@ -356,6 +469,7 @@ def parse_cache_file(path: Path, scores: dict,
                for i, name in enumerate(TECH_FIELDS)},
         }
         _apply_score_fields(row, score)
+        _apply_machine_score_fields(row, machine_score)
         rows.append(row)
     return rows, skipped_blocks
 
@@ -363,22 +477,32 @@ def parse_cache_file(path: Path, scores: dict,
 # The process-pool parse (proposal 0020, §4.1): the scores travel once
 # per worker, through the pool initializer, into these module globals.
 # They are worker-process-only — the parent never reads them — and are
-# set exactly once per worker, before any task runs.
+# set exactly once per worker, before any task runs. The machine scores
+# travel the same way (issue #262).
 _worker_scores = None
 _worker_edit_index = None
+_worker_machine_scores = None
+_worker_machine_edit_index = None
 
 
-def _init_pool_worker(scores):
+def _init_pool_worker(scores, machine_scores=None):
     """Pool initializer (proposal 0020, D2): hand one worker its scores.
 
     Runs once per worker process when the pool starts, so the scores
     dict is pickled once per worker instead of once per file. The Edit
     fallback index is built here too, once per worker, for the same
-    reason it is built once per scan on the parent.
+    reason it is built once per scan on the parent. The machine scores
+    (issue #262) travel the same way; None means no machine scores,
+    and the parse blanks the machine fields.
     """
     global _worker_scores, _worker_edit_index
+    global _worker_machine_scores, _worker_machine_edit_index
     _worker_scores = scores
     _worker_edit_index = edit_fallback_index(scores)
+    _worker_machine_scores = machine_scores
+    _worker_machine_edit_index = (
+        edit_fallback_index(machine_scores)
+        if machine_scores is not None else None)
 
 
 class PoolParseError(Exception):
@@ -408,7 +532,9 @@ def parse_cache_file_task(index, path):
         raise RuntimeError("pool worker was not initialised with scores")
     try:
         rows, blocks = parse_cache_file(Path(path), _worker_scores,
-                                        _worker_edit_index)
+                                        _worker_edit_index,
+                                        _worker_machine_scores,
+                                        _worker_machine_edit_index)
     except Exception as exc:
         # A parse failure is a fact about this file; wrap it so the
         # parent can tell it apart from a future that failed for an
@@ -512,6 +638,9 @@ __all__ = [
     "first_existing_directory",
     "invalid_paths_note",
     "looks_like_song_tree",
+    "machine_stats_index",
+    "machine_stats_path",
+    "merge_machine_scores",
     "merge_scores",
     "parse_cache_file",
     "parse_cache_file_task",

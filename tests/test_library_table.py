@@ -16,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from itgmania_library.library_constants import HEADERS, TAP_FIELDS
+from itgmania_library.library_constants import HEADERS, NUMERIC_COLUMNS, TAP_FIELDS
 from itgmania_library.library_geometry import scale_pixels
 from itgmania_library.library_sources import merge_scores
 from itgmania_library.library_stores import SettingsStore
@@ -457,8 +457,10 @@ class ColumnGroupTests(unittest.TestCase):
         self.assertEqual(sorted(grouped), sorted(app.HEADERS))
 
     def test_groups_are_listed_in_menu_order(self):
-        self.assertEqual(list(app.COLUMN_GROUPS),
-                         ["Song & chart", "Score", "Tap judgments", "Chart counts", "Tech counts"])
+        self.assertEqual(
+            list(app.COLUMN_GROUPS),
+            ["Song & chart", "Score", "Machine score", "Tap judgments",
+             "Chart counts", "Tech counts"])
 
     def test_default_columns_are_song_and_chart_plus_score(self):
         # Issue #49: Subtitle is the one exception — in "Song & chart" but
@@ -468,6 +470,20 @@ class ColumnGroupTests(unittest.TestCase):
         self.assertNotIn("Subtitle", app.DEFAULT_VISIBLE_COLUMNS)
         self.assertIn("Subtitle", app.COLUMN_GROUPS["Song & chart"])
         self.assertTrue({"Title", "Artist", "Pack"} <= set(app.DEFAULT_VISIBLE_COLUMNS))
+
+    def test_machine_columns_are_in_their_own_group_and_hidden_by_default(self):
+        # Issue #262: the machine's Best % and Grade are columns in a
+        # "Machine score" group that starts hidden, opt-in via
+        # View -> Columns. The Best % is numeric (it sorts by value);
+        # the Grade is a star string, like the player's Grade.
+        self.assertIn("Machine Grade", app.HEADERS)
+        self.assertIn("Machine Best %", app.HEADERS)
+        self.assertEqual(app.COLUMN_GROUPS["Machine score"],
+                         ("Machine Grade", "Machine Best %"))
+        self.assertNotIn("Machine Grade", app.DEFAULT_VISIBLE_COLUMNS)
+        self.assertNotIn("Machine Best %", app.DEFAULT_VISIBLE_COLUMNS)
+        self.assertIn("Machine Best %", NUMERIC_COLUMNS)
+        self.assertNotIn("Machine Grade", NUMERIC_COLUMNS)
 
     def test_group_check_is_on_only_when_the_whole_group_is_shown(self):
         table = self.make_table(app.DEFAULT_VISIBLE_COLUMNS)

@@ -4754,6 +4754,33 @@ class LiveSongPageDirectTests(unittest.TestCase):
                          "dance-double · Hard · Meter 10 · 150 · No score")
         self.assertEqual(labels[1]["text"], "Easy · Meter 3 · 135 · No score")
 
+    def test_chart_line_shows_the_machine_best_beside_the_player_score(self):
+        # Issue #262: the machine's Grade and Best % follow the player's
+        # score on the chart line, shown only when the machine has a
+        # best for the chart.
+        row = {"Type": "dance-single", "Difficulty": "Hard", "Meter": 10.0,
+               "BPM": "150", "Score": 985000,
+               "Machine Grade": "★★★★", "Machine Best %": 99.0}
+        self.assertEqual(
+            app.SongPage._chart_line(row),
+            "dance-single · Hard · Meter 10 · 150 · Score 985000 · Machine ★★★★ 99%")
+
+    def test_chart_line_omits_the_machine_when_it_has_no_best(self):
+        # No machine best for the chart: no machine part on the line,
+        # whether or not the player scored it.
+        scored = {"Type": "dance-single", "Difficulty": "Hard", "Meter": 10.0,
+                  "BPM": "150", "Score": 985000,
+                  "Machine Grade": "", "Machine Best %": ""}
+        self.assertEqual(
+            app.SongPage._chart_line(scored),
+            "dance-single · Hard · Meter 10 · 150 · Score 985000")
+        unscored = {"Type": "dance-single", "Difficulty": "Challenge", "Meter": 13.0,
+                    "BPM": "150-180", "Score": "",
+                    "Machine Grade": "", "Machine Best %": ""}
+        self.assertEqual(
+            app.SongPage._chart_line(unscored),
+            "dance-single · Challenge · Meter 13 · 150-180 · No score")
+
     def test_folder_button_state_follows_the_callback_and_the_folder(self):
         root = self.make_root()
         opened = Mock()
