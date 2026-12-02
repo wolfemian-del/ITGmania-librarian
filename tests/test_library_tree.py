@@ -802,13 +802,15 @@ def write_image(path, size=(100, 50), fmt="PNG", color=(200, 30, 30)):
     return Path(path)
 
 
-def make_strip(image_cache=None):
+def make_strip(image_cache=None, parent_width=None):
     """A real BannerStrip on Mock Tk objects, plus its image label Mock.
 
     The Frame and Label calls are patched to Mocks, so no display is
     needed; the strip's worker thread starts but blocks on its queue.
     The image label is the Mock the strip configures, so a test reads
-    its configure calls to see what the strip showed.
+    its configure calls to see what the strip showed. parent_width
+    is the width the parent frame reports (issue #303): None means
+    the parent reports a Mock, i.e. "not laid out yet".
     """
     from itgmania_library.library_tree import BannerStrip
     labels = []
@@ -816,11 +818,14 @@ def make_strip(image_cache=None):
         label = Mock()
         labels.append(label)
         return label
+    parent = Mock()
+    if parent_width is not None:
+        parent.winfo_width.return_value = parent_width
     with patch("itgmania_library.library_tree.tk.Frame",
                return_value=Mock()), patch(
                    "itgmania_library.library_tree.tk.Label",
                    side_effect=fake_label):
-        strip = BannerStrip(Mock(), 1.0, image_cache)
+        strip = BannerStrip(parent, 1.0, image_cache)
     return strip, labels[0]
 
 
@@ -1053,6 +1058,94 @@ class BannerStripTests(unittest.TestCase):
             widths = [c.kwargs.get("wraplength")
                       for c in label.configure.call_args_list]
             self.assertIn(256, widths)
+
+
+class BannerStripWidthTests(unittest.TestCase):
+    """The strip's width cap (issue #303): the banner is capped so
+    the tree keeps its minimum width of the frame."""
+
+    def test_the_display_box_is_full_at_a_wide_frame(self):
+        strip, _label = make_strip(parent_width=2000)
+        self.assertEqual(strip._display_box(), (700, 700))
+
+    def test_the_display_box_keeps_the_tree_minimum_at_900px(self):
+        strip, _label = make_strip(parent_width=900)
+        self.assertEqual(strip._display_box(), (400, 700))
+
+    def test_the_display_box_keeps_the_tree_minimum_with_the_panel_open(self):
+        strip, _label = make_strip(parent_width=557)
+        self.assertEqual(strip._display_box(), (57, 700))
+
+    def test_the_display_box_is_full_before_the_parent_is_laid_out(self):
+        strip, _label = make_strip(parent_width=1)
+        self.assertEqual(strip._display_box(), (700, 700))
+
+    def test_show_displays_the_banner_at_the_capped_box(self):
+        # Only the capped box is primed: if show() peeked at the
+        # full box it would miss and no image would display.
+        with tempfile.TemporaryDirectory() as directory:
+            banner = write_image(Path(directory) / "banner.png")
+            cache = images.ImageCache(
+                Mock(side_effect=lambda i: f"photo-{i.size}"))
+            strip, _label = make_strip(cache, parent_width=900)
+            cache.get(banner, (400, 700))
+            strip.show(banner, "A", "a", 1)
+            self.assertIsNotNone(strip._image)
+            self.assertEqual(strip._box, (400, 700))
+
+    def test_the_placeholder_text_is_capped_at_a_narrow_frame(self):
+        strip, _label = make_strip(parent_width=557)
+        strip.show(None, "A", "a", 1)
+        widths = [c.kwargs.get("wraplength")
+                  for c in strip._title_label.configure.call_args_list
+                  if "wraplength" in c.kwargs]
+        self.assertEqual(widths[-1], 57)
+
+    def test_a_resize_re_fits_the_banner_at_the_new_box(self):
+        with tempfile.TemporaryDirectory() as directory:
+            banner = write_image(Path(directory) / "banner.png")
+            cache = images.ImageCache(
+                Mock(side_effect=lambda i: f"photo-{i.size}"))
+            strip, _label = make_strip(cache, parent_width=2000)
+            cache.get(banner, (700, 700))
+            strip.show(banner, "A", "a", 1)
+            self.assertEqual(strip._box, (700, 700))
+            strip._parent.winfo_width.return_value = 900
+            cache.get(banner, (400, 700))
+            strip._on_parent_resized(Mock())
+            self.assertEqual(strip._box, (400, 700))
+            self.assertIsNotNone(strip._image)
+
+    def test_a_resize_with_an_uncached_banner_re_queues_at_the_new_box(self):
+        with tempfile.TemporaryDirectory() as directory:
+            banner = write_image(Path(directory) / "banner.png")
+            cache = images.ImageCache(
+                Mock(side_effect=lambda i: f"photo-{i.size}"))
+            strip, _label = make_strip(cache, parent_width=2000)
+            strip.show(banner, "A", "a", 1)
+            generation = strip._generation
+            strip._parent.winfo_width.return_value = 900
+            strip._on_parent_resized(Mock())
+            self.assertEqual(strip._box, (400, 700))
+            self.assertEqual(strip._generation, generation + 1)
+
+    def test_a_resize_inside_the_cap_does_nothing(self):
+        strip, _label = make_strip(parent_width=2000)
+        generation = strip._generation
+        strip._parent.winfo_width.return_value = 1900
+        strip._on_parent_resized(Mock())
+        self.assertEqual(strip._generation, generation)
+        self.assertEqual(strip._box, (700, 700))
+
+    def test_a_resize_with_no_banner_updates_the_text_width(self):
+        strip, _label = make_strip(parent_width=2000)
+        strip.show(None, "A", "a", 1)
+        strip._parent.winfo_width.return_value = 557
+        strip._on_parent_resized(Mock())
+        widths = [c.kwargs.get("wraplength")
+                  for c in strip._title_label.configure.call_args_list
+                  if "wraplength" in c.kwargs]
+        self.assertEqual(widths[-1], 57)
 
 
 if __name__ == "__main__":
