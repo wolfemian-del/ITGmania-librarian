@@ -1,6 +1,6 @@
 """The import-surface pin (Proposal 0010, Step 1).
 
-Every name the app consumes from the eleven modules, grouped by the
+Every name the app consumes from the twelve modules, grouped by the
 module it lives in. The pin was built during the split so no move could
 silently drop a name: if a name stops resolving from its home module,
 this fails before the suite ever reaches the behaviour tests. With
@@ -11,10 +11,13 @@ The list is built from the names consumers actually import, not from
 `__all__`: five of them (`_normalized_source_path`, `_settings_file_path`,
 `_valid_window_geometry`, `_valid_column_width`, `_quote_for_search`) are
 not in `__all__`, and a pin built from `__all__` alone would have let a
-move drop them silently. The stdlib module attributes the namespace-patch
-tests read (`data.sys`, `data.ctypes`) are deliberately not in this list —
-those tests themselves fail loudly if they go missing, and they are not
-names this file defines.
+move drop them silently. The one exception is `library_media` (issue
+#261): its pin covers the module's public surface, all thirteen names
+in `__all__`, of which five no app module imports directly — so for
+that module the list is the public surface, not just consumer imports.
+The stdlib module attributes the namespace-patch tests read (`data.sys`,
+`data.ctypes`) are deliberately not in this list — those tests themselves
+fail loudly if they go missing, and they are not names this file defines.
 """
 
 import unittest
@@ -26,6 +29,7 @@ from itgmania_library import library_geometry
 from itgmania_library import library_dialog_query
 from itgmania_library import library_distribution
 from itgmania_library import library_fonts
+from itgmania_library import library_media
 from itgmania_library import library_search
 from itgmania_library import library_sources
 from itgmania_library import library_stores
@@ -176,3 +180,29 @@ class ImportSurfaceTests(unittest.TestCase):
             "chart_click_decision",
             "distribution_summary_stats",
         ), module=library_distribution)
+
+    def test_media_names_resolve(self):
+        # Proposal 0011, stage 2: the song page's media helpers. The
+        # issue lists eleven names; `find_install_songs_dir` and
+        # `install_songs_dir_for_exe` joined `__all__` later (Proposal
+        # 0025 D6, Proposal 0026) and are consumed by the app too, so
+        # the pin covers all thirteen. Five of the thirteen are public
+        # surface only — `AUDIO_EXTENSIONS`, `IMAGE_EXTENSIONS`,
+        # `SongMedia`, `normalize_sample_window`, `resolve_media_file`
+        # — no app module imports them directly; they are used inside
+        # the module, returned as data, or used by tests.
+        self._assert_resolve((
+            "AUDIO_EXTENSIONS",
+            "IMAGE_EXTENSIONS",
+            "SongMedia",
+            "SongPreviewPlayer",
+            "build_song_media",
+            "charts_for_song",
+            "find_install_songs_dir",
+            "install_songs_dir_for_exe",
+            "normalize_sample_window",
+            "open_song_folder",
+            "player_available",
+            "resolve_media_file",
+            "song_roots",
+        ), module=library_media)
