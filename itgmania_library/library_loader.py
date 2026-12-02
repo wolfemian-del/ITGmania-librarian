@@ -38,6 +38,8 @@ from itgmania_library.library_sources import (
     edit_fallback_index,
     invalid_paths_note,
     looks_like_song_tree,
+    machine_stats_index,
+    merge_machine_scores,
     merge_scores,
     parse_cache_file,
     parse_cache_file_task,
@@ -458,6 +460,13 @@ class LibraryLoader:
             # shared by every file's parse, so the fallback never rescans
             # the scores dict per undescribed Edit chart (issue #203).
             edit_index = edit_fallback_index(scores)
+            # The machine scores (issue #262): read from
+            # Save/MachineProfile/Stats.xml alongside the player scores,
+            # or {} when there is no machine file. They travel with the
+            # player scores into the parse, so newly parsed rows carry
+            # their machine Best % and Grade inline.
+            machine_scores = machine_stats_index(stats_file)
+            machine_edit_index = edit_fallback_index(machine_scores)
             # The incremental path (proposal 0018): the manifest is read
             # first, and the snapshot only when the manifest loaded — the
             # snapshot read is the expensive one, and a missing manifest
@@ -560,6 +569,7 @@ class LibraryLoader:
             # mid-loop. reparsed_files counts every file the parse was
             # attempted on, failed or not, as the old loop did.
             parsed = self._parse_files(to_parse, cache, scores, edit_index,
+                                       machine_scores, machine_edit_index,
                                        generation, reused_files, total)
             if parsed is None:
                 return
@@ -601,6 +611,18 @@ class LibraryLoader:
             # inline by the parse, so merging them again is a no-op.
             if stats_changed:
                 merge_scores(rows, scores, edit_index)
+            # The machine scores are re-derived over all rows on every
+            # load (issue #262): the manifest tracks only the player
+            # Stats.xml, so a machine file that changed since the snapshot
+            # was written has no cheaper signal — and the merge is one
+            # dict lookup per row, the same pass the player merge already
+            # makes when Stats.xml changes. Reused snapshot rows pick up
+            # a new machine best here; fresh rows were already scored
+            # inline by the parse, so merging them again is a no-op. The
+            # merge runs even when there is no machine file: a machine
+            # file deleted (or emptied) after a load must blank the
+            # fields on the reused rows, not leave the old best standing.
+            merge_machine_scores(rows, machine_scores, machine_edit_index)
             nested_song_tree = looks_like_song_tree(cache) if not scanned else False
             cache_error = ""
             manifest_error = ""
@@ -679,7 +701,8 @@ class LibraryLoader:
         if (done % 25 == 0 or done == total) and not self._load_is_stale(generation):
             self._load_results.put(("progress", done, total, generation))
 
-    def _parse_files(self, to_parse, cache, scores, edit_index, generation,
+    def _parse_files(self, to_parse, cache, scores, edit_index,
+                     machine_scores, machine_edit_index, generation,
                      done_base, total):
         """Parse the files the decision loop marked for parsing.
 
@@ -692,19 +715,24 @@ class LibraryLoader:
         The pool engages only when the list reaches POOL_MIN_FILES
         (proposal 0020, D5): below that the serial loop runs exactly
         as before, so a warm refresh that re-parses a handful of files
-        never pays the spawn cost.
+        never pays the spawn cost. `machine_scores` is the machine
+        Stats.xml index (issue #262), carried the same way as `scores`
+        so newly parsed rows carry their machine fields inline.
         """
         if len(to_parse) < POOL_MIN_FILES:
             return self._parse_files_serial(to_parse, cache, scores, edit_index,
+                                            machine_scores, machine_edit_index,
                                             generation, done_base, total)
         if self._load_is_stale(generation):
             # Superseded during phase 1: do not pay the spawn cost
             # for a scan that will deliver nothing (Revision 1).
             return None
         return self._parse_files_pool(to_parse, cache, scores, edit_index,
+                                      machine_scores, machine_edit_index,
                                       generation, done_base, total)
 
     def _parse_files_serial(self, to_parse, cache, scores, edit_index,
+                            machine_scores, machine_edit_index,
                             generation, done_base, total):
         """Parse the list one file at a time, exactly as the old loop did.
 
@@ -725,13 +753,15 @@ class LibraryLoader:
             if self._load_is_stale(generation):
                 return None
             try:
-                parsed[index] = parse_cache_file(cache / name, scores, edit_index)
+                parsed[index] = parse_cache_file(cache / name, scores, edit_index,
+                                                 machine_scores, machine_edit_index)
             except Exception:
                 skipped += 1
             self._report_parse_progress(done_base + done, total, generation)
         return parsed, skipped
 
     def _parse_files_pool(self, to_parse, cache, scores, edit_index,
+                          machine_scores, machine_edit_index,
                           generation, done_base, total):
         """Parse the list across a process pool (proposal 0020, §4.2).
 
@@ -763,7 +793,7 @@ class LibraryLoader:
             executor = ProcessPoolExecutor(
                 max_workers=POOL_WORKERS,
                 mp_context=multiprocessing.get_context("spawn"),
-                initializer=_init_pool_worker, initargs=(scores,))
+                initializer=_init_pool_worker, initargs=(scores, machine_scores))
             self._live_pool = executor
             # The live list is shared with cancel_scan() before the
             # first submit and grows as futures are submitted, so a
@@ -841,7 +871,8 @@ class LibraryLoader:
             # fallback's progress continues from where the pool left off.
             resolved = len(parsed) + skipped
             serial = self._parse_files_serial(remaining, cache, scores,
-                                              edit_index, generation,
+                                              edit_index, machine_scores,
+                                              machine_edit_index, generation,
                                               done_base + resolved, total)
             if serial is None:
                 return None
@@ -947,8 +978,17 @@ class LibraryLoader:
                                     "no scores were changed.",
                                     generation))
             return
+        # The machine scores (issue #262) re-read alongside the player
+        # scores, so a new machine best shows up after a sync; a
+        # missing machine file reads as no machine scores, not a
+        # refusal — the sync is about the player file, and the machine
+        # merge blanks the machine fields the same way a player file
+        # with no scores for a chart blanks that chart's.
+        machine_scores = machine_stats_index(stats_file)
+        machine_edit_index = edit_fallback_index(machine_scores)
         try:
-            changed, changed_keys = merge_scores(rows, scores, edit_index)
+            changed, changed_keys = merge_scores(rows, scores, edit_index,
+                                                 machine_scores, machine_edit_index)
         except Exception as exc:
             # A row with a non-text Course path / Type / Difficulty
             # would otherwise end the thread silently; deliver the

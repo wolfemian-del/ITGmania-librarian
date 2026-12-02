@@ -118,7 +118,8 @@ def _default_column_width(column):
     if column in ("Title", "Subtitle", "Artist", "Pack"):
         return 130
     if column in ("Type", "Difficulty", "Meter", "Time", "BPM", "Score",
-                  "Grade", "Best %", "Plays", "Jumps", "Holds", "Rolls",
+                  "Grade", "Best %", "Machine Grade", "Machine Best %",
+                  "Plays", "Jumps", "Holds", "Rolls",
                   "Mines", "Hands", "Lifts", "W1", "W2", "W3", "W4", "W5",
                   "Miss"):
         return 76
@@ -636,7 +637,7 @@ class LibraryTable:
                     reverse=descending)
             elif column == "BPM":
                 present.sort(key=bpm_sort_key, reverse=descending)
-            elif column == "Grade":
+            elif column in ("Grade", "Machine Grade"):
                 present.sort(
                     key=lambda row: grade_sort_key(row.get(column, "")),
                     reverse=descending)

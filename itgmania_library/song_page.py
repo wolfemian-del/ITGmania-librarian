@@ -413,7 +413,10 @@ class SongPage:
     def _chart_line(row):
         """One chart's line: game type, difficulty, meter, BPM, and score —
         the same values the table shows for the row. A missing game type is
-        simply omitted, the way a missing meter is."""
+        simply omitted, the way a missing meter is. The machine's Grade and
+        Best % follow the player's score (issue #262), shown only when the
+        machine has a best for the chart — the song-page overhaul (issue
+        #259) will lead each line with Grade and Best % for both."""
         parts = [str(row.get("Type") or ""), str(row.get("Difficulty") or "")]
         meter = row.get("Meter")
         if meter not in (None, ""):
@@ -426,6 +429,13 @@ class SongPage:
             parts.append(f"Score {_cell(score)}")
         else:
             parts.append("No score")
+        machine_grade = row.get("Machine Grade")
+        machine_best = row.get("Machine Best %")
+        if machine_best not in (None, ""):
+            if machine_grade not in (None, ""):
+                parts.append(f"Machine {machine_grade} {_cell(machine_best)}%")
+            else:
+                parts.append(f"Machine {_cell(machine_best)}%")
         return " · ".join(part for part in parts if part)
 
     def _load_image(self, path, max_width):

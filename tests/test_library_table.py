@@ -16,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from itgmania_library.library_constants import HEADERS, TAP_FIELDS
+from itgmania_library.library_constants import HEADERS, NUMERIC_COLUMNS, TAP_FIELDS
 from itgmania_library.library_geometry import scale_pixels
 from itgmania_library.library_sources import merge_scores
 from itgmania_library.library_stores import SettingsStore
@@ -457,8 +457,10 @@ class ColumnGroupTests(unittest.TestCase):
         self.assertEqual(sorted(grouped), sorted(app.HEADERS))
 
     def test_groups_are_listed_in_menu_order(self):
-        self.assertEqual(list(app.COLUMN_GROUPS),
-                         ["Song & chart", "Score", "Tap judgments", "Chart counts", "Tech counts"])
+        self.assertEqual(
+            list(app.COLUMN_GROUPS),
+            ["Song & chart", "Score", "Machine score", "Tap judgments",
+             "Chart counts", "Tech counts"])
 
     def test_default_columns_are_song_and_chart_plus_score(self):
         # Issue #49: Subtitle is the one exception — in "Song & chart" but
@@ -468,6 +470,20 @@ class ColumnGroupTests(unittest.TestCase):
         self.assertNotIn("Subtitle", app.DEFAULT_VISIBLE_COLUMNS)
         self.assertIn("Subtitle", app.COLUMN_GROUPS["Song & chart"])
         self.assertTrue({"Title", "Artist", "Pack"} <= set(app.DEFAULT_VISIBLE_COLUMNS))
+
+    def test_machine_columns_are_in_their_own_group_and_hidden_by_default(self):
+        # Issue #262: the machine's Best % and Grade are columns in a
+        # "Machine score" group that starts hidden, opt-in via
+        # View -> Columns. The Best % is numeric (it sorts by value);
+        # the Grade is a star string, like the player's Grade.
+        self.assertIn("Machine Grade", app.HEADERS)
+        self.assertIn("Machine Best %", app.HEADERS)
+        self.assertEqual(app.COLUMN_GROUPS["Machine score"],
+                         ("Machine Grade", "Machine Best %"))
+        self.assertNotIn("Machine Grade", app.DEFAULT_VISIBLE_COLUMNS)
+        self.assertNotIn("Machine Best %", app.DEFAULT_VISIBLE_COLUMNS)
+        self.assertIn("Machine Best %", NUMERIC_COLUMNS)
+        self.assertNotIn("Machine Grade", NUMERIC_COLUMNS)
 
     def test_group_check_is_on_only_when_the_whole_group_is_shown(self):
         table = self.make_table(app.DEFAULT_VISIBLE_COLUMNS)
@@ -1609,6 +1625,26 @@ class DiffSortTests(unittest.TestCase):
         self.assertEqual(tree.shown_rows(table),
                          [rows[2], rows[1], rows[0]])
         table.count_label.set.assert_called_with("3 charts shown · 3 total")
+
+    def test_machine_grade_sorts_by_tier_not_as_text(self):
+        # Issue #262, Revision 3 (Greptile P2): the Machine Grade
+        # column must sort by grade tier like the player's Grade
+        # column, not as text — as text, "A" sorts before "S" and one
+        # star before four.
+        rows = diff_rows(("A/1", "dance-single", "Hard", ""),
+                         ("B/2", "dance-single", "Hard", ""),
+                         ("C/3", "dance-single", "Hard", ""))
+        rows[0]["Machine Grade"] = "★"
+        rows[1]["Machine Grade"] = "★★★★"
+        rows[2]["Machine Grade"] = "★★★"
+        table, tree = make_diff_table(rows=rows)
+        with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
+            table.refresh_table()
+        with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
+            table.sort_by("Machine Grade")
+
+        self.assertEqual(tree.shown_rows(table),
+                         [rows[1], rows[2], rows[0]])
 
 
 class DiffSetChildrenTests(unittest.TestCase):

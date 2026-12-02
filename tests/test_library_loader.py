@@ -701,7 +701,9 @@ class RefreshGenerationTests(unittest.TestCase):
             instance.snapshot_store = Mock()
             instance.root = Mock()
 
-            def newer_refresh_starts_while_parsing(path, scores, edit_index=None):
+            def newer_refresh_starts_while_parsing(path, scores, edit_index=None,
+                                                   machine_scores=None,
+                                                   machine_edit_index=None):
                 instance._load_generation = 2  # the only file is parsed, so the scan loop will not notice
                 return [], 0
 
@@ -876,7 +878,9 @@ class RefreshGenerationTests(unittest.TestCase):
             instance.snapshot_store.write.return_value = "2026-01-01T00:00:00"
             instance.root = Mock()
 
-            row = {"Title": "a", "Course path": "P/S"}
+            row = {"Title": "a", "Course path": "P/S",
+                   "Type": "dance-single", "Difficulty": "Hard",
+                   "Chart": "a"}
             with patch.object(loader, "parse_cache_file", return_value=([row], 3)):
                 instance._load_worker(cache_dir, stats_file, generation=1)
 
@@ -911,9 +915,12 @@ class RefreshGenerationTests(unittest.TestCase):
             instance.snapshot_store.write.return_value = "2026-01-01T00:00:00"
             instance.root = Mock()
 
-            row = {"Title": "a", "Course path": "P/S"}
+            row = {"Title": "a", "Course path": "P/S",
+                   "Type": "dance-single", "Difficulty": "Hard",
+                   "Chart": "a"}
 
-            def parse_side_effect(path, scores, edit_index=None):
+            def parse_side_effect(path, scores, edit_index=None, machine_scores=None,
+                                  machine_edit_index=None):
                 if path.name == "bad.cache":
                     raise ValueError("boom")
                 return [row], 0
@@ -1132,6 +1139,85 @@ class ScoresSyncTests(unittest.TestCase):
                                         row.get("Chart", ""))})
             self.assertEqual(kwargs["generation"], 1)
             self.assertTrue(kwargs["refreshed_at"])
+
+    def test_sync_worker_merges_machine_scores_and_counts_a_row_changed_in_both_once(self):
+        # Issue #262: the sync re-reads the machine file alongside the
+        # player file, so a new machine best shows up after a sync. The
+        # chart's player and machine scores both improved here, so the
+        # delivery reports one chart updated, not two.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            save = root / "Save"
+            player_dir = save / "LocalProfiles" / "Ian_Pad"
+            player_dir.mkdir(parents=True)
+            machine_dir = save / "MachineProfile"
+            machine_dir.mkdir()
+            cache_dir = root / "Cache"
+            cache_dir.mkdir()
+            (cache_dir / "song.cache").write_text(
+                "#TITLE:Song;\n"
+                "#SONGFILENAME:Songs/Pack/Song/audio.ogg;\n"
+                "#NOTEDATA:;\n"
+                "#STEPSTYPE:dance-single;\n"
+                "#DIFFICULTY:Hard;\n"
+                "#METER:10;\n",
+                encoding="utf-8")
+            stats_file = player_dir / "Stats.xml"
+            stats_file.write_text(
+                "<Stats><SongScores><Song Dir='Songs/Pack/Song'>"
+                "<Steps StepsType='dance-single' Difficulty='Hard'>"
+                "<HighScoreList>"
+                "<HighScore><PercentDP>0.95</PercentDP><Score>900000</Score>"
+                "<Grade>Tier01</Grade></HighScore>"
+                "</HighScoreList></Steps>"
+                "</Song></SongScores></Stats>",
+                encoding="utf-8")
+            machine_file = machine_dir / "Stats.xml"
+            machine_file.write_text(
+                "<Stats><SongScores><Song Dir='Songs/Pack/Song'>"
+                "<Steps StepsType='dance-single' Difficulty='Hard'>"
+                "<HighScoreList>"
+                "<HighScore><PercentDP>0.96</PercentDP><Score>960000</Score>"
+                "<Grade>Tier02</Grade></HighScore>"
+                "</HighScoreList></Steps>"
+                "</Song></SongScores></Stats>",
+                encoding="utf-8")
+            rows, _ = sources.parse_cache_file(
+                cache_dir / "song.cache", sources.stats_index(stats_file),
+                machine_scores=sources.machine_stats_index(stats_file))
+            self.assertEqual(rows[0]["Best %"], 95.0)
+            self.assertEqual(rows[0]["Machine Best %"], 96.0)
+            # A new play session improves both bests.
+            stats_file.write_text(
+                "<Stats><SongScores><Song Dir='Songs/Pack/Song'>"
+                "<Steps StepsType='dance-single' Difficulty='Hard'>"
+                "<HighScoreList>"
+                "<HighScore><PercentDP>0.97</PercentDP><Score>970000</Score>"
+                "<Grade>Tier02</Grade></HighScore>"
+                "</HighScoreList></Steps>"
+                "</Song></SongScores></Stats>",
+                encoding="utf-8")
+            machine_file.write_text(
+                "<Stats><SongScores><Song Dir='Songs/Pack/Song'>"
+                "<Steps StepsType='dance-single' Difficulty='Hard'>"
+                "<HighScoreList>"
+                "<HighScore><PercentDP>0.99</PercentDP><Score>990000</Score>"
+                "<Grade>Tier01</Grade></HighScore>"
+                "</HighScoreList></Steps>"
+                "</Song></SongScores></Stats>",
+                encoding="utf-8")
+            instance = self._sync_instance(root, rows)
+            instance._sync_scores_worker(cache_dir, stats_file, rows, generation=1)
+            self.assertEqual(rows[0]["Best %"], 97.0)
+            self.assertEqual(rows[0]["Machine Best %"], 99.0)
+            self.assertEqual(rows[0]["Machine Grade"], "★★★★")
+            queued = []
+            while not instance._load_results.empty():
+                queued.append(instance._load_results.get_nowait())
+            synced = [item for item in queued if item[0] == "scores_synced"]
+            self.assertEqual(len(synced), 1)
+            _kind, args, _kwargs = synced[0]
+            self.assertEqual(args[1], 1)  # one chart changed, not two
 
     def test_sync_keeps_the_filter_on_the_loaders_rows(self):
         """Claude, PR #167 review, finding 1 (option A): the sync path
@@ -2708,7 +2794,7 @@ class PoolParsingTests(unittest.TestCase):
         with patch.object(loader, "POOL_MIN_FILES", 1), \
                 patch.object(loader, "ProcessPoolExecutor", RecordingExecutor):
             result = instance._parse_files(
-                [(1, "a.cache", None)], lib.cache_dir, {}, {},
+                [(1, "a.cache", None)], lib.cache_dir, {}, {}, {}, {},
                 generation=1, done_base=0, total=1)
         self.assertIsNone(result)
         self.assertEqual(created, [])
@@ -2787,10 +2873,12 @@ class PoolParsingTests(unittest.TestCase):
         self._save_worker_globals()
         real_parse = sources.parse_cache_file
 
-        def failing_parse(path, scores, edit_index=None):
+        def failing_parse(path, scores, edit_index=None, machine_scores=None,
+                          machine_edit_index=None):
             if path.name == "b.cache":
                 raise ValueError("boom")
-            return real_parse(path, scores, edit_index)
+            return real_parse(path, scores, edit_index, machine_scores,
+                              machine_edit_index)
 
         with patch.object(loader, "POOL_MIN_FILES", 1), \
                 patch.object(loader, "ProcessPoolExecutor", _FakeExecutor), \
@@ -2807,9 +2895,11 @@ class PoolParsingTests(unittest.TestCase):
         self.assertNotIn("b.cache", self._manifest_summary(lib))
         calls = []
 
-        def counting_parse(path, scores, edit_index=None):
+        def counting_parse(path, scores, edit_index=None, machine_scores=None,
+                           machine_edit_index=None):
             calls.append(path.name)
-            return sources.parse_cache_file(path, scores, edit_index)
+            return sources.parse_cache_file(path, scores, edit_index,
+                                            machine_scores, machine_edit_index)
 
         instance2 = self._make_instance(lib)
         with patch.object(loader, "parse_cache_file", counting_parse):

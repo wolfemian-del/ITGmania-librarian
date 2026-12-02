@@ -84,11 +84,13 @@ class ManifestRefreshTests(unittest.TestCase):
 
     def run_worker(self, instance, parse_calls, fail_names=()):
         """Run the worker once, counting real parses; return the loaded delivery."""
-        def counting_parse(path, scores, edit_index=None):
+        def counting_parse(path, scores, edit_index=None, machine_scores=None,
+                           machine_edit_index=None):
             parse_calls.append(path.name)
             if path.name in fail_names:
                 raise ValueError("boom")
-            return sources.parse_cache_file(path, scores, edit_index)
+            return sources.parse_cache_file(path, scores, edit_index,
+                                            machine_scores, machine_edit_index)
 
         with patch.object(loader, "parse_cache_file", counting_parse):
             instance._load_worker(self.cache_dir, self.stats_file, generation=1)
@@ -607,6 +609,76 @@ class ManifestRefreshTests(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertEqual(kwargs2["reparsed_files"], 0)
         self.assertEqual(rows2[0][0]["Score"], 1000000)
+
+    def test_reused_rows_pick_up_a_new_machine_best(self):
+        # Issue #262: the machine file changed since the snapshot was
+        # written, so the reused rows' machine fields must be
+        # re-derived by the load's machine merge, not left at the old
+        # best. The cache file is unchanged, so nothing is re-parsed.
+        save = self.root / "Save"
+        player_dir = save / "LocalProfiles" / "Ian_Pad"
+        player_dir.mkdir(parents=True)
+        machine_dir = save / "MachineProfile"
+        machine_dir.mkdir()
+        self.stats_file = player_dir / "Stats.xml"
+        self.stats_file.write_text("<Stats/>", encoding="utf-8")
+        self.write_cache("a.cache", song="Pack/Song")
+        instance = self.make_instance()
+        calls = []
+
+        def machine_stats(percent, grade):
+            return ("<Stats><SongScores><Song Dir='Songs/Pack/Song'>"
+                    "<Steps StepsType='dance-single' Difficulty='Hard'>"
+                    "<HighScoreList>"
+                    f"<HighScore><PercentDP>{percent}</PercentDP><Grade>{grade}</Grade></HighScore>"
+                    "</HighScoreList></Steps></Song></SongScores></Stats>")
+
+        (machine_dir / "Stats.xml").write_text(
+            machine_stats("0.96", "Tier02"), encoding="utf-8")
+        rows1, _ = self.run_worker(instance, calls)
+        self.assertEqual(rows1[0][0]["Machine Best %"], 96.0)
+        self.assertEqual(rows1[0][0]["Machine Grade"], "★★★")
+        calls.clear()
+        (machine_dir / "Stats.xml").write_text(
+            machine_stats("0.99", "Tier01"), encoding="utf-8")
+        rows2, kwargs2 = self.run_worker(instance, calls)
+        self.assertEqual(calls, [])
+        self.assertEqual(kwargs2["reparsed_files"], 0)
+        self.assertEqual(rows2[0][0]["Machine Best %"], 99.0)
+        self.assertEqual(rows2[0][0]["Machine Grade"], "★★★★")
+
+    def test_deleted_machine_file_blanks_the_machine_fields(self):
+        # Issue #262, Revision 2: the machine file was deleted after the
+        # first load, so the reused rows' machine fields must be blanked
+        # by the load's machine merge, not left at the old best. The
+        # cache file is unchanged, so nothing is re-parsed.
+        save = self.root / "Save"
+        player_dir = save / "LocalProfiles" / "Ian_Pad"
+        player_dir.mkdir(parents=True)
+        machine_dir = save / "MachineProfile"
+        machine_dir.mkdir()
+        self.stats_file = player_dir / "Stats.xml"
+        self.stats_file.write_text("<Stats/>", encoding="utf-8")
+        self.write_cache("a.cache", song="Pack/Song")
+        instance = self.make_instance()
+        calls = []
+        (machine_dir / "Stats.xml").write_text(
+            "<Stats><SongScores><Song Dir='Songs/Pack/Song'>"
+            "<Steps StepsType='dance-single' Difficulty='Hard'>"
+            "<HighScoreList>"
+            "<HighScore><PercentDP>0.96</PercentDP><Grade>Tier02</Grade></HighScore>"
+            "</HighScoreList></Steps></Song></SongScores></Stats>",
+            encoding="utf-8")
+        rows1, _ = self.run_worker(instance, calls)
+        self.assertEqual(rows1[0][0]["Machine Best %"], 96.0)
+        self.assertEqual(rows1[0][0]["Machine Grade"], "★★★")
+        calls.clear()
+        (machine_dir / "Stats.xml").unlink()
+        rows2, kwargs2 = self.run_worker(instance, calls)
+        self.assertEqual(calls, [])
+        self.assertEqual(kwargs2["reparsed_files"], 0)
+        self.assertEqual(rows2[0][0]["Machine Best %"], "")
+        self.assertEqual(rows2[0][0]["Machine Grade"], "")
 
     def test_unchanged_stats_leaves_reused_rows_untouched(self):
         self.write_cache("a.cache", song="Pack/Song")

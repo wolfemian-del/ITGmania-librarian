@@ -1552,6 +1552,284 @@ class MergeScoresTests(unittest.TestCase):
             self.assertFalse(data.any_scores_match(rows, scores))
 
 
+class MachineScoresTests(unittest.TestCase):
+    """The machine high scores (issue #262): path, read, parse, merge.
+
+    The fixture is one song with three charts: Hard has a machine best
+    better than the player's, Challenge has only a player score, and
+    the Edit has neither.
+    """
+
+    def _write_cache(self, directory):
+        cache_file = Path(directory) / "song.cache"
+        cache_file.write_text(
+            "#TITLE:Song;\n"
+            "#SONGFILENAME:Songs/Pack/Song/audio.ogg;\n"
+            "#NOTEDATA:;\n"
+            "#STEPSTYPE:dance-single;\n"
+            "#DIFFICULTY:Hard;\n"
+            "#METER:10;\n"
+            "#NOTEDATA:;\n"
+            "#STEPSTYPE:dance-single;\n"
+            "#DIFFICULTY:Challenge;\n"
+            "#METER:13;\n"
+            "#NOTEDATA:;\n"
+            "#STEPSTYPE:dance-single;\n"
+            "#DIFFICULTY:Edit;\n"
+            "#DESCRIPTION:Alpha Edit;\n",
+            encoding="utf-8",
+        )
+        return cache_file
+
+    @staticmethod
+    def _write_stats(directory, name, entries):
+        """Write a Stats.xml for the fixture song; return its path."""
+        path = Path(directory) / name
+        path.write_text(
+            MachineScoresTests._stats_text(entries), encoding="utf-8")
+        return path
+
+    @staticmethod
+    def _stats_text(entries):
+        """A Stats.xml for the fixture song.
+
+        Entries are (difficulty, percent, grade, description).
+        """
+        steps = ""
+        for difficulty, percent, grade, description in entries:
+            desc = f" Description='{description}'" if description else ""
+            steps += (
+                f"<Steps StepsType='dance-single' Difficulty='{difficulty}'{desc}>"
+                "<HighScoreList>"
+                f"<HighScore><PercentDP>{percent}</PercentDP><Score>900000</Score>"
+                f"<Grade>{grade}</Grade></HighScore>"
+                "</HighScoreList></Steps>"
+            )
+        return (f"<Stats><SongScores><Song Dir='Songs/Pack/Song'>{steps}"
+                "</Song></SongScores></Stats>")
+
+    def test_machine_path_walks_up_to_save_by_name(self):
+        player = Path("/Games/ITGmania/Save/LocalProfiles/Ian_Pad/Stats.xml")
+        self.assertEqual(
+            data.machine_stats_path(player),
+            Path("/Games/ITGmania/Save/MachineProfile/Stats.xml"))
+        # The singular LocalProfile folder names the same Save.
+        singular = Path("/Games/ITGmania/Save/LocalProfile/Ian_Pad/Stats.xml")
+        self.assertEqual(
+            data.machine_stats_path(singular),
+            Path("/Games/ITGmania/Save/MachineProfile/Stats.xml"))
+
+    def test_machine_path_returns_none_without_a_save_folder(self):
+        self.assertIsNone(data.machine_stats_path(Path("/tmp/Stats.xml")))
+        self.assertIsNone(data.machine_stats_path(Path("Stats.xml")))
+
+    def test_machine_index_is_empty_without_a_machine_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            save = root / "Save" / "LocalProfiles" / "Ian_Pad"
+            save.mkdir(parents=True)
+            player = save / "Stats.xml"
+            player.write_text("<Stats/>", encoding="utf-8")
+            self.assertEqual(data.machine_stats_index(player), {})
+
+    def test_machine_index_is_empty_for_a_malformed_machine_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            machine = root / "Save" / "MachineProfile"
+            machine.mkdir(parents=True)
+            (machine / "Stats.xml").write_text("<Stats><SongScores>", encoding="utf-8")
+            player = root / "Save" / "LocalProfiles" / "Ian_Pad" / "Stats.xml"
+            player.parent.mkdir(parents=True)
+            player.write_text("<Stats/>", encoding="utf-8")
+            self.assertEqual(data.machine_stats_index(player), {})
+
+    def test_machine_index_is_empty_for_an_unsupported_encoding(self):
+        # Revision 3 (Greptile P1): an XML declaration naming an
+        # encoding Python does not know raises LookupError, which the
+        # machine read must treat as no machine scores — not fail the
+        # load or kill the sync whose player scores are fine.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            machine = root / "Save" / "MachineProfile"
+            machine.mkdir(parents=True)
+            (machine / "Stats.xml").write_bytes(
+                b'<?xml version="1.0" encoding="unsupported-encoding"?>'
+                b"<Stats><SongScores/></Stats>")
+            player = root / "Save" / "LocalProfiles" / "Ian_Pad" / "Stats.xml"
+            player.parent.mkdir(parents=True)
+            player.write_text("<Stats/>", encoding="utf-8")
+            self.assertEqual(data.machine_stats_index(player), {})
+
+    def test_machine_index_parses_the_same_shape_as_the_player_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            machine = root / "Save" / "MachineProfile"
+            machine.mkdir(parents=True)
+            (machine / "Stats.xml").write_text(
+                self._stats_text([("Hard", "0.99", "Tier01", "")]),
+                encoding="utf-8")
+            player = root / "Save" / "LocalProfiles" / "Ian_Pad" / "Stats.xml"
+            player.parent.mkdir(parents=True)
+            player.write_text("<Stats/>", encoding="utf-8")
+            index = data.machine_stats_index(player)
+        self.assertEqual(index[("pack/song", "dance-single", "hard")]["PercentDP"], "0.99")
+        self.assertEqual(index[("pack/song", "dance-single", "hard")]["Grade"], "Tier01")
+
+    def test_parse_applies_the_machine_best_beside_the_player_score(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache_file = self._write_cache(directory)
+            player_scores = data.stats_index(self._write_stats(
+                directory, "player.xml",
+                [("Hard", "0.95", "Tier02", ""),
+                 ("Challenge", "0.80", "Tier05", "")]))
+            machine_scores = data.stats_index(self._write_stats(
+                directory, "machine.xml",
+                [("Hard", "0.99", "Tier01", "")]))
+            rows, _ = data.parse_cache_file(cache_file, player_scores,
+                                            machine_scores=machine_scores)
+        hard, challenge, edit = rows
+        # Hard: the machine best beats the player's, and both are kept.
+        self.assertEqual(hard["Best %"], 95.0)
+        self.assertEqual(hard["Grade"], "★★★")
+        self.assertEqual(hard["Machine Best %"], 99.0)
+        self.assertEqual(hard["Machine Grade"], "★★★★")
+        # Challenge: only a player score, so the machine fields are blank.
+        self.assertEqual(challenge["Best %"], 80.0)
+        self.assertEqual(challenge["Machine Best %"], "")
+        self.assertEqual(challenge["Machine Grade"], "")
+        # Edit: neither, so every score field is blank.
+        self.assertEqual(edit["Best %"], "")
+        self.assertEqual(edit["Machine Best %"], "")
+        self.assertEqual(edit["Machine Grade"], "")
+
+    def test_parse_blanks_the_machine_fields_without_machine_scores(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache_file = self._write_cache(directory)
+            scores = data.stats_index(self._write_stats(
+                directory, "player.xml",
+                [("Hard", "0.95", "Tier02", "")]))
+            rows, _ = data.parse_cache_file(cache_file, scores)
+        self.assertEqual(rows[0]["Machine Best %"], "")
+        self.assertEqual(rows[0]["Machine Grade"], "")
+
+    def test_parse_blanks_the_machine_fields_for_an_empty_machine_high_score_list(self):
+        # Revision 3 (Greptile P2): an empty HighScoreList still
+        # produces an entry (plays, no PercentDP); the machine fields
+        # must stay blank, not read as a 0.0 best the song page would
+        # show as "Machine 0%".
+        with tempfile.TemporaryDirectory() as directory:
+            cache_file = self._write_cache(directory)
+            scores = data.stats_index(self._write_stats(
+                directory, "player.xml",
+                [("Hard", "0.95", "Tier02", "")]))
+            machine_file = Path(directory) / "machine.xml"
+            machine_file.write_text(
+                "<Stats><SongScores><Song Dir='Songs/Pack/Song'>"
+                "<Steps StepsType='dance-single' Difficulty='Hard'>"
+                "<HighScoreList><NumTimesPlayed>3</NumTimesPlayed>"
+                "</HighScoreList></Steps></Song></SongScores></Stats>",
+                encoding="utf-8")
+            machine_scores = data.stats_index(machine_file)
+            rows, _ = data.parse_cache_file(cache_file, scores,
+                                            machine_scores=machine_scores)
+        self.assertEqual(rows[0]["Machine Best %"], "")
+        self.assertEqual(rows[0]["Machine Grade"], "")
+
+    def test_merge_machine_scores_updates_only_the_machine_fields(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache_file = self._write_cache(directory)
+            player_scores = data.stats_index(self._write_stats(
+                directory, "player.xml",
+                [("Hard", "0.95", "Tier02", "")]))
+            machine_a = data.stats_index(self._write_stats(
+                directory, "machine_a.xml",
+                [("Hard", "0.96", "Tier02", "")]))
+            machine_b = data.stats_index(self._write_stats(
+                directory, "machine_b.xml",
+                [("Hard", "0.99", "Tier01", ""),
+                 ("Challenge", "0.85", "Tier05", "")]))
+            rows, _ = data.parse_cache_file(cache_file, player_scores,
+                                            machine_scores=machine_a)
+            changed, changed_keys = data.merge_machine_scores(rows, machine_b)
+        # Both charts gained a machine best (Hard improved, Challenge is new).
+        self.assertEqual(changed, 2)
+        self.assertEqual(len(changed_keys), 2)
+        self.assertEqual(rows[0]["Machine Best %"], 99.0)
+        self.assertEqual(rows[1]["Machine Best %"], 85.0)
+        # The player fields are untouched by the machine merge.
+        self.assertEqual(rows[0]["Best %"], 95.0)
+        self.assertEqual(rows[1]["Best %"], "")
+
+    def test_merge_machine_scores_blanks_fields_when_the_machine_score_is_gone(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache_file = self._write_cache(directory)
+            player_scores = data.stats_index(self._write_stats(
+                directory, "player.xml",
+                [("Hard", "0.95", "Tier02", "")]))
+            machine_scores = data.stats_index(self._write_stats(
+                directory, "machine.xml",
+                [("Hard", "0.99", "Tier01", "")]))
+            rows, _ = data.parse_cache_file(cache_file, player_scores,
+                                            machine_scores=machine_scores)
+            changed, _ = data.merge_machine_scores(rows, {})
+        self.assertEqual(changed, 1)
+        self.assertEqual(rows[0]["Machine Best %"], "")
+        self.assertEqual(rows[0]["Machine Grade"], "")
+
+    def test_merge_scores_with_machine_counts_a_row_changed_in_both_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache_file = self._write_cache(directory)
+            player_a = data.stats_index(self._write_stats(
+                directory, "player_a.xml",
+                [("Hard", "0.95", "Tier02", "")]))
+            player_b = data.stats_index(self._write_stats(
+                directory, "player_b.xml",
+                [("Hard", "0.96", "Tier02", "")]))
+            machine_a = data.stats_index(self._write_stats(
+                directory, "machine_a.xml",
+                [("Hard", "0.98", "Tier01", "")]))
+            machine_b = data.stats_index(self._write_stats(
+                directory, "machine_b.xml",
+                [("Hard", "0.99", "Tier01", "")]))
+            rows, _ = data.parse_cache_file(cache_file, player_a,
+                                            machine_scores=machine_a)
+            # Hard's player and machine scores both improved: one chart
+            # updated, not two.
+            changed, changed_keys = data.merge_scores(
+                rows, player_b, machine_scores=machine_b)
+        self.assertEqual(changed, 1)
+        self.assertEqual(len(changed_keys), 1)
+        self.assertEqual(rows[0]["Best %"], 96.0)
+        self.assertEqual(rows[0]["Machine Best %"], 99.0)
+
+    def test_pool_task_applies_the_machine_scores_from_the_initializer(self):
+        fixture = Path(__file__).parent / "fixtures" / "plain_tune.cache"
+        saved = (data._worker_scores, data._worker_edit_index,
+                 data._worker_machine_scores, data._worker_machine_edit_index)
+        self.addCleanup(lambda: setattr(data, "_worker_scores", saved[0]))
+        self.addCleanup(lambda: setattr(data, "_worker_edit_index", saved[1]))
+        self.addCleanup(lambda: setattr(data, "_worker_machine_scores", saved[2]))
+        self.addCleanup(lambda: setattr(data, "_worker_machine_edit_index", saved[3]))
+        scores = {
+            ("fixture pack/plain tune", "dance-single", "beginner"): {
+                "Score": "123456", "Grade": "Tier05", "PercentDP": "0.98", "plays": "2",
+            }
+        }
+        machine_scores = {
+            ("fixture pack/plain tune", "dance-single", "beginner"): {
+                "Score": "999999", "Grade": "Tier01", "PercentDP": "0.99", "plays": "9",
+            }
+        }
+        data._init_pool_worker(scores, machine_scores)
+        _index, rows, _blocks = data.parse_cache_file_task(3, str(fixture))
+        expected_rows, _ = data.parse_cache_file(fixture, scores,
+                                                 machine_scores=machine_scores)
+        self.assertEqual(rows, expected_rows)
+        beginner = [row for row in rows if row["Difficulty"] == "Beginner"][0]
+        self.assertEqual(beginner["Machine Best %"], 99.0)
+        self.assertEqual(beginner["Machine Grade"], "★★★★")
+
+
 class BpmTests(unittest.TestCase):
     def test_cache_exposes_bpm_range(self):
         with tempfile.TemporaryDirectory() as directory:
