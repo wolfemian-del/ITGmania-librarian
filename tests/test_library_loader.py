@@ -1197,15 +1197,27 @@ class ScoresSyncTests(unittest.TestCase):
             instance._load_generation = 2  # a newer Load / refresh exists
             instance._sync_in_flight = True
             instance.rows = rows
+            instance._scan_in_flight = False
+            instance.cache_var = Mock()
+            instance.cache_var.get.return_value = str(cache_dir)
+            instance.stats_var = Mock()
+            instance.stats_var.get.return_value = str(stats_file)
             instance.on_library_changed = Mock()
             instance.set_sync_menu_state = Mock()
             instance.progress = Mock()
             instance.status = Mock()
+            # A snapshot already on disk (a real Load -> Sync session):
+            # the superseded sync must not overwrite it.
+            snapshot_path = root / "library_cache.json"
+            instance.snapshot_store.write(
+                cache_dir, stats_file, rows, 0, 0, 0, False, 0)
+            seeded = snapshot_path.read_bytes()
             instance._sync_scores_worker(cache_dir, stats_file, rows, generation=1)
 
-            # No snapshot is written for a superseded sync.
-            self.assertFalse((root / "library_cache.json").exists())
-            # But the worker delivers, so the flag can be cleared.
+            # No snapshot is written for a superseded sync — the seeded
+            # file is untouched, not just absent.
+            self.assertEqual(snapshot_path.read_bytes(), seeded)
+            # The worker delivers, so the flag can be cleared.
             queued = []
             while not instance._load_results.empty():
                 queued.append(instance._load_results.get_nowait())
@@ -1214,11 +1226,28 @@ class ScoresSyncTests(unittest.TestCase):
             self.assertEqual(kind, "scores_synced")
             self.assertEqual(kwargs["generation"], 1)
             self.assertEqual(kwargs["refreshed_at"], "")
-            # Delivering it clears the flag (the stale branch).
-            instance._scores_synced(*args, **kwargs)
+            self.assertEqual(kwargs["cache_error"], "")
+            # The poll loop dispatches the delivery to the real handler
+            # (not a direct call): re-queue it and let
+            # _poll_load_results deliver it.
+            instance._load_results.put(queued[0])
+            # A Load that already delivered replaced the rows: the stale
+            # branch must refresh from the current rows, not the stale
+            # delivered ones.
+            new_rows = [{"Title": "Replacement"}]
+            instance.rows = new_rows
+            instance._poll_load_results()
             self.assertFalse(instance._sync_in_flight)
             instance.on_library_changed.assert_called_once_with(
-                instance.rows, preserve_selection=True, changed_keys=None)
+                new_rows, preserve_selection=True, changed_keys=None)
+            instance.set_sync_menu_state.assert_not_called()
+            instance.progress.stop.assert_not_called()
+            instance.status.set.assert_not_called()
+            # And a later sync is no longer refused: it starts.
+            with patch.object(loader.threading, "Thread") as mock_thread:
+                instance.sync_scores()
+            self.assertTrue(instance._sync_in_flight)
+            mock_thread.assert_called_once()
 
     def test_sync_worker_malformed_stats_fails_without_changes_or_save(self):
         with tempfile.TemporaryDirectory() as directory:
