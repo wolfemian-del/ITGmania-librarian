@@ -1981,10 +1981,13 @@ class LiveBannerStripWidthTests(unittest.TestCase):
             return app.LibraryApp(root)
 
     def _min_tree_width(self, application):
-        return geometry.scale_pixels(library_tree._TREE_MIN_WIDTH,
-                                     application._dpi_scale)
+        # The strip's measured minimum: the whole tree container
+        # (columns plus scrollbar and border), not just the column
+        # sum (issue #303, Revision 2).
+        return application._tree.strip._tree_min_width_px
 
-    def _wait_for_widths(self, root, application, timeout=10):
+    def _wait_for_widths(self, root, application, timeout=10,
+                         expect_image=True):
         """Run mainloop until the tree keeps its minimum width, or
         the deadline — the async banner decode and the resize re-fit
         both have to settle before the widths are measured."""
@@ -1997,7 +2000,7 @@ class LiveBannerStripWidthTests(unittest.TestCase):
             root.update_idletasks()
             container = tree.tree.master
             frame = tree._parent
-            if (strip._image is not None
+            if ((strip._image is not None) == expect_image
                     and container.winfo_width() >= min_tree
                     and strip._frame.winfo_width()
                     <= frame.winfo_width() - min_tree) or \
@@ -2009,20 +2012,32 @@ class LiveBannerStripWidthTests(unittest.TestCase):
         root.after(50, check)
         root.mainloop()
 
-    def _assert_widths(self, application):
+    def _assert_widths(self, application, expect_image=True):
         tree = application._tree
         strip = tree.strip
         min_tree = self._min_tree_width(application)
         container = tree.tree.master
         frame = tree._parent
-        self.assertIsNotNone(strip._image)
+        if expect_image:
+            self.assertIsNotNone(strip._image)
+        else:
+            self.assertIsNone(strip._image)
         self.assertGreaterEqual(container.winfo_width(), min_tree)
         self.assertLessEqual(strip._frame.winfo_width(),
                              frame.winfo_width() - min_tree)
-        # The tree's columns are readable, not collapsed to Tk's
-        # 20-pixel minimums.
-        self.assertGreater(tree.tree.column("#0", "width"), 20)
-        self.assertGreater(tree.tree.column("Folder", "width"), 20)
+        # The columns keep their full configured width in total,
+        # not squeezed by the scrollbar (Revision 2): the minimum
+        # covers the whole tree container. Tk's stretch redistributes
+        # the individual widths through resize cycles, so the sum is
+        # the invariant, not each column — and every column stays
+        # readable, not collapsed to Tk's 20-pixel minimums.
+        self.assertGreaterEqual(
+            sum(tree.tree.column(c, "width")
+                for c in ("#0", "Folder", "Songs")),
+            sum(geometry.scale_pixels(w, application._dpi_scale)
+                for w in (280, 160, 60)))
+        for column in ("#0", "Folder", "Songs"):
+            self.assertGreater(tree.tree.column(column, "width"), 20)
 
     def test_the_tree_keeps_its_minimum_width_at_900px(self):
         if app.tk is None:
@@ -2048,9 +2063,16 @@ class LiveBannerStripWidthTests(unittest.TestCase):
                         display_title="Alpha", sort_title="Alpha",
                         folder=Path(directory),
                         folders=(Path(directory),),
-                        banner_path=banner)}
+                        banner_path=banner),
+                    "Beta": packs.PackInfo(
+                        pack="Beta", series="S",
+                        display_title="Beta", sort_title="Beta",
+                        folder=Path(directory),
+                        folders=(Path(directory),),
+                        banner_path=None)}
                 application._filter.set_rows(
-                    LiveTreeViewSwitchTests._rows(("Song A", "Alpha")))
+                    LiveTreeViewSwitchTests._rows(
+                        ("Song A", "Alpha"), ("Song B", "Beta")))
                 root.update()
                 tree = application._tree
 
@@ -2073,6 +2095,21 @@ class LiveBannerStripWidthTests(unittest.TestCase):
                 root.update()
                 self._wait_for_widths(root, application)
                 self._assert_widths(application)
+                # A pack with no banner: the placeholder strip keeps
+                # the same widths — its "No banner" label wraps at
+                # the cap, not at its natural width (Revision 2).
+                def select_beta():
+                    series = tree.tree.get_children("")[0]
+                    for pack in tree.tree.get_children(series):
+                        if tree.tree.item(pack, "text") == "Beta":
+                            tree.tree.selection_set(pack)
+                            tree.tree.focus(pack)
+                            break
+
+                root.after(200, select_beta)
+                self._wait_for_widths(root, application,
+                                      expect_image=False)
+                self._assert_widths(application, expect_image=False)
         finally:
             root.destroy()
 
