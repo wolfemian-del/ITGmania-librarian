@@ -1181,7 +1181,12 @@ class ScoresSyncTests(unittest.TestCase):
             self.assertIs(instance._filter._rows, loaded.rows)
             self.assertEqual(instance._filter.filter_rows(), rows)
 
-    def test_sync_worker_superseded_does_not_save_or_deliver(self):
+    def test_sync_worker_superseded_does_not_save_but_delivers_for_the_flag(self):
+        # Issue #279: a Load superseding the sync used to leave the
+        # worker returning silently, so _sync_in_flight stayed set and
+        # every later sync was refused until the app restarted. The
+        # worker now queues a stale scores_synced delivery, and the
+        # stale branch of _scores_synced clears the flag.
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             cache_dir, stats_file = self._write_song(root)
@@ -1190,10 +1195,30 @@ class ScoresSyncTests(unittest.TestCase):
             self._fresh_stats(stats_file)
             instance = self._sync_instance(root, rows)
             instance._load_generation = 2  # a newer Load / refresh exists
+            instance._sync_in_flight = True
+            instance.rows = rows
+            instance.on_library_changed = Mock()
+            instance.set_sync_menu_state = Mock()
+            instance.progress = Mock()
+            instance.status = Mock()
             instance._sync_scores_worker(cache_dir, stats_file, rows, generation=1)
 
+            # No snapshot is written for a superseded sync.
             self.assertFalse((root / "library_cache.json").exists())
-            self.assertTrue(instance._load_results.empty())
+            # But the worker delivers, so the flag can be cleared.
+            queued = []
+            while not instance._load_results.empty():
+                queued.append(instance._load_results.get_nowait())
+            self.assertEqual(len(queued), 1)
+            kind, args, kwargs = queued[0]
+            self.assertEqual(kind, "scores_synced")
+            self.assertEqual(kwargs["generation"], 1)
+            self.assertEqual(kwargs["refreshed_at"], "")
+            # Delivering it clears the flag (the stale branch).
+            instance._scores_synced(*args, **kwargs)
+            self.assertFalse(instance._sync_in_flight)
+            instance.on_library_changed.assert_called_once_with(
+                instance.rows, preserve_selection=True, changed_keys=None)
 
     def test_sync_worker_malformed_stats_fails_without_changes_or_save(self):
         with tempfile.TemporaryDirectory() as directory:
