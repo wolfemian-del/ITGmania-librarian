@@ -29,7 +29,9 @@ from __future__ import annotations
 
 import csv
 import os
+import queue
 import sys
+import threading
 
 try:
     from PIL import ImageTk
@@ -95,6 +97,24 @@ from itgmania_library.library_stores import (
     _valid_window_geometry,
     _valid_window_position,
 )
+
+
+def _pack_data_roots(cache_dir, install_songs_dir):
+    """The ordered song roots for a pack-data read.
+
+    A small composition (Proposal 0025, D8; Proposal 0026, D1): the
+    cache dir gives the user-data root, and the saved install Songs
+    folder gives the install root. It runs on the UI thread, because
+    it needs the settings values, but it only does a handful of path
+    checks and two small INI reads — the slow part, reading each
+    pack's Pack.ini, stays on the worker in `library_packs`.
+    """
+    cache_path = (Path(cache_dir) if cache_dir
+                  else first_existing_directory(cache_dir_candidates()))
+    songs_dir, install_root = find_install_songs_dir(
+        (install_songs_dir or "").strip() or None)
+    return song_roots(cache_path, install_root=install_root,
+                      install_songs_dir=songs_dir)
 
 
 class LibraryApp:
@@ -1042,20 +1062,26 @@ class LibraryApp:
             else self.table_frame
 
     def _refresh_pack_data(self):
-        """Re-read the Pack.ini data for the loaded library.
+        """Ask the pack-data worker to re-read the Pack.ini data.
 
         The pack names come from the filter's rows and the roots from
         the selected cache dir (plus the install root, as the song
         page derives it), so a load that changes the packs or the
-        roots gives the tree fresh data. A read is ~207 small Pack.ini
-        files plus a directory listing per pack, cheap on a local
-        disk, and it runs on a load and on view open, never inside the
-        scan (Proposal 0025, D8). A bare instance built for a test may
-        have no filter; that is "no packs to read", not an error.
+        roots gives the tree fresh data. The read itself runs on the
+        pack-data worker (Proposal 0025, D8) and the result is applied
+        on the UI thread with a generation guard, the same shape the
+        banner strip uses for off-thread decodes — so this returns at
+        once and never blocks the window, even on a slow Songs folder.
+        Until the result arrives the tree shows the packs it already
+        knows (a pack with no data yet shows under its folder name, no
+        series, no banner). A bare instance built for a test may have
+        no filter; that is "no packs to read", not an error.
         """
         library_filter = getattr(self, "_filter", None)
         if library_filter is None:
             return
+        self._ensure_pack_data_worker()
+        self._pack_data_generation += 1
         rows = library_filter.library_rows()
         pack_names = {row.get("Pack") or "" for row in rows}
         # A bare instance built for a test may not have the path
@@ -1064,14 +1090,100 @@ class LibraryApp:
         # rule).
         cache_var = getattr(self, "cache_var", None)
         cache_dir = cache_var.get().strip() if cache_var is not None else ""
-        cache_path = (Path(cache_dir) if cache_dir
-                      else first_existing_directory(cache_dir_candidates()))
-        songs_dir, install_root = find_install_songs_dir(
-            self._install_songs_dir_value().strip() or None)
-        self._pack_data = library_packs.read_pack_data(
-            pack_names,
-            song_roots(cache_path, install_root=install_root,
-                       install_songs_dir=songs_dir))
+        install_var = getattr(self, "install_songs_var", None)
+        install_songs_dir = (install_var.get()
+                             if install_var is not None else "")
+        # The roots are built here, on the UI thread, and passed in:
+        # the worker only does the slow Pack.ini read. (The layer
+        # guard forbids the data modules importing each other, so the
+        # composition cannot live in library_packs.)
+        self._pack_data_queue.put((
+            self._pack_data_generation, pack_names,
+            _pack_data_roots(cache_dir, install_songs_dir)))
+
+    def _ensure_pack_data_worker(self):
+        """Start the pack-data worker (Proposal 0025, D8), once.
+
+        The worker reads Pack.ini files off the UI thread, one
+        request at a time; the UI thread drains its results on a
+        timer (see _poll_pack_data). A bare instance built for a test
+        has no root, so the poll is only scheduled when one exists —
+        tests drive _poll_pack_data directly.
+        """
+        if getattr(self, "_pack_data_queue", None) is not None:
+            return
+        self._pack_data_queue = queue.Queue()
+        self._pack_data_results = queue.Queue()
+        self._pack_data_generation = 0
+        thread = threading.Thread(target=self._run_pack_data_worker,
+                                  daemon=True)
+        thread.start()
+        root = getattr(self, "root", None)
+        if root is not None:
+            root.after(30, self._poll_pack_data)
+
+    def _run_pack_data_worker(self):
+        """The pack-data worker: one read at a time, off the UI thread.
+
+        Only the latest queued request matters, so the queue is
+        drained before each read, and a result for an older generation
+        is ignored on arrival (see _apply_pack_data). The read is
+        handed back through a results queue the UI thread drains on a
+        timer — Tk is not thread-safe, and calling `after` from a
+        worker thread is silently dropped by some Tk builds (Tk 9.0),
+        so the worker never touches Tk. A read that fails unexpectedly
+        must not end the worker thread: the tree keeps its
+        placeholders, and the next load still reads.
+        """
+        while True:
+            request = self._pack_data_queue.get()
+            while True:
+                try:
+                    request = self._pack_data_queue.get_nowait()
+                except queue.Empty:
+                    break
+            generation, pack_names, roots = request
+            try:
+                pack_data = library_packs.read_pack_data(pack_names, roots)
+            except Exception:
+                pack_data = None
+            self._pack_data_results.put((generation, pack_data))
+
+    def _poll_pack_data(self):
+        """Drain finished pack reads to the tree, on the UI thread.
+
+        The worker hands results back through a queue (see
+        _run_pack_data_worker), and this poll — scheduled on a 30 ms
+        timer, the banner strip's pattern — delivers them. It runs for
+        the life of the app.
+        """
+        while True:
+            try:
+                generation, pack_data = self._pack_data_results.get_nowait()
+            except queue.Empty:
+                break
+            self._apply_pack_data(generation, pack_data)
+        root = getattr(self, "root", None)
+        if root is not None:
+            root.after(30, self._poll_pack_data)
+
+    def _apply_pack_data(self, generation, pack_data):
+        """Apply a finished pack read, on the UI thread.
+
+        A result for an older generation (a load or view switch has
+        since asked for a newer read) is ignored, and a failed read
+        (None) leaves the tree as it is. A current result replaces
+        the pack data and refreshes the tree, if the tree view is
+        active — in flat mode the tree refreshes when the view opens.
+        """
+        if generation != getattr(self, "_pack_data_generation", None):
+            return
+        if pack_data is None:
+            return
+        self._pack_data = pack_data
+        tree = getattr(self, "_tree", None)
+        if tree is not None and self._tree_view_active():
+            tree.refresh_tree()
 
     def _apply_view_controls(self):
         """Set the view-dependent controls from the active view.
@@ -1239,13 +1351,16 @@ class LibraryApp:
             self._filter.set_rows(rows)
             self._filter.set_choices(rows)
             # A load may have changed the packs, so the Pack.ini data
-            # is re-read before the batch exit notifies the tree: the
-            # tree's refresh then sees fresh data (Proposal 0025, D8).
-            # Only when the tree is active, though — in flat mode the
-            # read would block the load for data nothing shows, and
-            # the view switch re-reads on open anyway.
-            if self._tree_view_active():
-                self._refresh_pack_data()
+            # is re-read (Proposal 0025, D8): the read runs on the
+            # worker thread, so it is unconditional now — in flat mode
+            # it no longer blocks the load for data nothing shows. The
+            # old mapping is cleared first, so the tree's refresh on
+            # the batch exit shows placeholders, not the previous
+            # library's series and banners, until the new data arrives
+            # — and a failed read leaves placeholders, not stale data
+            # (ChatGPT-6's finding 1 on #322).
+            self._pack_data = {}
+            self._refresh_pack_data()
         if self.course_builder is not None:
             # A fresh library may no longer match a course queue built from the old
             # one; the builder asks the user what to do with it (issue #82).
