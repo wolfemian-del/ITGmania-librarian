@@ -12,8 +12,6 @@ arithmetic lives in library_distribution.py; this module is the Tk side.
 
 from __future__ import annotations
 
-from pathlib import Path
-
 try:
     import tkinter as tk
 except ImportError:
@@ -27,53 +25,6 @@ except ImportError:
 Figure = None
 FigureCanvasTkAgg = None
 MATPLOTLIB_AVAILABLE = None
-
-# The chart's family (issue #267): the bundled Barlow Condensed, matching
-# the rest of the app. Set on the figure only when the bundled files
-# actually register with matplotlib; otherwise the chart keeps DejaVu Sans.
-_CHART_FONT_FAMILY = "Barlow Condensed"
-
-
-def _register_chart_fonts():
-    """Register the bundled Barlow files with matplotlib, best-effort.
-
-    Returns True when the chart family resolves to a bundled file, and
-    sets matplotlib's font family for the chart. Never raises: a missing
-    file, or a matplotlib that cannot take the font, leaves the chart on
-    DejaVu Sans — the same fallback-by-design as the Tk fonts. The font
-    paths come from the loader's module-relative default, never a setting
-    or a hardcoded path.
-    """
-    try:
-        import matplotlib
-        from matplotlib import font_manager
-        from itgmania_library import library_fonts
-    except ImportError:
-        return False
-    try:
-        paths = [Path(p) for p in library_fonts.barlow_font_files()]
-        added = 0
-        for path in paths:
-            try:
-                font_manager.fontManager.addfont(str(path))
-                added += 1
-            except Exception:
-                pass
-        if added == 0:
-            return False
-        try:
-            found = font_manager.findfont(
-                _CHART_FONT_FAMILY, fallback_to_default=False)
-        except Exception:
-            return False
-        if Path(found) not in paths:
-            # It resolves, but not to our bundled files (a system Barlow
-            # the app does not own) — do not take the family on its word.
-            return False
-        matplotlib.rcParams["font.family"] = _CHART_FONT_FAMILY
-        return True
-    except Exception:
-        return False
 
 
 def _load_matplotlib():
@@ -90,10 +41,14 @@ def _load_matplotlib():
         else:
             Figure, FigureCanvasTkAgg = figure_class, canvas_class
             MATPLOTLIB_AVAILABLE = True
-            _register_chart_fonts()
+            # The chart's Barlow Condensed registration lives in the
+            # Tk-free chart-fonts module (issue #267); the panel only
+            # calls it here, on first matplotlib use.
+            library_chart_fonts.register_chart_fonts()
     return MATPLOTLIB_AVAILABLE
 
 from itgmania_library import theme
+from itgmania_library import library_chart_fonts
 from itgmania_library.library_distribution import (
     aggregate_bpm_distribution,
     aggregate_difficulty_distribution,

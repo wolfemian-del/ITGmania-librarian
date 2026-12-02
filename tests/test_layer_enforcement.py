@@ -64,6 +64,7 @@ LAYERS = {
     "library_sources": 2,
     "library_dialog_query": 2,
     "library_distribution": 2,
+    "library_chart_fonts": 2,
     "library_media": 2,
     "library_packs": 2,
     "library_images": 2,
