@@ -1626,6 +1626,26 @@ class DiffSortTests(unittest.TestCase):
                          [rows[2], rows[1], rows[0]])
         table.count_label.set.assert_called_with("3 charts shown · 3 total")
 
+    def test_machine_grade_sorts_by_tier_not_as_text(self):
+        # Issue #262, Revision 3 (Greptile P2): the Machine Grade
+        # column must sort by grade tier like the player's Grade
+        # column, not as text — as text, "A" sorts before "S" and one
+        # star before four.
+        rows = diff_rows(("A/1", "dance-single", "Hard", ""),
+                         ("B/2", "dance-single", "Hard", ""),
+                         ("C/3", "dance-single", "Hard", ""))
+        rows[0]["Machine Grade"] = "★"
+        rows[1]["Machine Grade"] = "★★★★"
+        rows[2]["Machine Grade"] = "★★★"
+        table, tree = make_diff_table(rows=rows)
+        with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
+            table.refresh_table()
+        with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
+            table.sort_by("Machine Grade")
+
+        self.assertEqual(tree.shown_rows(table),
+                         [rows[1], rows[2], rows[0]])
+
 
 class DiffSetChildrenTests(unittest.TestCase):
     """A large reorder goes through one set_children call, a small one

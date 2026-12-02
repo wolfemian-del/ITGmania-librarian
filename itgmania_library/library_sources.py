@@ -99,7 +99,11 @@ def machine_stats_index(stats_file: Path) -> dict[tuple, dict]:
         return {}
     try:
         return stats_index(machine_file)
-    except (OSError, ET.ParseError):
+    except (OSError, ET.ParseError, LookupError):
+        # LookupError is an XML declaration naming an encoding Python
+        # does not know: the same failure the sync worker guards
+        # against for the player file, and it must not fail a load or
+        # kill a sync whose player scores are fine.
         return {}
 
 
@@ -202,11 +206,18 @@ def _apply_machine_score_fields(row: dict, score: dict) -> None:
     Only the machine Best % and Grade (issue #262): the raw machine
     Score is dance-points-based and only comparable within one chart,
     so it is not a column. A missing entry blanks them, the way
-    _apply_score_fields blanks the player fields for an unscored chart.
+    _apply_score_fields blanks the player fields for an unscored chart
+    — and so does an entry with no PercentDP record: an empty
+    HighScoreList still produces an entry (plays and last played, no
+    score), and writing Best % 0.0 for it would show "Machine 0%" on
+    the song page for a chart the machine has never scored.
     """
+    has_best = score.get("PercentDP") not in (None, "")
     percent = number(score.get("PercentDP")) * 100
-    row["Machine Grade"] = GRADE_NAMES.get(score.get("Grade", ""), score.get("Grade", ""))
-    row["Machine Best %"] = round(percent, 2) if score else ""
+    row["Machine Grade"] = (
+        GRADE_NAMES.get(score.get("Grade", ""), score.get("Grade", ""))
+        if has_best else "")
+    row["Machine Best %"] = round(percent, 2) if has_best else ""
 
 
 # The fields _apply_machine_score_fields owns, used to count changed rows.

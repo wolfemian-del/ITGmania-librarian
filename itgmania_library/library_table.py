@@ -637,7 +637,7 @@ class LibraryTable:
                     reverse=descending)
             elif column == "BPM":
                 present.sort(key=bpm_sort_key, reverse=descending)
-            elif column == "Grade":
+            elif column in ("Grade", "Machine Grade"):
                 present.sort(
                     key=lambda row: grade_sort_key(row.get(column, "")),
                     reverse=descending)

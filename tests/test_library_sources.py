@@ -1643,6 +1643,23 @@ class MachineScoresTests(unittest.TestCase):
             player.write_text("<Stats/>", encoding="utf-8")
             self.assertEqual(data.machine_stats_index(player), {})
 
+    def test_machine_index_is_empty_for_an_unsupported_encoding(self):
+        # Revision 3 (Greptile P1): an XML declaration naming an
+        # encoding Python does not know raises LookupError, which the
+        # machine read must treat as no machine scores — not fail the
+        # load or kill the sync whose player scores are fine.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            machine = root / "Save" / "MachineProfile"
+            machine.mkdir(parents=True)
+            (machine / "Stats.xml").write_bytes(
+                b'<?xml version="1.0" encoding="unsupported-encoding"?>'
+                b"<Stats><SongScores/></Stats>")
+            player = root / "Save" / "LocalProfiles" / "Ian_Pad" / "Stats.xml"
+            player.parent.mkdir(parents=True)
+            player.write_text("<Stats/>", encoding="utf-8")
+            self.assertEqual(data.machine_stats_index(player), {})
+
     def test_machine_index_parses_the_same_shape_as_the_player_file(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1692,6 +1709,29 @@ class MachineScoresTests(unittest.TestCase):
                 directory, "player.xml",
                 [("Hard", "0.95", "Tier02", "")]))
             rows, _ = data.parse_cache_file(cache_file, scores)
+        self.assertEqual(rows[0]["Machine Best %"], "")
+        self.assertEqual(rows[0]["Machine Grade"], "")
+
+    def test_parse_blanks_the_machine_fields_for_an_empty_machine_high_score_list(self):
+        # Revision 3 (Greptile P2): an empty HighScoreList still
+        # produces an entry (plays, no PercentDP); the machine fields
+        # must stay blank, not read as a 0.0 best the song page would
+        # show as "Machine 0%".
+        with tempfile.TemporaryDirectory() as directory:
+            cache_file = self._write_cache(directory)
+            scores = data.stats_index(self._write_stats(
+                directory, "player.xml",
+                [("Hard", "0.95", "Tier02", "")]))
+            machine_file = Path(directory) / "machine.xml"
+            machine_file.write_text(
+                "<Stats><SongScores><Song Dir='Songs/Pack/Song'>"
+                "<Steps StepsType='dance-single' Difficulty='Hard'>"
+                "<HighScoreList><NumTimesPlayed>3</NumTimesPlayed>"
+                "</HighScoreList></Steps></Song></SongScores></Stats>",
+                encoding="utf-8")
+            machine_scores = data.stats_index(machine_file)
+            rows, _ = data.parse_cache_file(cache_file, scores,
+                                            machine_scores=machine_scores)
         self.assertEqual(rows[0]["Machine Best %"], "")
         self.assertEqual(rows[0]["Machine Grade"], "")
 
