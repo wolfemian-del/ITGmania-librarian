@@ -11,10 +11,13 @@ The list is built from the names consumers actually import, not from
 `__all__`: five of them (`_normalized_source_path`, `_settings_file_path`,
 `_valid_window_geometry`, `_valid_column_width`, `_quote_for_search`) are
 not in `__all__`, and a pin built from `__all__` alone would have let a
-move drop them silently. The stdlib module attributes the namespace-patch
-tests read (`data.sys`, `data.ctypes`) are deliberately not in this list —
-those tests themselves fail loudly if they go missing, and they are not
-names this file defines.
+move drop them silently. The one exception is `library_media` (issue
+#261): its pin covers the module's public surface, all thirteen names
+in `__all__`, of which five no app module imports directly — so for
+that module the list is the public surface, not just consumer imports.
+The stdlib module attributes the namespace-patch tests read (`data.sys`,
+`data.ctypes`) are deliberately not in this list — those tests themselves
+fail loudly if they go missing, and they are not names this file defines.
 """
 
 import unittest
@@ -183,7 +186,11 @@ class ImportSurfaceTests(unittest.TestCase):
         # issue lists eleven names; `find_install_songs_dir` and
         # `install_songs_dir_for_exe` joined `__all__` later (Proposal
         # 0025 D6, Proposal 0026) and are consumed by the app too, so
-        # the pin covers all thirteen.
+        # the pin covers all thirteen. Five of the thirteen are public
+        # surface only — `AUDIO_EXTENSIONS`, `IMAGE_EXTENSIONS`,
+        # `SongMedia`, `normalize_sample_window`, `resolve_media_file`
+        # — no app module imports them directly; they are used inside
+        # the module, returned as data, or used by tests.
         self._assert_resolve((
             "AUDIO_EXTENSIONS",
             "IMAGE_EXTENSIONS",
