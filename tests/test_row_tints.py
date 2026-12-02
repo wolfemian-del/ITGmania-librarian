@@ -123,10 +123,13 @@ class SelectedRowTintTests(unittest.TestCase):
 
     def test_forget_of_an_untracked_row_with_the_tag_clears_it(self):
         # PR #283 Revision 1 (Claude's fuzz finding): a row selected
-        # while a refresh walk is still running is dropped from the
-        # tracking by the walk's final reset, so by detach time the
-        # tracker has already lost it — forget() must still take its
+        # while a refresh walk is still running used to be dropped from
+        # the tracking by the walk's final reset, so by detach time the
+        # tracker had already lost it — forget() must still take its
         # white tag off, or the row comes back white while unselected.
+        # Issue #284 fixed the reset to use the current selection, so
+        # the walk no longer drops it; the unconditional clear stays
+        # as a safety net for any other path that loses the tracking.
         tint, tree, store = self._tint_with_store()
         store["0"] = ("diff_Hard", row_tints.SELECTED_ROW_TAG)
 

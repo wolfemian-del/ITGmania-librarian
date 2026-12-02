@@ -2697,8 +2697,8 @@ class DetachSelectionTests(unittest.TestCase):
         self.assertIn(victim, table._tree_tint.items)
         self.assertIn(row_tints.SELECTED_ROW_TAG,
                       tree.item(victim, "tags"))
-        # Narrow to Easy: the victim is detached. forget() must take
-        # the tag off even though the tracker no longer knows it.
+        # Narrow to Easy: the victim is detached. forget() takes the
+        # tag off, and the tracker drops it with the detach.
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
             table._filter.diff_var.set("Easy")
         self.assertIn(victim, table._tree_item_detached)
@@ -2751,6 +2751,55 @@ class DetachSelectionTests(unittest.TestCase):
         self.assertNotIn(victim, table._tree_tint.items)
         self.assertNotIn(row_tints.SELECTED_ROW_TAG,
                          tree.item(victim, "tags"))
+        assert_detach_invariants(self, table, tree)
+
+    def test_row_deselected_mid_walk_then_reselected_regains_the_white_tag(self):
+        # Issue #284, reverse direction: a row selected before the
+        # walk, deselected mid-walk, used to be put back in the tint
+        # tracking by the walk's final reset to the start-of-walk
+        # snapshot — tracked but untagged — so re-selecting it
+        # afterwards no-opped in on_select and the tag never came
+        # back. The final reset now uses the tree's current selection,
+        # so the tracker drops the deselected row and the re-select
+        # re-applies its tag.
+        rows = detach_spec_rows(60, easy_indices=set(range(50, 60)))
+        table, tree = load_detach_table(rows)
+        victim = next(item for item, row in table._tree_item_rows.items()
+                      if row is rows[10])
+        # Select the victim before the walk.
+        tree.selection_add(victim)
+        table._tree_tint.on_select()
+        self.assertIn(row_tints.SELECTED_ROW_TAG,
+                      tree.item(victim, "tags"))
+        # A preserving refresh (the sort path) with a zero budget:
+        # the walk keeps the selection, places one item, and schedules
+        # a continuation — the walk is now in flight. A filter narrow
+        # would not do: it drops the selection itself, so there would
+        # be nothing to deselect mid-walk.
+        with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 0):
+            table.refresh_table(preserve_selection=True, changed_keys=set())
+        continuation = table._parent.after.call_args.args[1]
+        self.assertIn(victim, tree.selection())
+        # Deselect the victim mid-walk, the way a user click elsewhere
+        # would.
+        tree.selection_remove(victim)
+        table._tree_tint.on_select()
+        self.assertNotIn(row_tints.SELECTED_ROW_TAG,
+                         tree.item(victim, "tags"))
+        # Run the continuation: the walk finishes. The tracker must
+        # not re-admit the victim (it is not in the tree's current
+        # selection), so the tag and the tracking agree.
+        with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
+            continuation()
+        self.assertNotIn(victim, table._tree_tint.items)
+        self.assertNotIn(row_tints.SELECTED_ROW_TAG,
+                         tree.item(victim, "tags"))
+        # Re-select the victim: the tag comes back.
+        tree.selection_add(victim)
+        table._tree_tint.on_select()
+        self.assertIn(victim, table._tree_tint.items)
+        self.assertIn(row_tints.SELECTED_ROW_TAG,
+                      tree.item(victim, "tags"))
         assert_detach_invariants(self, table, tree)
 
     def test_visible_row_keeps_selection_across_a_sync(self):
