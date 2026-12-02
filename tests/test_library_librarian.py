@@ -1520,12 +1520,20 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
                               application._table.tree)
                 application.show_tree_view.set(True)
                 application._switch_view()
-                root.update()
+                # Pump, not a single update: the focus move is deferred
+                # to idle time, and on Windows the single update after
+                # the switch did not give the callback and window
+                # activation time to settle — Codex's Rev 2 run saw a
+                # leftover toplevel Entry here, while the Enter test,
+                # which pumps, passed there.
+                self.pump_until(
+                    root, lambda: root.focus_get() is application._tree.tree)
                 self.assertIs(root.focus_get(),
                               application._tree.tree)
                 application.show_tree_view.set(False)
                 application._switch_view()
-                root.update()
+                self.pump_until(
+                    root, lambda: root.focus_get() is application._table.tree)
                 self.assertIs(root.focus_get(),
                               application._table.tree)
         finally:
@@ -2053,6 +2061,12 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
                 with patch.object(app.LibraryApp, "_settings_file_path",
                                  staticmethod(lambda: settings_path)):
                     application = app.LibraryApp(root)
+                # focus_force makes the test window the active one, so
+                # the startup branch's deferred focus_set() lands (the
+                # same idiom as the switch test's setup; Gemini's Rev 2
+                # finding — without it the assertion could see a
+                # leftover widget under full-suite load or on Windows).
+                root.focus_force()
                 root.update()
                 self.assertIs(root.focus_get(),
                               application._tree.tree)

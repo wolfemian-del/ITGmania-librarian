@@ -1209,10 +1209,11 @@ class LibraryApp:
         """Move keyboard focus to the active view's Treeview.
 
         Deferred to idle time: the switch is usually invoked from
-        the View menu, and a menu restores focus to the widget that
-        had it before the menu opened when it closes, undoing a
-        focus_set() done inside the command (issue #312, Revision 2
-        — the synchronous move did not survive the menu on Windows).
+        the View menu, and on Windows the View menu can restore
+        focus to the widget that had it before the menu opened when
+        it closes, undoing a focus_set() done inside the command
+        (issue #312, Revision 2 — the synchronous move did not
+        survive the menu on Windows).
         The deferred move runs after the menu is gone, and it
         re-reads the active view then, so a second quick switch
         still lands on the final view. A bare instance built for a
@@ -1237,8 +1238,9 @@ class LibraryApp:
         and the tree's frame trade places in the content area, the
         active view refreshes, the keyboard focus moves to the shown
         view, and the choice is saved. The focus move is deferred to
-        idle time (see _focus_active_view): a menu restores focus to
-        the widget that had it before the menu opened when it closes.
+        idle time (see _focus_active_view): on Windows, the View
+        menu can restore focus to the widget that had it before the
+        menu opened when it closes.
         The flat table does not refresh while hidden — its subscribed
         refresh is gated on the view — and resumes when the flat view
         returns.
