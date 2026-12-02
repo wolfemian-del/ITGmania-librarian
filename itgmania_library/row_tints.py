@@ -84,22 +84,26 @@ class SelectedRowTint:
 
         The tag comes off whether or not the tracker knows the item
         (PR #283 Revision 1): a row selected while a refresh walk is
-        still running is dropped from the tracking by the walk's final
-        reset, so by detach time the tracker has already lost it — the
-        old early return left its white tag on, and the row came back
-        white while unselected. The tag is only written when it is
-        actually there, so forgetting an untracked row without the tag
-        changes nothing.
+        still running used to be dropped from the tracking by the
+        walk's final reset, so by detach time the tracker had already
+        lost it — the old early return left its white tag on, and the
+        row came back white while unselected. Issue #284 fixed the
+        reset to use the tree's current selection, so a mid-walk row
+        is no longer dropped; the unconditional clear stays as a
+        safety net for any other path that loses the tracking. The tag
+        is only written when it is actually there, so forgetting an
+        untracked row without the tag changes nothing.
         """
         self.items.discard(item)
         if self._tree is None or not self._tree.exists(item):
             return
-        # Read the item's tags rather than trusting the tracking: a
-        # row selected while a walk is still running is dropped from
-        # the tracking by the walk's final reset, so the tracker may
-        # not know the item carries the tag. The tag is only cleared
-        # when the tree actually reports it — a tree that returns
-        # something other than a tag list has nothing to clear.
+        # Read the item's tags rather than trusting the tracking: the
+        # tracker may not know the item carries the tag (a row
+        # selected while a walk is still running used to be dropped
+        # from the tracking by the walk's final reset before issue
+        # #284 fixed it to use the current selection). The tag is only
+        # cleared when the tree actually reports it — a tree that
+        # returns something other than a tag list has nothing to clear.
         tags = self._tree.item(item, "tags")
         if isinstance(tags, (tuple, list)) and SELECTED_ROW_TAG in tags:
             self._set(item, False)

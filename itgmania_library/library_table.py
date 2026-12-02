@@ -1076,7 +1076,15 @@ class LibraryTable:
                     item for item in placed
                     if item in self._tree_item_detached)
             self._set_final_count(visible)
-            self._tree_tint.reset(selected_items)
+            # Reset to the tree's current selection, not the walk's
+            # start-of-walk snapshot: a row selected mid-walk (issue
+            # #284) is in the tree's selection and carries the tag, so
+            # resetting to the snapshot would drop it from the tracker
+            # while the tag stays — and a later deselect would never
+            # clear the tag, leaving the visible row white while
+            # unselected. The current selection is the ground truth
+            # for which rows carry the tag.
+            self._tree_tint.reset(self.tree.selection())
 
     def _set_final_count(self, rows):
         """The count label's settled text, once a refresh has landed."""

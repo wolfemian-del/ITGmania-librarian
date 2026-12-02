@@ -2664,11 +2664,14 @@ class DetachSelectionTests(unittest.TestCase):
     def test_row_selected_mid_walk_comes_back_untagged(self):
         # PR #283 Revision 1 (Claude's fuzz finding, verified by
         # Muse): a row selected while a refresh walk is still running
-        # is dropped from the tint tracking by the walk's final reset,
-        # so by the time a later refresh detaches it, forget() used to
-        # early-return and leave its white tag on — and the reattach's
-        # compare-then-write saw no difference, so the row came back
-        # white while unselected.
+        # used to be dropped from the tint tracking by the walk's
+        # final reset, so by the time a later refresh detached it,
+        # forget() used to early-return and leave its white tag on —
+        # and the reattach's compare-then-write saw no difference, so
+        # the row came back white while unselected. Issue #284 fixed
+        # the reset to use the tree's current selection, so the
+        # tracker now keeps the mid-walk row; forget() still clears
+        # the tag on detach, and the row comes back untagged.
         rows = detach_spec_rows(60, easy_indices=set(range(50, 60)))
         table, tree = load_detach_table(rows)
         victim = next(item for item, row in table._tree_item_rows.items()
@@ -2685,12 +2688,13 @@ class DetachSelectionTests(unittest.TestCase):
         table._tree_tint.on_select()
         self.assertIn(row_tints.SELECTED_ROW_TAG,
                       tree.item(victim, "tags"))
-        # Run the continuation: the walk finishes and resets the tint
-        # tracking to the selection as it was when the refresh started,
-        # so the tracker loses the victim while the tag stays.
+        # Run the continuation: the walk finishes. The tracker now
+        # keeps the victim (issue #284: the final reset uses the
+        # tree's current selection, not the start-of-walk snapshot),
+        # so the tag and the tracking agree.
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
             continuation()
-        self.assertNotIn(victim, table._tree_tint.items)
+        self.assertIn(victim, table._tree_tint.items)
         self.assertIn(row_tints.SELECTED_ROW_TAG,
                       tree.item(victim, "tags"))
         # Narrow to Easy: the victim is detached. forget() must take
@@ -2705,6 +2709,46 @@ class DetachSelectionTests(unittest.TestCase):
             table._filter.diff_var.set("All difficulties")
         self.assertIn(victim, tree.get_children())
         self.assertNotIn(victim, tree.selection())
+        self.assertNotIn(row_tints.SELECTED_ROW_TAG,
+                         tree.item(victim, "tags"))
+        assert_detach_invariants(self, table, tree)
+
+    def test_row_selected_mid_walk_then_deselected_loses_the_white_tag(self):
+        # Issue #284: a row selected while a refresh walk is still
+        # running used to be dropped from the tint tracking by the
+        # walk's final reset, so when it was deselected afterwards,
+        # on_select never cleared its white tag — the visible,
+        # unselected row stayed white. The walk's final reset now
+        # uses the tree's current selection, so the tracker keeps the
+        # mid-walk row and the deselect clears its tag.
+        rows = detach_spec_rows(60, easy_indices=set(range(50, 60)))
+        table, tree = load_detach_table(rows)
+        victim = next(item for item, row in table._tree_item_rows.items()
+                      if row is rows[10])
+        # Narrow to Hard with a zero budget: the walk places one item
+        # and schedules a continuation — the walk is now in flight.
+        with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 0):
+            table._filter.diff_var.set("Hard")
+        continuation = table._parent.after.call_args.args[1]
+        # Select the victim mid-walk, the way a user click would (real
+        # Tk fires <<TreeviewSelect>>; the fake has no event dispatch,
+        # so drive on_select directly).
+        tree.selection_add(victim)
+        table._tree_tint.on_select()
+        self.assertIn(row_tints.SELECTED_ROW_TAG,
+                      tree.item(victim, "tags"))
+        # Run the continuation: the walk finishes. The tracker now
+        # keeps the victim (it is in the tree's current selection),
+        # so the tag and the tracking agree.
+        with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
+            continuation()
+        self.assertIn(victim, table._tree_tint.items)
+        self.assertIn(row_tints.SELECTED_ROW_TAG,
+                      tree.item(victim, "tags"))
+        # Deselect the victim, the way a user click elsewhere would.
+        tree.selection_remove(victim)
+        table._tree_tint.on_select()
+        self.assertNotIn(victim, table._tree_tint.items)
         self.assertNotIn(row_tints.SELECTED_ROW_TAG,
                          tree.item(victim, "tags"))
         assert_detach_invariants(self, table, tree)
