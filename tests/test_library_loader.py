@@ -878,7 +878,9 @@ class RefreshGenerationTests(unittest.TestCase):
             instance.snapshot_store.write.return_value = "2026-01-01T00:00:00"
             instance.root = Mock()
 
-            row = {"Title": "a", "Course path": "P/S"}
+            row = {"Title": "a", "Course path": "P/S",
+                   "Type": "dance-single", "Difficulty": "Hard",
+                   "Chart": "a"}
             with patch.object(loader, "parse_cache_file", return_value=([row], 3)):
                 instance._load_worker(cache_dir, stats_file, generation=1)
 
@@ -913,7 +915,9 @@ class RefreshGenerationTests(unittest.TestCase):
             instance.snapshot_store.write.return_value = "2026-01-01T00:00:00"
             instance.root = Mock()
 
-            row = {"Title": "a", "Course path": "P/S"}
+            row = {"Title": "a", "Course path": "P/S",
+                   "Type": "dance-single", "Difficulty": "Hard",
+                   "Chart": "a"}
 
             def parse_side_effect(path, scores, edit_index=None, machine_scores=None,
                                   machine_edit_index=None):

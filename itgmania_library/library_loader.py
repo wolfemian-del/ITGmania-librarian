@@ -611,21 +611,18 @@ class LibraryLoader:
             # inline by the parse, so merging them again is a no-op.
             if stats_changed:
                 merge_scores(rows, scores, edit_index)
-            # The machine scores are re-derived over all rows when the
-            # machine file has scores (issue #262): the manifest tracks
-            # only the player Stats.xml, so a machine file that changed
-            # since the snapshot was written has no cheaper signal — and
-            # the merge is one dict lookup per row, the same pass the
-            # player merge already makes when Stats.xml changes.
-            # Reused snapshot rows pick up a new machine best here;
-            # fresh rows were already scored inline by the parse, so
-            # merging them again is a no-op. When there is no machine
-            # file (an empty index) there is nothing to re-derive: a
-            # full parse already blanked the machine fields, and a
-            # machine file that vanishes after a load is not a state
-            # the snapshot can reach while the player file still loads.
-            if machine_scores:
-                merge_machine_scores(rows, machine_scores, machine_edit_index)
+            # The machine scores are re-derived over all rows on every
+            # load (issue #262): the manifest tracks only the player
+            # Stats.xml, so a machine file that changed since the snapshot
+            # was written has no cheaper signal — and the merge is one
+            # dict lookup per row, the same pass the player merge already
+            # makes when Stats.xml changes. Reused snapshot rows pick up
+            # a new machine best here; fresh rows were already scored
+            # inline by the parse, so merging them again is a no-op. The
+            # merge runs even when there is no machine file: a machine
+            # file deleted (or emptied) after a load must blank the
+            # fields on the reused rows, not leave the old best standing.
+            merge_machine_scores(rows, machine_scores, machine_edit_index)
             nested_song_tree = looks_like_song_tree(cache) if not scanned else False
             cache_error = ""
             manifest_error = ""
