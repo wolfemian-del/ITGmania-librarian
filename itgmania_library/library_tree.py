@@ -322,6 +322,7 @@ class LibraryTree:
         self._image_cache = image_cache
         self._song_rows = {}
         self._strip_info = {}
+        self._item_identities = {}
         self._build_tree()
 
     def _build_tree(self):
@@ -403,11 +404,19 @@ class LibraryTree:
         self._count_label.set(count_text)
 
     def _rebuild(self, rows, pack_data):
-        """Replace the tree's rows with the filtered rows' hierarchy."""
+        """Replace the tree's rows with the filtered rows' hierarchy.
+
+        The rebuild deletes every row, so the open rows, the focus,
+        and the selection are snapshotted first and restored after
+        the new rows are in (issue #301): a filter change or a score
+        sync no longer collapses everything the user had open.
+        """
+        snapshot = self._snapshot_state()
         for item in self.tree.get_children():
             self.tree.delete(item)
         self._song_rows = {}
         self._strip_info = {}
+        self._item_identities = {}
         # The rebuild deletes every row, so the selection is gone:
         # the strip must not keep showing the removed pack's banner,
         # and a decode queued before the rebuild must not display.
@@ -427,7 +436,17 @@ class LibraryTree:
         songs_by_pack = {}
         for entry in entries:
             songs_by_pack.setdefault(entry.pack, []).append(entry)
+        # A series is identified by its string plus its run number
+        # among the runs of that string (issue #301, Revision 2):
+        # case-variant series can interleave by SortTitle, giving
+        # repeated parent rows with the same series string, and the
+        # run number tells them apart while surviving a change in
+        # the run's membership. If a whole earlier run disappears,
+        # a later run takes its number and its open state.
+        run_counts = {}
         for group in groups:
+            run_index = run_counts.get(group.series, 0)
+            run_counts[group.series] = run_index + 1
             series_label = self._series_label(group.series)
             series_count = sum(
                 len(songs_by_pack.get(info.pack, ()))
@@ -435,6 +454,8 @@ class LibraryTree:
             series_id = self.tree.insert(
                 "", "end", text=series_label,
                 values=("", series_count))
+            self._item_identities[series_id] = (
+                "series", group.series, run_index)
             # A real series has a series banner (explicit SeriesBanner
             # or the fallback); the "No series" and "Series unknown"
             # buckets have none, so their rows show the placeholder.
@@ -451,6 +472,7 @@ class LibraryTree:
                 pack_id = self.tree.insert(
                     series_id, "end", text=pack_label,
                     values=(info.pack, len(pack_songs)))
+                self._item_identities[pack_id] = ("pack", info.pack)
                 self._strip_info[pack_id] = (
                     info.banner_path, info.display_title or info.pack,
                     info.pack, len(pack_songs))
@@ -459,10 +481,95 @@ class LibraryTree:
                     song_id = self.tree.insert(
                         pack_id, "end", text=song_label,
                         values=("", ""))
+                    self._item_identities[song_id] = (
+                        "song", entry.pack, entry.song_folder)
                     self._song_rows[song_id] = list(entry.rows)
                     self._strip_info[song_id] = (
                         info.banner_path, info.display_title or info.pack,
                         info.pack, len(pack_songs))
+        self._restore_state(snapshot)
+
+    def _snapshot_state(self):
+        """The open rows, focus, and selection before a rebuild.
+
+        Item ids are rebuilt with the rows, so the snapshot records
+        identities, not ids: a series by its series string plus its
+        run number among the runs of that string, a pack by its
+        folder name, a song by its pack and song folder. A
+        DisplayTitle can repeat across packs, and a song title can
+        repeat within a pack, so the folder names are the exact
+        form of the issue's "match by label" — the folder is the
+        pack row's label in the Folder column, and the song folder
+        is unique per song in a pack.
+        The series needs the run number as well: case-variant
+        series can interleave by SortTitle, giving repeated parent
+        rows with the same series string, and the run number tells
+        them apart while surviving a change in the run's
+        membership. If a whole earlier run disappears, a later run
+        takes its number and its open state.
+        """
+        open_series = set()
+        open_packs = set()
+        for series_id in self.tree.get_children():
+            identity = self._item_identities.get(series_id)
+            if identity is None:
+                continue
+            if self.tree.item(series_id, "open"):
+                open_series.add(identity)
+            for pack_id in self.tree.get_children(series_id):
+                identity = self._item_identities.get(pack_id)
+                if identity is not None and self.tree.item(pack_id,
+                                                            "open"):
+                    open_packs.add(identity)
+        return {
+            "open_series": open_series,
+            "open_packs": open_packs,
+            "focus": self._item_identities.get(self.tree.focus()),
+            "selection": {self._item_identities[item]
+                          for item in self.tree.selection()
+                          if item in self._item_identities},
+        }
+
+    def _restore_state(self, snapshot):
+        """Re-open the snapshot's rows and restore its focus and selection.
+
+        Rows are matched by identity, so a row whose series, pack,
+        or song folder is gone after the rebuild is skipped — a
+        narrowed filter drops state it cannot keep, and keeps the
+        rest. The focused row is scrolled into view, and the strip
+        shows it again (the rebuild cleared it).
+        """
+        by_identity = {}
+        for series_id in self.tree.get_children():
+            identity = self._item_identities.get(series_id)
+            if identity is not None:
+                by_identity[identity] = series_id
+            for pack_id in self.tree.get_children(series_id):
+                identity = self._item_identities.get(pack_id)
+                if identity is not None:
+                    by_identity[identity] = pack_id
+                for song_id in self.tree.get_children(pack_id):
+                    identity = self._item_identities.get(song_id)
+                    if identity is not None:
+                        by_identity[identity] = song_id
+        for identity in snapshot["open_series"]:
+            item = by_identity.get(identity)
+            if item is not None:
+                self.tree.item(item, open=True)
+        for identity in snapshot["open_packs"]:
+            item = by_identity.get(identity)
+            if item is not None:
+                self.tree.item(item, open=True)
+        focused = by_identity.get(snapshot["focus"])
+        if focused is not None:
+            self.tree.focus(focused)
+            self.tree.see(focused)
+        selected = [by_identity[identity]
+                    for identity in snapshot["selection"]
+                    if identity in by_identity]
+        if selected:
+            self.tree.selection_set(*selected)
+        self._on_select()
 
     @staticmethod
     def _series_label(series):

@@ -62,14 +62,19 @@ class FakeTreeview:
     The tree tests need a tree that actually keeps state — a Mock
     returns the same item for every insert and forgets parents — so
     this fake models the parts LibraryTree uses: insert, delete,
-    get_children, item, focus, and the bind/configure calls it makes
-    while being built. Everything else is a no-op.
+    get_children, item (including the "open" state), focus,
+    selection, see, and the bind/configure calls it makes while
+    being built. Everything else is a no-op.
     """
 
     def __init__(self):
         self._items = {}
         self._children = {"": []}
         self._focus = ""
+        self._selection = set()
+        # The last item see() scrolled into view, so tests can pin
+        # the restore scrolling the focused row into view.
+        self._seen = ""
         self._counter = 0
         # The headings and columns the tree sets while being built,
         # so tests can pin the layout (one label, in #0).
@@ -85,25 +90,42 @@ class FakeTreeview:
     def insert(self, parent, index, text="", values=(), **kwargs):
         item = f"item{self._counter}"
         self._counter += 1
-        self._items[item] = {"text": text, "values": tuple(values)}
+        self._items[item] = {"text": text, "values": tuple(values),
+                             "open": False}
         self._children.setdefault(parent, []).append(item)
         self._children[item] = []
         return item
 
     def delete(self, *items):
         for item in items:
-            self._items.pop(item, None)
-            for children in self._children.values():
-                if item in children:
-                    children.remove(item)
-            self._children.pop(item, None)
-            if item == self._focus:
-                self._focus = ""
+            self._delete_subtree(item)
+
+    def _delete_subtree(self, item):
+        """Delete an item and its whole subtree, as Tk does.
+
+        Deleting a series row deletes its packs and songs too, and
+        clears the focus and selection when they pointed anywhere
+        inside the deleted subtree — not only at the row itself.
+        """
+        for child in list(self._children.get(item, [])):
+            self._delete_subtree(child)
+        self._items.pop(item, None)
+        for children in self._children.values():
+            if item in children:
+                children.remove(item)
+        self._children.pop(item, None)
+        if item == self._focus:
+            self._focus = ""
+        self._selection.discard(item)
 
     def get_children(self, item=""):
         return list(self._children.get(item, []))
 
-    def item(self, item, option=None):
+    def item(self, item, option=None, **kwargs):
+        if "open" in kwargs:
+            if item in self._items:
+                self._items[item]["open"] = kwargs["open"]
+            return None
         if option is None:
             return dict(self._items.get(item, {}))
         return self._items.get(item, {}).get(option)
@@ -112,6 +134,15 @@ class FakeTreeview:
         if item is not None:
             self._focus = item
         return self._focus
+
+    def selection(self):
+        return tuple(self._selection)
+
+    def selection_set(self, *items):
+        self._selection = set(items)
+
+    def see(self, item):
+        self._seen = item
 
     def configure(self, **kwargs):
         return None
@@ -531,6 +562,238 @@ class TreeOpenSongTests(unittest.TestCase):
         fake.region = "heading"
         tree._open_focused_song_key()
         self.assertEqual(len(opened), 1)
+
+
+class TreeExpandedStateTests(unittest.TestCase):
+    """The expanded rows, focus, and selection across a rebuild
+    (issue #301): a filter change or a score sync rebuilds the
+    tree, and the user's place must survive it."""
+
+    def _make(self, rows, data):
+        tree, fake, filt = make_tree(rows, data)
+        tree.refresh_tree()
+        return tree, fake, filt
+
+    def _rows(self, fake):
+        # The (series, pack, first song) item ids, in order.
+        series = fake.get_children("")[0]
+        pack = fake.get_children(series)[0]
+        song = fake.get_children(pack)[0]
+        return series, pack, song
+
+    def _two_pack_tree(self):
+        rows = [row("Alpha", "Song A"), row("Alpha", "Song B"),
+                row("Beta", "Song C")]
+        data = {"Alpha": info("Alpha", series="Series 1"),
+                "Beta": info("Beta", series="Series 1")}
+        return self._make(rows, data)
+
+    def test_an_open_series_and_pack_survive_a_rebuild(self):
+        tree, fake, _ = self._two_pack_tree()
+        series, pack, _ = self._rows(fake)
+        fake.item(series, open=True)
+        fake.item(pack, open=True)
+        tree.refresh_tree()
+        series, pack, _ = self._rows(fake)
+        self.assertTrue(fake.item(series, "open"))
+        self.assertTrue(fake.item(pack, "open"))
+
+    def test_a_closed_row_stays_closed_after_a_rebuild(self):
+        tree, fake, _ = self._two_pack_tree()
+        series, pack, _ = self._rows(fake)
+        fake.item(series, open=True)
+        tree.refresh_tree()
+        series, pack, _ = self._rows(fake)
+        self.assertTrue(fake.item(series, "open"))
+        self.assertFalse(fake.item(pack, "open"))
+
+    def test_an_open_no_series_bucket_survives_a_rebuild(self):
+        # The no-series bucket's series string is "" — a falsy key
+        # the snapshot must still carry.
+        tree, fake, _ = self._make(
+            [row("Alpha", "Song A")],
+            {"Alpha": info("Alpha", series="")})
+        series = fake.get_children("")[0]
+        fake.item(series, open=True)
+        tree.refresh_tree()
+        series = fake.get_children("")[0]
+        self.assertEqual(fake.item(series, "text"), "No series")
+        self.assertTrue(fake.item(series, "open"))
+
+    def test_open_state_is_dropped_for_a_pack_that_no_longer_exists(self):
+        tree, fake, filt = self._two_pack_tree()
+        series, pack, _ = self._rows(fake)
+        fake.item(series, open=True)
+        fake.item(pack, open=True)
+        filt.set_rows([row("Beta", "Song C")])
+        tree.refresh_tree()
+        series = fake.get_children("")[0]
+        pack = fake.get_children(series)[0]
+        self.assertEqual(fake.item(pack, "text"), "Beta")
+        self.assertTrue(fake.item(series, "open"))
+        self.assertFalse(fake.item(pack, "open"))
+
+    def test_focus_survives_a_rebuild_when_the_row_still_exists(self):
+        tree, fake, _ = self._two_pack_tree()
+        _, _, song = self._rows(fake)
+        fake.focus(song)
+        tree.refresh_tree()
+        _, _, song = self._rows(fake)
+        self.assertEqual(fake.focus(), song)
+        self.assertEqual(fake._seen, song)
+
+    def test_focus_returns_to_the_same_song_when_titles_repeat(self):
+        # Two songs in one pack share a title, so the label cannot
+        # tell them apart: the restore matches by song folder, and
+        # the focus returns to the first song, not the last one
+        # with that title.
+        rows = [row("Alpha", "Song A",
+                    course_path="/Songs/Alpha/A1"),
+                row("Alpha", "Song A",
+                    course_path="/Songs/Alpha/A2")]
+        tree, fake, _ = self._make(
+            rows, {"Alpha": info("Alpha", series="S")})
+        series = fake.get_children("")[0]
+        pack = fake.get_children(series)[0]
+        first = fake.get_children(pack)[0]
+        fake.focus(first)
+        tree.refresh_tree()
+        series = fake.get_children("")[0]
+        pack = fake.get_children(series)[0]
+        first = fake.get_children(pack)[0]
+        self.assertEqual(fake.focus(), first)
+
+    def test_selection_survives_a_rebuild_when_the_row_still_exists(self):
+        tree, fake, _ = self._two_pack_tree()
+        _, _, song = self._rows(fake)
+        fake.selection_set(song)
+        tree.refresh_tree()
+        _, _, song = self._rows(fake)
+        self.assertEqual(fake.selection(), (song,))
+
+    def test_focus_and_selection_are_dropped_when_the_row_is_gone(self):
+        tree, fake, filt = self._two_pack_tree()
+        _, _, song = self._rows(fake)
+        fake.focus(song)
+        fake.selection_set(song)
+        filt.set_rows([row("Beta", "Song C")])
+        tree.refresh_tree()
+        self.assertEqual(fake.focus(), "")
+        self.assertEqual(fake.selection(), ())
+
+    def test_the_strip_shows_the_focused_row_again_after_a_rebuild(self):
+        # The rebuild clears the strip; restoring the focus must
+        # show the focused row's banner again, not leave it blank.
+        tree, fake, _ = self._two_pack_tree()
+        _, _, song = self._rows(fake)
+        fake.focus(song)
+        tree.refresh_tree()
+        self.assertEqual(tree.strip.title, "Alpha")
+        self.assertEqual(tree.strip.folder, "Alpha")
+
+    def test_expansion_and_focus_return_to_the_same_series_run(self):
+        # Revision 2 (ChatGPT-6's Request changes, Greptile P1):
+        # case-variant series interleave by SortTitle, giving two
+        # parent rows with the same series string — the restore
+        # must tell the runs apart, not open the last one when
+        # the first was open.
+        rows = [row("APack1", "Song 1"), row("aPack2", "Song 2"),
+                row("APack3", "Song 3")]
+        tree, fake, _ = self._make(rows, {
+            "APack1": info("APack1", series="A", sort_title="m"),
+            "aPack2": info("aPack2", series="a", sort_title="n"),
+            "APack3": info("APack3", series="A", sort_title="o")})
+        first, middle, last = fake.get_children("")
+        self.assertEqual(
+            [fake.item(s, "text") for s in (first, middle, last)],
+            ["A", "a", "A"])
+        fake.item(first, open=True)
+        fake.focus(first)
+        tree.refresh_tree()
+        first, middle, last = fake.get_children("")
+        self.assertTrue(fake.item(first, "open"))
+        self.assertFalse(fake.item(middle, "open"))
+        self.assertFalse(fake.item(last, "open"))
+        self.assertEqual(fake.focus(), first)
+
+    def test_the_open_state_follows_the_run_number_when_an_earlier_run_goes(self):
+        # Revision 2: the run identity is the series string plus
+        # the run number among the runs of that string, so when
+        # the first "A" run disappears the surviving "A" run
+        # takes its number — and its open state.
+        rows = [row("APack1", "Song 1"), row("aPack2", "Song 2"),
+                row("APack3", "Song 3")]
+        tree, fake, filt = self._make(rows, {
+            "APack1": info("APack1", series="A", sort_title="m"),
+            "aPack2": info("aPack2", series="a", sort_title="n"),
+            "APack3": info("APack3", series="A", sort_title="o")})
+        first, _, _ = fake.get_children("")
+        fake.item(first, open=True)
+        filt.set_rows([row("aPack2", "Song 2"),
+                       row("APack3", "Song 3")])
+        tree.refresh_tree()
+        first, last = fake.get_children("")
+        self.assertEqual(fake.item(first, "text"), "a")
+        self.assertTrue(fake.item(last, "open"))
+
+    def test_a_multi_selection_survives_a_rebuild(self):
+        # Revision 2 (Gemini's test-adequacy gap): the selection
+        # tests only ever selected one row.
+        tree, fake, _ = self._two_pack_tree()
+        _, pack, song = self._rows(fake)
+        other = fake.get_children(pack)[1]
+        fake.selection_set(song, other)
+        tree.refresh_tree()
+        _, pack, song = self._rows(fake)
+        other = fake.get_children(pack)[1]
+        self.assertEqual(set(fake.selection()), {song, other})
+
+    def test_a_multi_selection_drops_only_the_filtered_out_row(self):
+        # Revision 2 (Gemini's test-adequacy gap): a partial
+        # filter drops one selected row and keeps the other.
+        tree, fake, filt = self._two_pack_tree()
+        _, pack, song = self._rows(fake)
+        other = fake.get_children(pack)[1]
+        fake.selection_set(song, other)
+        filt.set_rows([row("Alpha", "Song A")])
+        tree.refresh_tree()
+        _, _, song = self._rows(fake)
+        self.assertEqual(fake.selection(), (song,))
+
+    def test_an_open_pack_under_a_closed_series_survives_a_rebuild(self):
+        # Revision 2 (Gemini's test-adequacy gap): the snapshot
+        # walks a series' children even when the series is closed,
+        # so the pack's open bit must survive while the series
+        # stays closed.
+        tree, fake, _ = self._two_pack_tree()
+        series, pack, _ = self._rows(fake)
+        fake.item(pack, open=True)
+        tree.refresh_tree()
+        series, pack, _ = self._rows(fake)
+        self.assertFalse(fake.item(series, "open"))
+        self.assertTrue(fake.item(pack, "open"))
+
+    def test_a_rebuild_with_no_rows_drops_the_state(self):
+        # Revision 2 (Gemini's test-adequacy gap): the early return
+        # for an empty tree skips the restore, and the snapshot is
+        # local to that rebuild — the state must not come back
+        # when the rows return.
+        tree, fake, filt = self._two_pack_tree()
+        series, pack, song = self._rows(fake)
+        fake.item(series, open=True)
+        fake.item(pack, open=True)
+        fake.focus(song)
+        filt.set_rows([])
+        tree.refresh_tree()
+        self.assertEqual(fake.get_children(""), [])
+        self.assertEqual(fake.focus(), "")
+        self.assertEqual(fake.selection(), ())
+        filt.set_rows([row("Alpha", "Song A"), row("Alpha", "Song B"),
+                       row("Beta", "Song C")])
+        tree.refresh_tree()
+        series, pack, _ = self._rows(fake)
+        self.assertFalse(fake.item(series, "open"))
+        self.assertFalse(fake.item(pack, "open"))
 
 def write_image(path, size=(100, 50), fmt="PNG", color=(200, 30, 30)):
     """Write a solid-colour image in the given format."""
