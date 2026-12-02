@@ -695,6 +695,11 @@ class LibraryApp:
             self.tree_frame.pack(side="left", fill="both", expand=True)
             self._refresh_pack_data()
             self._apply_view_controls()
+            # Issue #312, Revision 2: an app that starts in tree mode
+            # never switches, so the switch's focus move never runs —
+            # focus the shown tree here, or Enter has nowhere to go
+            # until the user clicks.
+            self._focus_active_view()
         self.progress = ttk.Progressbar(self.root, mode="indeterminate", style="Horizontal.TProgressbar")
         self.progress.pack(fill="x", padx=scale_pixels(18, self._dpi_scale), pady=(0, scale_pixels(4, self._dpi_scale)))
         footer = tk.Frame(self.root, bg=theme.BG_WINDOW, padx=scale_pixels(18, self._dpi_scale), pady=scale_pixels(7, self._dpi_scale))
@@ -1200,14 +1205,43 @@ class LibraryApp:
         self._course_button.configure(
             state="disabled" if self._tree_view_active() else "normal")
 
+    def _focus_active_view(self):
+        """Move keyboard focus to the active view's Treeview.
+
+        Deferred to idle time: the switch is usually invoked from
+        the View menu, and a menu restores focus to the widget that
+        had it before the menu opened when it closes, undoing a
+        focus_set() done inside the command (issue #312, Revision 2
+        — the synchronous move did not survive the menu on Windows).
+        The deferred move runs after the menu is gone, and it
+        re-reads the active view then, so a second quick switch
+        still lands on the final view. A bare instance built for a
+        test has no root, so the move happens at once there.
+        """
+        root = getattr(self, "root", None)
+        if root is None:
+            self._move_focus_to_active_view()
+            return
+        root.after_idle(self._move_focus_to_active_view)
+
+    def _move_focus_to_active_view(self):
+        """Move keyboard focus to the active view's Treeview, at once."""
+        widget = self._tree.tree if self._tree_view_active() \
+            else self._table.tree
+        widget.focus_set()
+
     def _switch_view(self):
         """Switch between the flat table and the pack/series tree.
 
         The view switch (Proposal 0025, D1): the flat table's frame
         and the tree's frame trade places in the content area, the
         active view refreshes, the keyboard focus moves to the shown
-        view, and the choice is saved. The flat table does not refresh
-        is gated on the view — and resumes when the flat view returns.
+        view, and the choice is saved. The focus move is deferred to
+        idle time (see _focus_active_view): a menu restores focus to
+        the widget that had it before the menu opened when it closes.
+        The flat table does not refresh while hidden — its subscribed
+        refresh is gated on the view — and resumes when the flat view
+        returns.
         Build course is disabled in tree mode: a selected song does
         not import to it (a difficulty-free song has no chart to
         queue), and the course builder theme will decide how a song
@@ -1220,15 +1254,11 @@ class LibraryApp:
             self.tree_frame.pack(side="left", fill="both", expand=True)
             self._refresh_pack_data()
             self._tree.refresh_tree()
-            # Issue #312: the switch swapped the frames but never moved
-            # focus, so the hidden table kept it and Enter opened a
-            # song page from its focused row.
-            self._tree.tree.focus_set()
         else:
             self.tree_frame.pack_forget()
             self.table_frame.pack(side="left", fill="both", expand=True)
             self._table.refresh_table()
-            self._table.tree.focus_set()
+        self._focus_active_view()
         self._apply_view_controls()
         self._save_settings()
 

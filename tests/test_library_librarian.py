@@ -1508,7 +1508,13 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as directory:
                 application = self._make_app(root, directory)
                 root.update()
-                application._table.tree.focus_set()
+                # focus_force, not focus_set: the Xvfb harness's idiom
+                # (LiveSongPageTests._press_enter). A plain focus_set
+                # does not land when the window is not the active one,
+                # so the setup assertion saw a leftover toplevel Entry
+                # under full-suite load and on Windows (Grok's and
+                # Codex's #329 findings).
+                application._table.tree.focus_force()
                 root.update()
                 self.assertIs(root.focus_get(),
                               application._table.tree)
@@ -1522,6 +1528,85 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
                 root.update()
                 self.assertIs(root.focus_get(),
                               application._table.tree)
+        finally:
+            root.destroy()
+
+    @staticmethod
+    def _tree_song_item(application, pack, song_folder):
+        """The tree item for one song, by its (pack, song folder) identity."""
+        for item, identity in application._tree._item_identities.items():
+            if identity == ("song", pack, song_folder):
+                return item
+        return None
+
+    def test_enter_after_switching_views_opens_the_shown_views_song(self):
+        # Issue #312 / Gemini's gap 1 on #329: the focus test proves
+        # the widget focus moved, not that Enter opens the shown
+        # view's song. Load two songs in different packs, focus the
+        # table's row for one, switch to the tree, and press Enter on
+        # the focused widget: the song page must open for the tree's
+        # song, not the table's. Then switch back and press Enter for
+        # the table's song.
+        if app.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError:
+            self.skipTest("No display available for Tk")
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                application = self._make_app(root, directory)
+                # The app schedules its startup snapshot load 50ms
+                # after creation; mark one in flight so it returns at
+                # once instead of repainting mid-test (the
+                # LiveTreeViewSwitchTests pattern).
+                application._loader._load_generation = 1
+                application._on_library_changed(
+                    self._rows(("TableSong", "P1"), ("TreeSong", "P2")),
+                    preserve_selection=False)
+                self.pump_until(
+                    root, lambda: len(application._table.tree
+                                      .get_children()) >= 2)
+                self.assertEqual(
+                    len(application._table.tree.get_children()), 2)
+                table = application._table.tree
+                title_at = app.HEADERS.index("Title")
+                table_rows = {table.item(item, "values")[title_at]: item
+                              for item in table.get_children()}
+                table.focus(table_rows["TableSong"])
+                table.selection_set(table_rows["TableSong"])
+                table.focus_force()
+                root.update()
+                self.assertIs(root.focus_get(), table)
+                application.show_tree_view.set(True)
+                application._switch_view()
+                self.pump_until(
+                    root, lambda: self._tree_song_item(
+                        application, "P2", "P2/TreeSong") is not None)
+                tree_song = self._tree_song_item(
+                    application, "P2", "P2/TreeSong")
+                self.assertIsNotNone(tree_song)
+                tree = application._tree.tree
+                tree.focus(tree_song)
+                tree.selection_set(tree_song)
+                root.update()
+                self.assertIs(root.focus_get(), tree)
+                root.focus_get().event_generate("<Return>", when="now")
+                for _ in range(5):
+                    root.update()
+                page = application.song_page
+                self.assertIsNotNone(page.window)
+                self.assertEqual(page._title_label["text"], "TreeSong")
+                application.show_tree_view.set(False)
+                application._switch_view()
+                root.update()
+                self.assertIs(root.focus_get(), table)
+                table.focus(table_rows["TableSong"])
+                table.selection_set(table_rows["TableSong"])
+                root.focus_get().event_generate("<Return>", when="now")
+                for _ in range(5):
+                    root.update()
+                self.assertEqual(page._title_label["text"], "TableSong")
         finally:
             root.destroy()
 
@@ -1947,6 +2032,30 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
                 self.assertFalse(application.table_frame.winfo_ismapped())
                 self.assertEqual(
                     application._course_button.cget("state"), "disabled")
+        finally:
+            root.destroy()
+
+    def test_starting_in_tree_mode_focuses_the_tree(self):
+        # Issue #312, Revision 2: an app that starts in tree mode
+        # never switches, so the switch's focus move never runs — the
+        # startup branch focuses the shown tree here.
+        if app.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError:
+            self.skipTest("No display available for Tk")
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                settings_path = Path(directory) / "settings.json"
+                settings_path.write_text(
+                    '{"show_tree_view": true}', encoding="utf-8")
+                with patch.object(app.LibraryApp, "_settings_file_path",
+                                 staticmethod(lambda: settings_path)):
+                    application = app.LibraryApp(root)
+                root.update()
+                self.assertIs(root.focus_get(),
+                              application._tree.tree)
         finally:
             root.destroy()
 
