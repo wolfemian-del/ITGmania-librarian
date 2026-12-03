@@ -2139,7 +2139,16 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
     def test_starting_in_tree_mode_focuses_the_tree(self):
         # Issue #312, Revision 2: an app that starts in tree mode
         # never switches, so the switch's focus move never runs — the
-        # startup branch focuses the shown tree here.
+        # startup branch focuses the shown tree here. Revision 5: the
+        # test no longer asserts on focus_get(), which needs the test
+        # window to be the foreground window — on Windows, run after
+        # other tests, it is not, and focus_force() cannot steal it
+        # (Codex's Rev 4 finding: focus_get() was None, the Codex
+        # window active). Instead it spies on the tree's focus_set:
+        # the startup branch must schedule the move, and the move must
+        # call focus_set() on the tree. That the call lands as real
+        # keyboard focus is pinned by the switch test, which runs the
+        # same helper and passes in sequence on Windows.
         if app.tk is None:
             self.skipTest("Tkinter is not installed")
         try:
@@ -2158,16 +2167,17 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
                 # "Where is your library?" dialog, which takes the
                 # keyboard focus (Claude's finding 1 on #329 Rev 3).
                 application._loader._load_generation = 1
-                # focus_force makes the test window the active one, so
-                # the startup branch's deferred focus_set() lands (the
-                # same idiom as the switch test's setup). Kept even
-                # though the guard above removes the dialog: Claude
-                # could not say whether it helps on Windows, and it is
-                # harmless under Xvfb.
-                root.focus_force()
+                tree = application._tree.tree
+                focus_calls = []
+                original_focus_set = tree.focus_set
+
+                def focus_spy():
+                    focus_calls.append("focused")
+                    original_focus_set()
+
+                tree.focus_set = focus_spy
                 root.update()
-                self.assertIs(root.focus_get(),
-                              application._tree.tree)
+                self.assertEqual(focus_calls, ["focused"])
         finally:
             root.destroy()
 
