@@ -4008,7 +4008,7 @@ class OpenSongPageTests(unittest.TestCase):
         self.assertEqual(song["pack"], "P")
         self.assertIs(song["charts"][0], opened)
         self.assertEqual(len(song["charts"]), 2)
-        # No root holds the files in a fresh temp dir, so the record is empty.
+        # The roots are pinned off, so the record is empty.
         self.assertIsNone(media.music)
         self.assertIsNone(media.folder)
 
