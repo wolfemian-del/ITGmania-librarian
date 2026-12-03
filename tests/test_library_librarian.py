@@ -2178,6 +2178,17 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
                 tree.focus_set = focus_spy
                 root.update()
                 self.assertEqual(focus_calls, ["focused"])
+                # Revision 6 (Claude's nit on the Rev 5 review): when
+                # the window has keyboard focus at all, also assert the
+                # tree still holds it — that catches a later startup
+                # step moving focus away after the tree got it. Under
+                # Xvfb the tree has focus after the first update(), so
+                # the check runs there; on Windows in sequence the
+                # window may not be foreground, focus_get() is None,
+                # and the check is skipped — the spy assertion above is
+                # the pin in that case.
+                if root.focus_get() is not None:
+                    self.assertIs(root.focus_get(), tree)
         finally:
             root.destroy()
 
