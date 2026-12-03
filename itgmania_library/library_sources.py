@@ -187,17 +187,27 @@ def _apply_score_fields(row: dict, score: dict) -> None:
     Touches only the score fields (Score, Grade, Best %, Plays,
     Last played, the TAP_FIELDS, Max combo); every other field is left
     as it is. A missing entry blanks them, the way the parse does for
-    an unscored chart.
+    an unscored chart — and so does an entry with no PercentDP record:
+    an empty HighScoreList still produces an entry (plays and last
+    played, no score), and writing Best % 0.0 for it would show a
+    played-and-failed chart instead of an unscored one (issue #328).
+    The guard is the same one _apply_machine_score_fields uses: the
+    score fields are written only when the entry carries a PercentDP.
+    Plays and Last played are play data, not score data, so they are
+    written whenever the entry exists.
     """
+    has_best = score.get("PercentDP") not in (None, "")
     percent = number(score.get("PercentDP")) * 100
-    row["Score"] = number(score.get("Score")) if score else ""
-    row["Grade"] = GRADE_NAMES.get(score.get("Grade", ""), score.get("Grade", ""))
-    row["Best %"] = round(percent, 2) if score else ""
+    row["Score"] = number(score.get("Score")) if has_best else ""
+    row["Grade"] = (
+        GRADE_NAMES.get(score.get("Grade", ""), score.get("Grade", ""))
+        if has_best else "")
+    row["Best %"] = round(percent, 2) if has_best else ""
     row["Plays"] = number(score.get("plays"))
     row["Last played"] = score.get("last_played", "")
     for name in TAP_FIELDS:
-        row[name] = number(score.get("tap_" + name)) if score else ""
-    row["Max combo"] = number(score.get("MaxCombo")) if score else ""
+        row[name] = number(score.get("tap_" + name)) if has_best else ""
+    row["Max combo"] = number(score.get("MaxCombo")) if has_best else ""
 
 
 def _apply_machine_score_fields(row: dict, score: dict) -> None:

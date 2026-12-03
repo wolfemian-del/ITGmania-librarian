@@ -22,10 +22,15 @@
 
 - The Data paths dialog has a new Install Songs row: point it at your ITGmania install folder (or a Songs folder, or `Program\ITGmania.exe`) and the song page finds banners and art in install-folder packs. Leave it blank and the app discovers the install folder itself, then remembers what it found. (Proposal 0025, PR #296.)
 
+### Machine scores
+
+- The table can now show the machine's best for each chart: Machine Grade and Machine Best % are new columns under View → Columns (hidden by default), and the song page shows the machine's Grade and Best % alongside your own, read from Save\MachineProfile\Stats.xml. (Issue #262, PR #327.)
+
 ### Fixed
 
 - A Load that interrupts a score sync and then fails no longer leaves old scores on screen: the app now redraws the table from the current scores when the Load fails, without needing another sync. (PR #277.)
 - A row you selected while the table was still redrawing no longer keeps its white selected text after it is hidden and shown again. (PR #283.)
+- A chart you played but never scored no longer shows Best % 0.0 and Score 0: the player score fields stay blank until the chart has a real score, the way the machine fields already did. (Issue #328, PR #330.)
 
 ## 1.4.0 - 2026-11-20
 

@@ -484,11 +484,6 @@ class LibraryLoader:
                                and _manifest_covers_snapshot(
                                    manifest_result.entries,
                                    snapshot_result.rows))
-            stats_changed = (incremental
-                             and (manifest_result.stats_mtime_ns
-                                  != stats_stat.st_mtime_ns
-                                  or manifest_result.stats_size
-                                  != stats_stat.st_size))
             # Bound on every path, not only the incremental one below:
             # the phase-1 reuse test reads both names under an
             # `entry is not None` guard, which only holds when
@@ -604,12 +599,18 @@ class LibraryLoader:
                         "rows": len(chart_rows), "skipped_blocks": blocks,
                     }
 
-            # A changed Stats.xml re-derives scores over all rows instead
-            # of forcing a re-parse (proposal 0018, D3): Stats.xml changes
-            # on every play session, so a re-parse here would make the
-            # manifest useless in practice. Fresh rows were already scored
-            # inline by the parse, so merging them again is a no-op.
-            if stats_changed:
+            # The player scores are re-derived over all rows on every
+            # incremental load, not only when Stats.xml changed
+            # (proposal 0018, D3, said reused rows keep their scores
+            # when Stats.xml is unchanged — issue #328 departs from it):
+            # a snapshot written before the empty-HighScoreList guard
+            # holds stale 0.0s, and only this merge blanks them; a
+            # re-parse here would make the manifest useless in practice,
+            # since Stats.xml changes on every play session. The merge
+            # costs about 0.3 s over a 42,375-row library (measured).
+            # Fresh rows were already scored inline by the parse, so
+            # merging them again is a no-op.
+            if incremental:
                 merge_scores(rows, scores, edit_index)
             # The machine scores are re-derived over all rows on every
             # load (issue #262): the manifest tracks only the player

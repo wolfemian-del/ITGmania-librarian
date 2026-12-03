@@ -2851,7 +2851,10 @@ class DetachSelectionTests(unittest.TestCase):
         instance.course_builder = None
         _, changed = merge_scores(
             rows, {(f"p{i:03d}/1", "dance-single", "hard"): {
-                "Grade": "AAA", "Score": "9,876,543", "Best%": "99.00"}
+                "Grade": "AAA", "Score": "9,876,543",
+                # PercentDP is the real stats_index key (issue #328):
+                # a Grade without one reads as no score at all.
+                "PercentDP": "0.99"}
                    for i in range(3)})
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
             instance._on_library_changed(rows, preserve_selection=True,
@@ -3028,10 +3031,13 @@ class DetachSyncLoadTests(unittest.TestCase):
         _, changed = merge_scores(
             rows, {("p000/1", "dance-single", "hard"): {
                        "Grade": "AA", "Score": "5,555,555",
-                       "Best%": "97.50"},
+                       # PercentDP is the real stats_index key
+                       # (issue #328): a Grade without one reads as no
+                       # score at all.
+                       "PercentDP": "0.975"},
                    ("p002/1", "dance-single", "easy"): {
                        "Grade": "AAA", "Score": "9,999,999",
-                       "Best%": "99.90"}})
+                       "PercentDP": "0.999"}})
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
             instance._on_library_changed(rows, preserve_selection=True,
                                          changed_keys=changed)
