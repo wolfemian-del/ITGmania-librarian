@@ -3978,6 +3978,10 @@ class OpenSongPageTests(unittest.TestCase):
         instance.install_songs_var = Mock()
         instance.install_songs_var.get.return_value = ""
         instance.song_page = Mock()
+        # No table on a bare instance: _save_settings returns at its
+        # guard instead of raising when discovery succeeds and the
+        # page persists the found Songs folder (issue #319).
+        instance._table = None
         return instance
 
     def test_open_song_page_shows_the_songs_charts_with_the_opened_chart_first(self):
@@ -3991,7 +3995,12 @@ class OpenSongPageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             instance = self._instance(
                 [sibling, opened, other], str(Path(tmp) / "Cache" / "Songs"))
-            instance._open_song_page(opened)
+            # Pin the media roots off: a real install holding a
+            # P/One song would otherwise resolve the record and
+            # break the empty-media assertions below (Grok's
+            # finding 1 on PR #332).
+            with patch.object(app, "song_roots", return_value=[]):
+                instance._open_song_page(opened)
         instance.song_page.show.assert_called_once()
         song, media = instance.song_page.show.call_args.args
         self.assertEqual(song["title"], "One")
@@ -3999,7 +4008,7 @@ class OpenSongPageTests(unittest.TestCase):
         self.assertEqual(song["pack"], "P")
         self.assertIs(song["charts"][0], opened)
         self.assertEqual(len(song["charts"]), 2)
-        # No root holds the files in a fresh temp dir, so the record is empty.
+        # The roots are pinned off, so the record is empty.
         self.assertIsNone(media.music)
         self.assertIsNone(media.folder)
 
@@ -4029,7 +4038,10 @@ class OpenSongPageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             instance = self._instance(
                 [opened], str(Path(tmp) / "Cache" / "Songs"))
-            instance._open_song_page(opened)
+            # Pin the media roots off, as above, so the shown
+            # media does not depend on the machine's install.
+            with patch.object(app, "song_roots", return_value=[]):
+                instance._open_song_page(opened)
         shown_media = instance.song_page.show.call_args.args[1]
         self.assertIs(instance._song_media, shown_media)
 
