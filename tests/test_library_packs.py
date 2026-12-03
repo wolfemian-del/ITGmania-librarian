@@ -481,6 +481,17 @@ class PackBannerTests(unittest.TestCase):
         self.assertEqual(self._info("P").banner_path,
                          self.root / "P" / "banner.png")
 
+    def test_an_explicit_banner_ending_in_dot_dot_falls_through(self):
+        # Revision 3 (Claude): the `..` half of the terminal guard
+        # — `art/..` collapses to nothing in the game, so the
+        # extension search runs. The `..`-alone test cannot catch a
+        # narrowed guard; this one can.
+        folder = self._pack("P", _pack_ini(Banner="art/.."),
+                            files=["banner.png"])
+        (folder / "art").mkdir()
+        self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "banner.png")
+
     def test_a_dot_value_alone_falls_through(self):
         # Revision 2 (Claude): `.` alone is a mask that matches
         # nothing in the game, not a request to list the pack

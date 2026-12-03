@@ -146,8 +146,9 @@ def _star_match(name, mask):
     """Whether a name matches a mask where only `*` is a wildcard.
 
     The engine's wildcard is `*` only, one or two of them
-    (SongManager.cpp:407-411); `?` and `[...]` are literal
-    characters, unlike fnmatch. Both sides arrive lower-cased.
+    (FilenameDB::GetFilesSimpleMatch, RageUtil_FileDB.cpp:251);
+    `?` and `[...]` are literal characters, unlike fnmatch. Both
+    sides arrive lower-cased.
     """
     parts = mask.split("*")
     if len(parts) == 1:
