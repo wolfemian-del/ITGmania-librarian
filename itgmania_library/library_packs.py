@@ -146,8 +146,9 @@ def _star_match(name, mask):
     """Whether a name matches a mask where only `*` is a wildcard.
 
     The engine's wildcard is `*` only, one or two of them
-    (SongManager.cpp:407-411); `?` and `[...]` are literal
-    characters, unlike fnmatch. Both sides arrive lower-cased.
+    (FilenameDB::GetFilesSimpleMatch, RageUtil_FileDB.cpp:251);
+    `?` and `[...]` are literal characters, unlike fnmatch. Both
+    sides arrive lower-cased.
     """
     parts = mask.split("*")
     if len(parts) == 1:
@@ -171,7 +172,10 @@ def _resolve_in_dir(directory, value):
     case-insensitively, with one or two `*` wildcards allowed — and
     `*` is the only wildcard: `?` and `[...]` are literal characters.
     The value is relative to the directory; a subfolder such as
-    `art/series.png` works, the last element being the mask. Returns
+    `art/series.png` works, the last element being the mask. A
+    trailing slash lists the folder's entries: the empty last
+    element is the mask `*` (RageUtil_FileDB.cpp:597), so the
+    folder's first entry wins, not "no mask" (issue #315). Returns
     the matched path, or None when nothing matches.
     """
     if not value:
@@ -185,9 +189,7 @@ def _resolve_in_dir(directory, value):
         if found is None or not found.is_dir():
             return None
         parent = found
-    mask = parts[-1]
-    if not mask:
-        return None
+    mask = parts[-1] or "*"
     if "*" not in mask:
         return _find_in_dir(parent, mask)
     try:
@@ -263,6 +265,84 @@ def _merged_listing(directories):
     return [seen[name] for name in sorted(seen)]
 
 
+def _collapse_banner_value(value):
+    """The (dir parts, mask) of a Banner= value after CollapsePath.
+
+    CollapsePath (RageUtil.cpp:1855, via NormalizePath): `.`
+    segments drop out, `dir/..` pairs collapse, a leading `../`
+    is kept. A trailing slash leaves an empty last element, which
+    the game's listing turns into the mask `*`
+    (RageUtil_FileDB.cpp:597). A value that ends in `.` or `..`
+    without a slash is not collapsible — CollapsePath only treats
+    `./` and `../` specially, with the slash — so it lists
+    nothing. Returns None when the collapsed path still contains
+    `/..`: a deliberate simplification — the engine collapses the
+    whole `/Songs/P/<value>` path, so `../../x.png` reaches the
+    VFS root and lists there, but the app has no folder for the
+    VFS root, so two or more leading `..` are treated as an
+    escape (issue #334).
+    """
+    text = value.replace("\\", "/")
+    if text.split("/")[-1] in (".", ".."):
+        return None
+    trailing_slash = text.endswith("/")
+    kept = []
+    for part in text.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if kept and kept[-1] != "..":
+                kept.pop()
+            else:
+                kept.append(part)
+            continue
+        kept.append(part)
+    if "/.." in "/".join(kept):
+        return None
+    if trailing_slash or not kept:
+        return kept, "*"
+    return kept[:-1], kept[-1]
+
+
+def _explicit_banner_leaf(folders, banner_value):
+    """The leaf of the first explicit-banner match, or None.
+
+    The game's rule (issue #315): collapse the value, list the
+    matches in the folder it names, take the first match's leaf.
+    The folder is named relative to the pack folder, across the
+    roots, so the listing is the merged view of that folder
+    (issue #307) — the lowest lower-cased name wins. An empty
+    listing (no match, or a value that still escapes after
+    collapsing) means the explicit step yields nothing and the
+    extension search runs, as for a missing plain value.
+    """
+    collapsed = _collapse_banner_value(banner_value)
+    if collapsed is None:
+        return None
+    dir_parts, mask = collapsed
+    dirs = []
+    for folder in folders:
+        current = Path(folder)
+        for part in dir_parts:
+            if part == "..":
+                current = current.parent
+            else:
+                found = _find_in_dir(current, part)
+                if found is None or not found.is_dir():
+                    current = None
+                    break
+                current = found
+        if current is not None:
+            dirs.append(current)
+    if not dirs:
+        return None
+    wanted = mask.lower()
+    for path in _merged_listing(dirs):
+        if _star_match(path.name.lower(), wanted):
+            return path.name
+    return None
+
+
 def _resolve_pack_banner_across(folders, banner_value, pack):
     """The pack banner file for a pack's folders, or None.
 
@@ -281,40 +361,26 @@ def _resolve_pack_banner_across(folders, banner_value, pack):
     """
     merged = _merged_listing(folders)
     if banner_value:
-        # Issue #306: the game lists the explicit value with the leaf
-        # name only (AddGroup calls GetDirListing with bReturnPathToo
-        # at its default false), so a value naming a file in a
-        # subfolder records a path that does not exist — the pack
-        # shows no banner. The extension listings are still appended
-        # after it, but the broken leaf already occupies slot 0, so
-        # no extension candidate can win. Mirror that: a resolved
-        # value with a folder in it is a broken banner, not a found
-        # one. A value that resolves nowhere still falls through to
-        # the extension search, as the game's empty listing would.
-        has_folder = any(
-            part not in ("", ".")
-            for part in banner_value.replace("\\", "/").split("/")[:-1])
-        if has_folder:
+        # Issue #315: the game records the leaf of the first match
+        # of the collapsed value in the folder it names, and that
+        # path is shown if a file of that name exists under the pack
+        # folder. A value that lists nothing falls through to the
+        # extension search, as for a missing plain value; a leaf
+        # that is not a file under the pack folder blocks it. The
+        # lookup takes the first root where the leaf is a file: the
+        # game opens the banner path through the mounts, moving on
+        # when an open fails — whether the Windows runtime fails to
+        # open a directory this way is unverified, so this is the
+        # app's policy (issue #316 covers the same question for the
+        # extension and beside-the-folder steps, which still block
+        # on a folder here).
+        leaf = _explicit_banner_leaf(folders, banner_value)
+        if leaf is not None:
             for folder in folders:
-                match = _resolve_in_dir(folder, banner_value)
-                if match is not None:
-                    return None
-        else:
-            # Issue #307: a plain or wildcard value is matched
-            # against the merged listing, so the lowest lower-cased
-            # name across the roots wins — the per-folder loop would
-            # take the first root with any match. Leading ./ segments
-            # are not folders (issue #306): strip them first, as
-            # _resolve_in_dir does, or ./b.png would never match the
-            # leaf b.png and the extension search would pick the
-            # wrong file.
-            parts = banner_value.replace("\\", "/").split("/")
-            while parts and parts[0] in ("", "."):
-                parts.pop(0)
-            wanted = "/".join(parts).lower()
-            for path in merged:
-                if _star_match(path.name.lower(), wanted):
-                    return path if path.is_file() else None
+                match = _find_in_dir(folder, leaf)
+                if match is not None and match.is_file():
+                    return match
+            return None
     for ext in _BANNER_EXTENSIONS:
         for path in merged:
             if path.name.lower().endswith(ext.lower()):

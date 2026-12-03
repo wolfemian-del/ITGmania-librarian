@@ -14,6 +14,17 @@ def _pack_ini(**fields):
     return "\n".join(lines) + "\n"
 
 
+class CollapseBannerValueTests(unittest.TestCase):
+    """The Banner= collapse helper on its own."""
+
+    def test_an_empty_value_collapses_to_the_pack_folder_listing(self):
+        # Revision 2 (CoPilot): the empty-input branch is
+        # unreachable through the caller (which guards on the
+        # value), but the helper must not fail on it — it is the
+        # pack folder with the `*` mask.
+        self.assertEqual(packs._collapse_banner_value(""), ([], "*"))
+
+
 class ParsePackIniTests(unittest.TestCase):
     """The Pack.ini parser against the engine's IniFile rules."""
 
@@ -382,12 +393,10 @@ class PackBannerTests(unittest.TestCase):
         self.assertIsNone(self._info("P").banner_path)
 
     def test_an_explicit_banner_in_a_subfolder_shows_no_banner(self):
-        # Issue #306: the game lists the explicit value with the leaf
-        # name only, so Banner=art/b.png records a path that does not
-        # exist — the pack shows no banner. The extension search
-        # still runs, but the broken leaf already occupies slot 0,
-        # so no extension candidate can win, even though a .png
-        # sits in the folder.
+        # Issue #306, restated by #315: the listing in art finds
+        # b.png, but no b.png sits in the pack folder, so the
+        # recorded leaf blocks the extension search — the pack shows
+        # no banner even though a .png sits in the folder.
         folder = self._pack("P", _pack_ini(Banner="art/b.png"),
                             files=["banner.png"])
         (folder / "art").mkdir()
@@ -413,6 +422,197 @@ class PackBannerTests(unittest.TestCase):
         (folder / "art").mkdir()
         self.assertEqual(self._info("P").banner_path,
                          self.root / "P" / "banner.png")
+
+    def test_an_explicit_banner_in_a_subfolder_shows_the_pack_folders_copy(self):
+        # Issue #315, case 1: the leaf of the subfolder match is
+        # looked up in the pack folder, and a file of that name
+        # there shows. a.png is there so the test only passes if
+        # the explicit step resolves — the extension search would
+        # pick a.png first.
+        folder = self._pack("P", _pack_ini(Banner="art/b.png"),
+                            files=["a.png", "b.png"])
+        (folder / "art").mkdir()
+        (folder / "art" / "b.png").write_bytes(b"x")
+        self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "b.png")
+
+    def test_an_explicit_banner_with_a_trailing_slash_lists_the_folder(self):
+        # Issue #315, case 2: a trailing slash lists the folder it
+        # names, so the first entry's leaf is recorded — x.png is
+        # not in the pack folder, so no banner, even though
+        # banner.png sits there.
+        folder = self._pack("P", _pack_ini(Banner="art/"),
+                            files=["banner.png"])
+        (folder / "art").mkdir()
+        (folder / "art" / "x.png").write_bytes(b"x")
+        self.assertIsNone(self._info("P").banner_path)
+
+    def test_an_explicit_banner_above_the_pack_folder_lists_the_parent(self):
+        # Issue #315, case 3: ../x.png lists the Songs root, finds
+        # x.png there, and the leaf is not in the pack folder, so
+        # no banner — the extension search does not run.
+        self._pack("P", _pack_ini(Banner="../x.png"),
+                   files=["banner.png"])
+        (self.root / "x.png").write_bytes(b"x")
+        self.assertIsNone(self._info("P").banner_path)
+
+    def test_an_explicit_banner_that_escapes_too_far_falls_through(self):
+        # Issue #315: a value that still contains /.. after
+        # collapsing lists nothing, so the explicit step yields
+        # nothing and the extension search runs — even though an
+        # x.png sits two levels up, where an uncollapsed walk
+        # would find it. A deliberate simplification: the engine
+        # collapses the whole /Songs/P/<value> path, so ../../x.png
+        # reaches the VFS root and lists there, but the app has no
+        # folder for the VFS root (issue #334).
+        self._pack("P", _pack_ini(Banner="../../x.png"),
+                   files=["banner.png"])
+        (self.base / "x.png").write_bytes(b"x")
+        self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "banner.png")
+
+    def test_an_explicit_banner_ending_in_a_dot_falls_through(self):
+        # Revision 2 (Claude): a terminal `.` is not collapsible —
+        # CollapsePath only treats `./` specially, with the slash —
+        # so the value lists nothing and the extension search runs.
+        folder = self._pack("P", _pack_ini(Banner="art/."),
+                            files=["banner.png"])
+        (folder / "art").mkdir()
+        self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "banner.png")
+
+    def test_an_explicit_banner_ending_in_dot_dot_falls_through(self):
+        # Revision 3 (Claude): the `..` half of the terminal guard
+        # — `art/..` collapses to nothing in the game, so the
+        # extension search runs. The `..`-alone test cannot catch a
+        # narrowed guard; this one can.
+        folder = self._pack("P", _pack_ini(Banner="art/.."),
+                            files=["banner.png"])
+        (folder / "art").mkdir()
+        self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "banner.png")
+
+    def test_a_dot_value_alone_falls_through(self):
+        # Revision 2 (Claude): `.` alone is a mask that matches
+        # nothing in the game, not a request to list the pack
+        # folder — the extension search runs.
+        self._pack("P", _pack_ini(Banner="."), files=["zz.png"])
+        self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "zz.png")
+
+    def test_a_dot_dot_value_alone_falls_through(self):
+        # Revision 2 (CoPilot): `..` alone is a terminal `..`,
+        # which the engine rejects, so the extension search runs.
+        self._pack("P", _pack_ini(Banner=".."), files=["banner.png"])
+        self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "banner.png")
+
+    def test_a_trailing_slash_picks_the_first_entry(self):
+        # Revision 2 (ChatGPT-6): a trailing slash lists the
+        # folder, and the first entry wins — b.png is the leaf even
+        # though x.png is also there. a.png is there so the test
+        # only passes if the explicit step resolves — the extension
+        # search would pick a.png first.
+        folder = self._pack("P", _pack_ini(Banner="art/"),
+                            files=["a.png", "b.png"])
+        (folder / "art").mkdir()
+        (folder / "art" / "b.png").write_bytes(b"x")
+        (folder / "art" / "x.png").write_bytes(b"x")
+        self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "b.png")
+
+    def test_a_trailing_slash_whose_first_entry_is_a_folder_blocks(self):
+        # Revision 2 (ChatGPT-6): the first entry of the listed
+        # folder wins even when it is a folder — 0dir sorts before
+        # x.png, so the leaf is a folder and no banner shows, even
+        # though x.png sits in the pack folder.
+        folder = self._pack("P", _pack_ini(Banner="art/"),
+                            files=["x.png", "banner.png"])
+        (folder / "art").mkdir()
+        (folder / "art" / "0dir").mkdir()
+        (folder / "art" / "x.png").write_bytes(b"x")
+        self.assertIsNone(self._info("P").banner_path)
+
+    def test_a_named_subfolder_in_only_one_root_still_resolves(self):
+        # Revision 2 (CoPilot): the named folder need only exist
+        # in one root — roots where a path component is absent are
+        # dropped, and the surviving root's listing wins. a.png is
+        # there so the test only passes if the explicit step
+        # resolves — the extension search would pick a.png first.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("P", _pack_ini(Banner="art/b.png"), files=["a.png"])
+        folder2 = second / "P"
+        folder2.mkdir()
+        (folder2 / "art").mkdir()
+        (folder2 / "art" / "b.png").write_bytes(b"x")
+        (folder2 / "b.png").write_bytes(b"x")
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertEqual(info.banner_path, second / "P" / "b.png")
+
+    def test_a_case_variant_leaf_across_roots_uses_the_file(self):
+        # Revision 2 (CoPilot): the leaf lookup is case-insensitive
+        # across roots — art/B.PNG in the first root resolves to
+        # the second root's b.png. a.png is there so the test only
+        # passes if the explicit step resolves — the extension
+        # search would pick a.png first.
+        second = self.base / "Second"
+        second.mkdir()
+        folder = self._pack("P", _pack_ini(Banner="art/b.png"),
+                            files=["a.png"])
+        (folder / "art").mkdir()
+        (folder / "art" / "B.PNG").write_bytes(b"x")
+        folder2 = second / "P"
+        folder2.mkdir()
+        (folder2 / "b.png").write_bytes(b"x")
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertEqual(info.banner_path, second / "P" / "b.png")
+
+    def test_an_explicit_banner_with_a_dot_dot_pair_collapses(self):
+        # Issue #315, case 4: art/../b.png collapses to b.png, so
+        # the pack folder's b.png shows. a.png is there so the test
+        # only passes if the collapsed value resolves — the
+        # extension search would pick a.png first.
+        self._pack("P", _pack_ini(Banner="art/../b.png"),
+                   files=["a.png", "b.png"])
+        self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "b.png")
+
+    def test_a_dot_slash_value_alone_lists_the_pack_folder(self):
+        # Issue #315, case 5: ./ alone lists the pack folder, and
+        # the first entry is the 0Song folder — a folder is a
+        # placeholder, not a banner, so no banner shows.
+        folder = self._pack("P", _pack_ini(Banner="./"),
+                            files=["a.png"])
+        (folder / "0Song").mkdir()
+        self.assertIsNone(self._info("P").banner_path)
+
+    def test_a_slash_value_alone_uses_the_first_entry(self):
+        # Issue #315, case 6: / alone lists the pack folder, and
+        # the first entry is Pack.ini — the game uses it, and it is
+        # not an image, so the strip shows the placeholder. The
+        # banner path is still Pack.ini: the image cache fails the
+        # open gracefully.
+        self._pack("P", _pack_ini(Banner="/"), files=["zz.png"])
+        self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "Pack.ini")
+
+    def test_an_explicit_banner_leaf_that_is_a_folder_in_one_root_uses_the_file(self):
+        # Issue #315: the leaf lookup takes the first root where
+        # the leaf is a file — the game opens the banner path
+        # through the mounts, moving on when an open fails, though
+        # whether the Windows runtime fails to open a directory
+        # this way is unverified. (Issue #316 covers the same
+        # question for the extension and beside-the-folder steps.)
+        second = self.base / "Second"
+        second.mkdir()
+        folder = self._pack("P", _pack_ini(Banner="b.png"))
+        (folder / "b.png").mkdir()
+        folder2 = second / "P"
+        folder2.mkdir()
+        (folder2 / "b.png").write_bytes(b"x")
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertEqual(info.banner_path, second / "P" / "b.png")
 
     def test_an_explicit_banner_with_a_dot_folder_resolves(self):
         # A leading ./ is not a folder in the rule's sense: the
@@ -630,6 +830,31 @@ class SeriesBannerTests(unittest.TestCase):
         infos = self._infos("A", "B")
         self.assertEqual(packs.resolve_series_banner("S", infos),
                          self.root / "B" / "series.png")
+
+    def test_a_trailing_slash_value_lists_the_folder(self):
+        # Issue #315: a trailing slash lists the folder it names
+        # (RageUtil_FileDB.cpp:597), so the folder's first entry
+        # resolves — here a .png, which shows. z.png is there so
+        # the test pins the first entry winning, not just any entry.
+        folder = self._pack("A", "S", series_banner="art/")
+        (folder / "art").mkdir()
+        (folder / "art" / "series.png").write_bytes(b"x")
+        (folder / "art" / "z.png").write_bytes(b"x")
+        infos = self._infos("A")
+        self.assertEqual(packs.resolve_series_banner("S", infos),
+                         self.root / "A" / "art" / "series.png")
+
+    def test_a_trailing_slash_whose_first_entry_is_a_folder_blocks(self):
+        # Revision 2 (ChatGPT-6): the first entry of the listed
+        # folder wins even when it is a folder — 0dir sorts before
+        # series.png, so the value resolves to a folder and the
+        # series has no banner.
+        folder = self._pack("A", "S", series_banner="art/")
+        (folder / "art").mkdir()
+        (folder / "art" / "0dir").mkdir()
+        (folder / "art" / "series.png").write_bytes(b"x")
+        infos = self._infos("A")
+        self.assertIsNone(packs.resolve_series_banner("S", infos))
 
     def test_fallback_is_the_first_packs_banner_without_skipping(self):
         # No SeriesBanner anywhere: the alphabetically-first pack's
