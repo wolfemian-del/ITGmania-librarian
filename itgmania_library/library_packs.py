@@ -172,10 +172,10 @@ def _resolve_in_dir(directory, value):
     `*` is the only wildcard: `?` and `[...]` are literal characters.
     The value is relative to the directory; a subfolder such as
     `art/series.png` works, the last element being the mask. A
-    trailing slash lists the folder itself: the empty last element
-    is the mask `*` (RageUtil_FileDB.cpp:597), so the folder's first
-    entry wins, not "no mask" (issue #315). Returns the matched
-    path, or None when nothing matches.
+    trailing slash lists the folder's entries: the empty last
+    element is the mask `*` (RageUtil_FileDB.cpp:597), so the
+    folder's first entry wins, not "no mask" (issue #315). Returns
+    the matched path, or None when nothing matches.
     """
     if not value:
         return None
@@ -271,11 +271,19 @@ def _collapse_banner_value(value):
     segments drop out, `dir/..` pairs collapse, a leading `../`
     is kept. A trailing slash leaves an empty last element, which
     the game's listing turns into the mask `*`
-    (RageUtil_FileDB.cpp:597). Returns None when the collapsed path
-    still contains `/..` — it escapes past the pack folder's parent
-    and lists nothing (RageFileManager.cpp:512).
+    (RageUtil_FileDB.cpp:597). A value that ends in `.` or `..`
+    without a slash is not collapsible — CollapsePath only treats
+    `./` and `../` specially, with the slash — so it lists
+    nothing. Returns None when the collapsed path still contains
+    `/..`: a deliberate simplification — the engine collapses the
+    whole `/Songs/P/<value>` path, so `../../x.png` reaches the
+    VFS root and lists there, but the app has no folder for the
+    VFS root, so two or more leading `..` are treated as an
+    escape (issue #334).
     """
     text = value.replace("\\", "/")
+    if text.split("/")[-1] in (".", ".."):
+        return None
     trailing_slash = text.endswith("/")
     kept = []
     for part in text.split("/"):
@@ -358,9 +366,11 @@ def _resolve_pack_banner_across(folders, banner_value, pack):
         # folder. A value that lists nothing falls through to the
         # extension search, as for a missing plain value; a leaf
         # that is not a file under the pack folder blocks it. The
-        # lookup takes the first root where the leaf is a file — the
-        # game opens the banner path through the mounts, skipping
-        # directories (issue #316 covers the same question for the
+        # lookup takes the first root where the leaf is a file: the
+        # game opens the banner path through the mounts, moving on
+        # when an open fails — whether the Windows runtime fails to
+        # open a directory this way is unverified, so this is the
+        # app's policy (issue #316 covers the same question for the
         # extension and beside-the-folder steps, which still block
         # on a folder here).
         leaf = _explicit_banner_leaf(folders, banner_value)
