@@ -24,7 +24,6 @@ from itgmania_library import library_packs
 from itgmania_library import library_packs as packs
 from itgmania_library import library_stores as stores
 from itgmania_library import library_table
-from itgmania_library import library_tree
 from itgmania_library import library_librarian as app
 from itgmania_library import theme
 from tests.window_fakes import main_window_fake, no_work_area, settle_opening
@@ -1507,13 +1506,14 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as directory:
                 application = self._make_app(root, directory)
+                # Stop the 50 ms startup load: it would open the modal
+                # "Where is your library?" dialog, which takes the
+                # keyboard focus (Claude's finding 1 on #329 Rev 3).
+                application._loader._load_generation = 1
                 root.update()
                 # focus_force, not focus_set: the Xvfb harness's idiom
                 # (LiveSongPageTests._press_enter). A plain focus_set
-                # does not land when the window is not the active one,
-                # so the setup assertion saw a leftover toplevel Entry
-                # under full-suite load and on Windows (Grok's and
-                # Codex's #329 findings).
+                # does not land when the window is not the active one.
                 application._table.tree.focus_force()
                 root.update()
                 self.assertIs(root.focus_get(),
@@ -1521,11 +1521,10 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
                 application.show_tree_view.set(True)
                 application._switch_view()
                 # Pump, not a single update: the focus move is deferred
-                # to idle time, and on Windows the single update after
-                # the switch did not give the callback and window
-                # activation time to settle — Codex's Rev 2 run saw a
-                # leftover toplevel Entry here, while the Enter test,
-                # which pumps, passed there.
+                # to idle time, and the pump gives the callback
+                # repeated chances to settle. The pump only adds
+                # patience — it does not pin the deferral itself; the
+                # spy test below does that (Claude's finding 2).
                 self.pump_until(
                     root, lambda: root.focus_get() is application._tree.tree)
                 self.assertIs(root.focus_get(),
@@ -1536,6 +1535,45 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
                     root, lambda: root.focus_get() is application._table.tree)
                 self.assertIs(root.focus_get(),
                               application._table.tree)
+        finally:
+            root.destroy()
+
+    def test_the_focus_move_runs_after_the_switch_returns_not_inside_it(self):
+        # Issue #312 / Claude's finding 2 on #329 Rev 3: the pumped
+        # assertions pass even if after_idle is replaced with a direct
+        # call, so they do not pin the deferral itself. A spy on the
+        # move does: the switch must return before the move runs.
+        if app.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError:
+            self.skipTest("No display available for Tk")
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                application = self._make_app(root, directory)
+                # Stop the 50 ms startup load: it would open the modal
+                # "Where is your library?" dialog, which takes the
+                # keyboard focus (Claude's finding 1 on #329 Rev 3).
+                application._loader._load_generation = 1
+                application._table.tree.focus_force()
+                root.update()
+                self.assertIs(root.focus_get(),
+                              application._table.tree)
+                calls = []
+                original = application._move_focus_to_active_view
+
+                def spy():
+                    calls.append("moved")
+                    original()
+
+                application._move_focus_to_active_view = spy
+                application.show_tree_view.set(True)
+                application._switch_view()
+                self.assertEqual(calls, [], "the move ran inside the switch")
+                root.update()
+                self.assertEqual(calls, ["moved"])
+                self.assertIs(root.focus_get(), application._tree.tree)
         finally:
             root.destroy()
 
@@ -1607,7 +1645,8 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
                 self.assertEqual(page._title_label["text"], "TreeSong")
                 application.show_tree_view.set(False)
                 application._switch_view()
-                root.update()
+                self.pump_until(
+                    root, lambda: root.focus_get() is table)
                 self.assertIs(root.focus_get(), table)
                 table.focus(table_rows["TableSong"])
                 table.selection_set(table_rows["TableSong"])
@@ -1615,6 +1654,60 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
                 for _ in range(5):
                     root.update()
                 self.assertEqual(page._title_label["text"], "TableSong")
+        finally:
+            root.destroy()
+
+    def test_enter_with_no_tree_row_focused_opens_nothing(self):
+        # Issue #312 / Claude's finding 3 on #329 Rev 3: after a
+        # switch from a table with a focused row, the tree has
+        # keyboard focus but no item focus, so Enter opens no song
+        # page — it must not act on the hidden table's focused row.
+        if app.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError:
+            self.skipTest("No display available for Tk")
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                application = self._make_app(root, directory)
+                # Stop the 50 ms startup load: it would open the modal
+                # "Where is your library?" dialog, which takes the
+                # keyboard focus (Claude's finding 1 on #329 Rev 3).
+                application._loader._load_generation = 1
+                application._on_library_changed(
+                    self._rows(("TableSong", "P1"), ("TreeSong", "P2")),
+                    preserve_selection=False)
+                self.pump_until(
+                    root, lambda: len(application._table.tree
+                                      .get_children()) >= 2)
+                self.assertEqual(
+                    len(application._table.tree.get_children()), 2)
+                table = application._table.tree
+                title_at = app.HEADERS.index("Title")
+                table_rows = {table.item(item, "values")[title_at]: item
+                              for item in table.get_children()}
+                table.focus(table_rows["TableSong"])
+                table.selection_set(table_rows["TableSong"])
+                table.focus_force()
+                root.update()
+                self.assertIs(root.focus_get(), table)
+                application.show_tree_view.set(True)
+                application._switch_view()
+                self.pump_until(
+                    root, lambda: self._tree_song_item(
+                        application, "P2", "P2/TreeSong") is not None)
+                self.assertIsNotNone(self._tree_song_item(
+                    application, "P2", "P2/TreeSong"))
+                self.pump_until(
+                    root, lambda: root.focus_get() is application._tree.tree)
+                self.assertIs(root.focus_get(), application._tree.tree)
+                # No tree row is focused: tree.focus() is "".
+                self.assertEqual(application._tree.tree.focus(), "")
+                root.focus_get().event_generate("<Return>", when="now")
+                for _ in range(5):
+                    root.update()
+                self.assertIsNone(application.song_page.window)
         finally:
             root.destroy()
 
@@ -2061,11 +2154,16 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
                 with patch.object(app.LibraryApp, "_settings_file_path",
                                  staticmethod(lambda: settings_path)):
                     application = app.LibraryApp(root)
+                # Stop the 50 ms startup load: it would open the modal
+                # "Where is your library?" dialog, which takes the
+                # keyboard focus (Claude's finding 1 on #329 Rev 3).
+                application._loader._load_generation = 1
                 # focus_force makes the test window the active one, so
                 # the startup branch's deferred focus_set() lands (the
-                # same idiom as the switch test's setup; Gemini's Rev 2
-                # finding — without it the assertion could see a
-                # leftover widget under full-suite load or on Windows).
+                # same idiom as the switch test's setup). Kept even
+                # though the guard above removes the dialog: Claude
+                # could not say whether it helps on Windows, and it is
+                # harmless under Xvfb.
                 root.focus_force()
                 root.update()
                 self.assertIs(root.focus_get(),

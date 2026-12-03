@@ -1215,8 +1215,8 @@ class LibraryApp:
         (issue #312, Revision 2 — the synchronous move did not
         survive the menu on Windows).
         The deferred move runs after the menu is gone, and it
-        re-reads the active view then, so a second quick switch
-        still lands on the final view. A bare instance built for a
+        re-reads the active view then, so the move targets the view
+        that is active when it runs. A bare instance built for a
         test has no root, so the move happens at once there.
         """
         root = getattr(self, "root", None)
