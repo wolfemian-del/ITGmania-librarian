@@ -140,6 +140,14 @@ class FindInstallSongsDirTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
+        # A real install on the machine answers through the registry
+        # and the .smzip association (issue #319): pin winreg off so
+        # both sources return None here, as they do where winreg is
+        # absent. The tests that exercise the registry patch winreg
+        # and _registry_value themselves, which overrides this.
+        patcher = mock.patch.object(media, "winreg", None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def _install(self, name):
         root = self.base / name

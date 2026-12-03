@@ -3978,6 +3978,10 @@ class OpenSongPageTests(unittest.TestCase):
         instance.install_songs_var = Mock()
         instance.install_songs_var.get.return_value = ""
         instance.song_page = Mock()
+        # No table on a bare instance: _save_settings returns at its
+        # guard instead of raising when discovery succeeds and the
+        # page persists the found Songs folder (issue #319).
+        instance._table = None
         return instance
 
     def test_open_song_page_shows_the_songs_charts_with_the_opened_chart_first(self):
