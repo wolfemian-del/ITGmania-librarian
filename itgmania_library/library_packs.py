@@ -390,9 +390,6 @@ def _resolve_pack_banner_across(folders, banner_value, pack):
                 # Issue #316: the merged listing gives one name; the
                 # first root where that name is a file wins. A folder
                 # with no file anywhere still blocks.
-                # Issue #316: the merged listing gives one name; the
-                # first root where that name is a file wins. A folder
-                # with no file anywhere still blocks.
                 for folder in folders:
                     match = _find_in_dir(folder, path.name)
                     if match is not None and match.is_file():
