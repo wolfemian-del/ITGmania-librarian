@@ -1735,6 +1735,56 @@ class MachineScoresTests(unittest.TestCase):
         self.assertEqual(rows[0]["Machine Best %"], "")
         self.assertEqual(rows[0]["Machine Grade"], "")
 
+    def test_parse_blanks_the_player_fields_for_an_empty_high_score_list(self):
+        # Issue #328: an empty HighScoreList still produces an entry
+        # (plays, no PercentDP); the player fields must stay blank,
+        # not read as a 0.0 best the table and song page would show as
+        # a played-and-failed chart. Plays is play data, so it stays.
+        with tempfile.TemporaryDirectory() as directory:
+            cache_file = self._write_cache(directory)
+            player_file = Path(directory) / "player.xml"
+            player_file.write_text(
+                "<Stats><SongScores><Song Dir='Songs/Pack/Song'>"
+                "<Steps StepsType='dance-single' Difficulty='Hard'>"
+                "<HighScoreList><NumTimesPlayed>3</NumTimesPlayed>"
+                "</HighScoreList></Steps></Song></SongScores></Stats>",
+                encoding="utf-8")
+            scores = data.stats_index(player_file)
+            rows, _ = data.parse_cache_file(cache_file, scores)
+        self.assertEqual(rows[0]["Best %"], "")
+        self.assertEqual(rows[0]["Score"], "")
+        self.assertEqual(rows[0]["Grade"], "")
+        self.assertEqual(rows[0]["Plays"], 3.0)
+        for name in data.TAP_FIELDS:
+            self.assertEqual(rows[0][name], "")
+        self.assertEqual(rows[0]["Max combo"], "")
+
+    def test_merge_scores_blanks_the_player_fields_when_the_score_is_gone(self):
+        # Issue #328, merge path: a chart that had a score and then
+        # only plays (a new profile, or the score cleared) must go
+        # blank on sync, and count as changed.
+        with tempfile.TemporaryDirectory() as directory:
+            cache_file = self._write_cache(directory)
+            player_scores = data.stats_index(self._write_stats(
+                directory, "player.xml",
+                [("Hard", "0.95", "Tier02", "")]))
+            player_file = Path(directory) / "player_empty.xml"
+            player_file.write_text(
+                "<Stats><SongScores><Song Dir='Songs/Pack/Song'>"
+                "<Steps StepsType='dance-single' Difficulty='Hard'>"
+                "<HighScoreList><NumTimesPlayed>3</NumTimesPlayed>"
+                "</HighScoreList></Steps></Song></SongScores></Stats>",
+                encoding="utf-8")
+            empty_scores = data.stats_index(player_file)
+            rows, _ = data.parse_cache_file(cache_file, player_scores)
+            changed, _ = data.merge_scores(rows, empty_scores)
+        self.assertEqual(changed, 1)
+        self.assertEqual(rows[0]["Best %"], "")
+        self.assertEqual(rows[0]["Score"], "")
+        self.assertEqual(rows[0]["Grade"], "")
+        self.assertEqual(rows[0]["Plays"], 3.0)
+        self.assertEqual(rows[0]["Max combo"], "")
+
     def test_merge_machine_scores_updates_only_the_machine_fields(self):
         with tempfile.TemporaryDirectory() as directory:
             cache_file = self._write_cache(directory)
