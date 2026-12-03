@@ -26,6 +26,7 @@
 
 - A Load that interrupts a score sync and then fails no longer leaves old scores on screen: the app now redraws the table from the current scores when the Load fails, without needing another sync. (PR #277.)
 - A row you selected while the table was still redrawing no longer keeps its white selected text after it is hidden and shown again. (PR #283.)
+- A chart you played but never scored no longer shows Best % 0.0 and Score 0: the player score fields stay blank until the chart has a real score, the way the machine fields already did. (Issue #328, PR #330.)
 
 ## 1.4.0 - 2026-11-20
 

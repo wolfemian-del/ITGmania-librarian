@@ -2221,3 +2221,67 @@ class PoolTaskTests(unittest.TestCase):
         err = data.PoolParseError("x.cache")
         self.assertEqual(pickle.loads(pickle.dumps(err)).args, ("x.cache",))
         self.assertIn("PoolParseError", data.__all__)
+
+
+SCORE_FIELDS = ("Score", "Grade", "Best %", *data.TAP_FIELDS, "Max combo")
+
+
+def _row():
+    row = {field: "sentinel" for field in SCORE_FIELDS}
+    row["Plays"] = "sentinel"
+    row["Last played"] = "sentinel"
+    return row
+
+
+class ApplyScoreFieldsTests(unittest.TestCase):
+    """Direct _apply_score_fields tests: the guard's edge cases.
+
+    A real 0.0 PercentDP is a score and stays 0.0; an empty or missing
+    PercentDP — even with a Grade — is not, and reads blank (issue #328).
+    """
+
+    def test_real_zero_percent_stays_zero(self):
+        row = _row()
+        data._apply_score_fields(row, {
+            "PercentDP": "0.0", "Score": "0", "Grade": "Tier02",
+            "plays": "1", "last_played": "2026-01-01",
+            "tap_W1": "0", "tap_W2": "0", "tap_W3": "0",
+            "tap_W4": "0", "tap_W5": "0", "tap_Miss": "10",
+            "MaxCombo": "0"})
+        self.assertEqual(row["Best %"], 0.0)
+        self.assertEqual(row["Score"], 0.0)
+        self.assertEqual(
+            row["Grade"], data.GRADE_NAMES.get("Tier02", "Tier02"))
+        self.assertEqual(row["Plays"], 1.0)
+        self.assertEqual(row["Last played"], "2026-01-01")
+        self.assertEqual(row["Max combo"], 0.0)
+
+    def test_empty_string_percentdp_reads_blank(self):
+        row = _row()
+        data._apply_score_fields(row, {
+            "PercentDP": "", "Score": "5", "Grade": "Tier02",
+            "plays": "3", "last_played": "2026-12-01",
+            "tap_W1": "7", "MaxCombo": "9"})
+        for field in SCORE_FIELDS:
+            self.assertEqual(row[field], "", field)
+        self.assertEqual(row["Plays"], 3.0)
+        self.assertEqual(row["Last played"], "2026-12-01")
+
+    def test_grade_without_percentdp_reads_blank(self):
+        row = _row()
+        data._apply_score_fields(row, {
+            "Grade": "Tier02", "Score": "123", "plays": "2",
+            "last_played": "2026-11-30"})
+        for field in SCORE_FIELDS:
+            self.assertEqual(row[field], "", field)
+        self.assertEqual(row["Plays"], 2.0)
+        self.assertEqual(row["Last played"], "2026-11-30")
+
+    def test_plays_only_entry_reads_blank_but_keeps_play_data(self):
+        row = _row()
+        data._apply_score_fields(row, {"plays": "3",
+                                       "last_played": "2026-12-01"})
+        for field in SCORE_FIELDS:
+            self.assertEqual(row[field], "", field)
+        self.assertEqual(row["Plays"], 3.0)
+        self.assertEqual(row["Last played"], "2026-12-01")
