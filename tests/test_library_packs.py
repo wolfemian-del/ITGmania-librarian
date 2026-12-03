@@ -651,10 +651,12 @@ class PackBannerTests(unittest.TestCase):
         info = packs.read_pack_data(["P"], [self.root, second])["P"]
         self.assertEqual(info.banner_path, second / "P" / "banner.png")
 
-    def test_a_folder_in_the_merged_listing_blocks_the_search(self):
-        # A folder matching an extension in the merged listing is a
-        # placeholder: the first root's banner.png folder blocks the
-        # second root's banner.png file.
+    def test_a_folder_in_one_root_does_not_block_a_file_in_another(self):
+        # Issue #316: the merged listing gives one name, and the
+        # first root where that name is a file wins — the first
+        # root's banner.png folder does not block the second root's
+        # banner.png file. other.jpg is there so the test only
+        # passes if the .png file is found, not by falling through.
         second = self.base / "Second"
         second.mkdir()
         folder = self._pack("P")
@@ -663,6 +665,64 @@ class PackBannerTests(unittest.TestCase):
         folder2.mkdir()
         (folder2 / "banner.png").write_bytes(b"x")
         (folder2 / "other.jpg").write_bytes(b"x")
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertEqual(info.banner_path, second / "P" / "banner.png")
+
+    def test_a_folder_in_every_root_still_blocks_the_search(self):
+        # Issue #316: a folder with no file anywhere still blocks —
+        # the name is a folder in both roots, so no banner shows
+        # and the search does not fall through to other.jpg.
+        second = self.base / "Second"
+        second.mkdir()
+        folder = self._pack("P")
+        (folder / "banner.png").mkdir()
+        folder2 = second / "P"
+        folder2.mkdir()
+        (folder2 / "banner.png").mkdir()
+        (folder2 / "other.jpg").write_bytes(b"x")
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertIsNone(info.banner_path)
+
+    def test_a_file_in_the_first_root_still_wins_over_a_folder_in_the_second(self):
+        # Issue #316: the lookup is in root order — the first root's
+        # banner.png file wins over the second root's folder of the
+        # same name.
+        second = self.base / "Second"
+        second.mkdir()
+        folder = self._pack("P")
+        (folder / "banner.png").write_bytes(b"x")
+        folder2 = second / "P"
+        folder2.mkdir()
+        (folder2 / "banner.png").mkdir()
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertEqual(info.banner_path, self.root / "P" / "banner.png")
+
+    def test_a_folder_beside_the_pack_does_not_block_a_file_in_another(self):
+        # Issue #316: the beside-the-folder step takes the first root
+        # where P.png is a file — the first root's P.png folder does
+        # not block the second root's P.png file.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("P")
+        (self.root / "P.png").mkdir()
+        folder2 = second / "P"
+        folder2.mkdir()
+        (second / "P.png").write_bytes(b"x")
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertEqual(info.banner_path, second / "P.png")
+
+    def test_a_folder_beside_the_pack_in_every_root_still_blocks(self):
+        # Issue #316: a P.png folder beside the pack in both roots
+        # blocks — the search does not fall through to the P.jpg
+        # file, matching the game's element-0 rule.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("P")
+        (self.root / "P.png").mkdir()
+        folder2 = second / "P"
+        folder2.mkdir()
+        (second / "P.png").mkdir()
+        (second / "P.jpg").write_bytes(b"x")
         info = packs.read_pack_data(["P"], [self.root, second])["P"]
         self.assertIsNone(info.banner_path)
 

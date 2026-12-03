@@ -352,12 +352,19 @@ def _resolve_pack_banner_across(folders, banner_value, pack):
     then any *.png file in the pack folder, then *.jpg, *.jpeg,
     *.gif, *.bmp, then the same extensions for a file named after
     the pack beside the pack folder. The first match in that order
-    wins; a match that is a folder, not a file, is a placeholder,
-    not a banner (within one root it blocks later candidates). The pack
-    folder is a merged view over the roots that hold it, so the
-    extension steps run over one merged listing across the roots
-    (issue #307), not root by root — a name that sorts first in the
-    merged listing wins over a name in an earlier root.
+    wins. A match that is a folder, not a file, is a placeholder,
+    not a banner — but only when no root holds it as a file
+    (issue #316): the game opens the recorded path through the
+    mounts in priority order, moving on when an open fails, so a
+    folder in an earlier root does not block a file of the same
+    name in a later root. Whether the Windows runtime fails to
+    open a directory this way is unverified, so this is the app's
+    policy, the same inference the explicit step already rests on
+    (issue #315). The pack folder is a merged view over the roots
+    that hold it, so the extension steps run over one merged
+    listing across the roots (issue #307), not root by root — a
+    name that sorts first in the merged listing wins over a name
+    in an earlier root.
     """
     merged = _merged_listing(folders)
     if banner_value:
@@ -369,11 +376,7 @@ def _resolve_pack_banner_across(folders, banner_value, pack):
         # that is not a file under the pack folder blocks it. The
         # lookup takes the first root where the leaf is a file: the
         # game opens the banner path through the mounts, moving on
-        # when an open fails — whether the Windows runtime fails to
-        # open a directory this way is unverified, so this is the
-        # app's policy (issue #316 covers the same question for the
-        # extension and beside-the-folder steps, which still block
-        # on a folder here).
+        # when an open fails.
         leaf = _explicit_banner_leaf(folders, banner_value)
         if leaf is not None:
             for folder in folders:
@@ -384,12 +387,28 @@ def _resolve_pack_banner_across(folders, banner_value, pack):
     for ext in _BANNER_EXTENSIONS:
         for path in merged:
             if path.name.lower().endswith(ext.lower()):
-                return path if path.is_file() else None
+                # Issue #316: the merged listing gives one name; the
+                # first root where that name is a file wins. A folder
+                # with no file anywhere still blocks.
+                # Issue #316: the merged listing gives one name; the
+                # first root where that name is a file wins. A folder
+                # with no file anywhere still blocks.
+                for folder in folders:
+                    match = _find_in_dir(folder, path.name)
+                    if match is not None and match.is_file():
+                        return match
+                return None
     for ext in _BANNER_EXTENSIONS:
+        blocked = False
         for folder in folders:
             match = _find_in_dir(Path(folder).parent, pack + ext)
-            if match is not None:
-                return match if match.is_file() else None
+            if match is None:
+                continue
+            if match.is_file():
+                return match
+            blocked = True
+        if blocked:
+            return None
     return None
 
 
