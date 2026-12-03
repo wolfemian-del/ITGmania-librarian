@@ -3995,7 +3995,12 @@ class OpenSongPageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             instance = self._instance(
                 [sibling, opened, other], str(Path(tmp) / "Cache" / "Songs"))
-            instance._open_song_page(opened)
+            # Pin the media roots off: a real install holding a
+            # P/One song would otherwise resolve the record and
+            # break the empty-media assertions below (Grok's
+            # finding 1 on PR #332).
+            with patch.object(app, "song_roots", return_value=[]):
+                instance._open_song_page(opened)
         instance.song_page.show.assert_called_once()
         song, media = instance.song_page.show.call_args.args
         self.assertEqual(song["title"], "One")
@@ -4033,7 +4038,10 @@ class OpenSongPageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             instance = self._instance(
                 [opened], str(Path(tmp) / "Cache" / "Songs"))
-            instance._open_song_page(opened)
+            # Pin the media roots off, as above, so the shown
+            # media does not depend on the machine's install.
+            with patch.object(app, "song_roots", return_value=[]):
+                instance._open_song_page(opened)
         shown_media = instance.song_page.show.call_args.args[1]
         self.assertIs(instance._song_media, shown_media)
 
