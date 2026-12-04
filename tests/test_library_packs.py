@@ -1225,7 +1225,11 @@ class SeriesBannerTests(unittest.TestCase):
         # Issue #335: the merged listing de-duplicates
         # case-insensitively keeping the first root's copy, so a
         # folder named a.png in the first root blocks the file of
-        # the same name in the second root.
+        # the same name in the second root. Series banner paths
+        # are not pre-cached, so the game's IsAFile check sees the
+        # first root's folder and shows the fallback (unlike pack
+        # banners) — the test pins the right outcome (Claude,
+        # executed correctness).
         second = self.base / "Second"
         second.mkdir()
         self._pack("A", "S", series_banner="art/")
@@ -1237,6 +1241,105 @@ class SeriesBannerTests(unittest.TestCase):
         data = packs.read_pack_data(["A"], [self.root, second])
         self.assertIsNone(
             packs.resolve_series_banner("S", [data["A"]]))
+
+    def test_a_dir_part_that_is_a_file_in_one_root_is_dropped(self):
+        # CoPilot (static test-adequacy): the walk drops a parent
+        # where the dir part is a file, keeping the root where it
+        # is a directory — so the second root's file resolves.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("A", "S", series_banner="art/a.png")
+        (self.root / "A" / "art").write_bytes(b"x")
+        (second / "A").mkdir()
+        (second / "A" / "art").mkdir()
+        (second / "A" / "art" / "a.png").write_bytes(b"x")
+        data = packs.read_pack_data(["A"], [self.root, second])
+        self.assertEqual(packs.resolve_series_banner("S", [data["A"]]),
+                         second / "A" / "art" / "a.png")
+
+    def test_a_file_dir_part_is_dropped_for_a_trailing_slash_value(self):
+        # CoPilot: the same walk rule for a trailing slash — the
+        # first root's `art` file drops out, so the second root's
+        # folder lists its first entry.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("A", "S", series_banner="art/")
+        (self.root / "A" / "art").write_bytes(b"x")
+        (second / "A").mkdir()
+        (second / "A" / "art").mkdir()
+        (second / "A" / "art" / "a.png").write_bytes(b"x")
+        data = packs.read_pack_data(["A"], [self.root, second])
+        self.assertEqual(packs.resolve_series_banner("S", [data["A"]]),
+                         second / "A" / "art" / "a.png")
+
+    def test_a_folder_blocks_a_file_in_the_second_for_a_plain_value(self):
+        # Issue #335, Claude (executed correctness): the plain-value
+        # analogue of the trailing-slash folder-blocks case. Series
+        # banner paths are not pre-cached, so the game's IsAFile
+        # check sees the first root's folder and shows the fallback
+        # (unlike pack banners) — the merged listing keeps the
+        # first root's folder, so the series has no banner.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("A", "S", series_banner="art/a.png")
+        (self.root / "A" / "art").mkdir()
+        (self.root / "A" / "art" / "a.png").mkdir()
+        (second / "A").mkdir()
+        (second / "A" / "art").mkdir()
+        (second / "A" / "art" / "a.png").write_bytes(b"x")
+        data = packs.read_pack_data(["A"], [self.root, second])
+        self.assertIsNone(
+            packs.resolve_series_banner("S", [data["A"]]))
+
+    def test_a_dir_part_matches_case_insensitively_across_roots(self):
+        # CoPilot: the dir-part walk matches case-insensitively —
+        # `art` finds `Art` in both roots, and the merged listing
+        # orders a.png before z.png.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("A", "S", series_banner="art/")
+        (self.root / "A" / "Art").mkdir()
+        (self.root / "A" / "Art" / "z.png").write_bytes(b"x")
+        (second / "A").mkdir()
+        (second / "A" / "Art").mkdir()
+        (second / "A" / "Art" / "a.png").write_bytes(b"x")
+        data = packs.read_pack_data(["A"], [self.root, second])
+        self.assertEqual(packs.resolve_series_banner("S", [data["A"]]),
+                         second / "A" / "Art" / "a.png")
+
+    def test_a_mask_matches_case_insensitively_across_roots(self):
+        # CoPilot: the mask matches case-insensitively too —
+        # `A.PNG` finds `a.png`.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("A", "S", series_banner="art/A.PNG")
+        (self.root / "A" / "art").mkdir()
+        (second / "A").mkdir()
+        (second / "A" / "art").mkdir()
+        (second / "A" / "art" / "a.png").write_bytes(b"x")
+        data = packs.read_pack_data(["A"], [self.root, second])
+        self.assertEqual(packs.resolve_series_banner("S", [data["A"]]),
+                         second / "A" / "art" / "a.png")
+
+    def test_a_dot_part_is_skipped(self):
+        # CoPilot: a `.` part is skipped by the walk, so
+        # `art/./a.png` resolves like `art/a.png`.
+        self._pack("A", "S", series_banner="art/./a.png")
+        (self.root / "A" / "art").mkdir()
+        (self.root / "A" / "art" / "a.png").write_bytes(b"x")
+        infos = self._infos("A")
+        self.assertEqual(packs.resolve_series_banner("S", infos),
+                         self.root / "A" / "art" / "a.png")
+
+    def test_a_dotdot_part_does_not_resolve(self):
+        # CoPilot: `..` is not collapsed (unlike the game) and is
+        # not a real directory name, so the walk finds no parent
+        # and the value resolves to nothing.
+        self._pack("A", "S", series_banner="art/../a.png")
+        (self.root / "A" / "art").mkdir()
+        (self.root / "A" / "art" / "a.png").write_bytes(b"x")
+        infos = self._infos("A")
+        self.assertIsNone(packs.resolve_series_banner("S", infos))
 
     def test_a_series_with_no_packs_has_no_banner(self):
         self.assertIsNone(packs.resolve_series_banner("S", []))

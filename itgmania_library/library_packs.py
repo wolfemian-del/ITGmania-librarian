@@ -207,11 +207,21 @@ def _resolve_in_dirs(directories, value):
     element is the mask `*` (RageUtil_FileDB.cpp:597), so the
     folder's first entry wins, not "no mask" (issue #315). The
     listing is the merged view over the directories (issue #335):
-    the mounts' listings are merged, sorted by lower-cased name
-    and de-duplicated case-insensitively (issue #307), so the
-    first match in the merged listing wins — not the first
-    directory with a match. Returns the matched path, or None
-    when nothing matches.
+    the mounts' listings are merged (RageFileManager.cpp:503-563),
+    sorted by lower-cased name and de-duplicated
+    case-insensitively (issue #307), so the first match in the
+    merged listing wins — not the first directory with a match.
+    `..` parts are not collapsed, unlike the game, so a value
+    containing `..` resolves to nothing here; the old
+    single-directory lookup had the same gap. The merged listing
+    skips `._` companion files, as the pack banner search does.
+    That is a deliberate difference from the game for
+    SeriesBanner: the game's listing carries full paths, and its
+    strip only removes names whose first two characters are `._`
+    (RageUtil.cpp:1059-1065), so a plain value naming a `._` file
+    resolves in the game but not here — the viewer shows a real
+    banner where the game would show its fallback. Returns the
+    matched path, or None when nothing matches.
     """
     if not value:
         return None
