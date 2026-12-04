@@ -1172,6 +1172,72 @@ class SeriesBannerTests(unittest.TestCase):
         self.assertEqual(packs.resolve_series_banner("S", infos),
                          self.root / "A" / "series[1]-banner.png")
 
+    def test_a_trailing_slash_value_merges_the_folder_across_roots(self):
+        # Issue #335: with art/ in both roots, the merged listing's
+        # first entry wins — a.png from the second root beats z.png
+        # from the first, where the old first-root-with-a-match
+        # search returned z.png.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("A", "S", series_banner="art/")
+        (self.root / "A" / "art").mkdir()
+        (self.root / "A" / "art" / "z.png").write_bytes(b"x")
+        (second / "A").mkdir()
+        (second / "A" / "art").mkdir()
+        (second / "A" / "art" / "a.png").write_bytes(b"x")
+        data = packs.read_pack_data(["A"], [self.root, second])
+        self.assertEqual(packs.resolve_series_banner("S", [data["A"]]),
+                         second / "A" / "art" / "a.png")
+
+    def test_a_wildcard_value_merges_the_folder_across_roots(self):
+        # Issue #335: the same merged ordering for a wildcard —
+        # a.png from the second root beats z.png from the first.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("A", "S", series_banner="art/*.png")
+        (self.root / "A" / "art").mkdir()
+        (self.root / "A" / "art" / "z.png").write_bytes(b"x")
+        (second / "A").mkdir()
+        (second / "A" / "art").mkdir()
+        (second / "A" / "art" / "a.png").write_bytes(b"x")
+        data = packs.read_pack_data(["A"], [self.root, second])
+        self.assertEqual(packs.resolve_series_banner("S", [data["A"]]),
+                         second / "A" / "art" / "a.png")
+
+    def test_a_plain_value_merges_the_folder_across_roots(self):
+        # Issue #335: a plain value too — the first root's art/
+        # has no a.png, so the merged listing finds the second
+        # root's. This pins the dir-part walk surviving a root
+        # that lacks the named file.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("A", "S", series_banner="art/a.png")
+        (self.root / "A" / "art").mkdir()
+        (self.root / "A" / "art" / "z.png").write_bytes(b"x")
+        (second / "A").mkdir()
+        (second / "A" / "art").mkdir()
+        (second / "A" / "art" / "a.png").write_bytes(b"x")
+        data = packs.read_pack_data(["A"], [self.root, second])
+        self.assertEqual(packs.resolve_series_banner("S", [data["A"]]),
+                         second / "A" / "art" / "a.png")
+
+    def test_a_folder_in_the_first_root_blocks_a_file_in_the_second(self):
+        # Issue #335: the merged listing de-duplicates
+        # case-insensitively keeping the first root's copy, so a
+        # folder named a.png in the first root blocks the file of
+        # the same name in the second root.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("A", "S", series_banner="art/")
+        (self.root / "A" / "art").mkdir()
+        (self.root / "A" / "art" / "a.png").mkdir()
+        (second / "A").mkdir()
+        (second / "A" / "art").mkdir()
+        (second / "A" / "art" / "a.png").write_bytes(b"x")
+        data = packs.read_pack_data(["A"], [self.root, second])
+        self.assertIsNone(
+            packs.resolve_series_banner("S", [data["A"]]))
+
     def test_a_series_with_no_packs_has_no_banner(self):
         self.assertIsNone(packs.resolve_series_banner("S", []))
 
