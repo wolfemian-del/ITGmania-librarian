@@ -128,7 +128,12 @@ def _list_dir(directory, listings=None):
 
     When `listings` is given, it is a per-read cache of directory
     listings (issue #339): the directory is listed once per read
-    and the result reused, instead of once per lookup.
+    and the result reused, instead of once per lookup. A listing
+    that fails is cached as None too (Revision 2, Greptile): a
+    root that cannot be listed would otherwise be re-tried once
+    per extension per pack, which stalls a slow network folder.
+    The cache dies with the read, so a transient failure is only
+    frozen for one load — the next read lists it fresh.
     """
     if listings is not None:
         key = os.fspath(directory)
@@ -137,6 +142,7 @@ def _list_dir(directory, listings=None):
         try:
             entries = os.listdir(directory)
         except OSError:
+            listings[key] = None
             return None
         listings[key] = entries
         return entries

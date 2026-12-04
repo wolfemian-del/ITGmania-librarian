@@ -364,6 +364,25 @@ class ListDirCacheTests(unittest.TestCase):
         self.assertEqual(calls.count(os.fspath(self.root)), 1)
         self.assertEqual(len(calls), 3)
 
+    def test_a_failed_listing_is_cached_for_the_read(self):
+        # Revision 2 (Greptile): a root that cannot be listed is
+        # still listed once per read, not once per extension —
+        # otherwise an unavailable Songs root is re-tried five
+        # times per banner-less pack.
+        missing = self.base / "Missing"
+        (self.root / "P").mkdir()
+        calls = []
+        real_listdir = os.listdir
+
+        def counting(path):
+            calls.append(os.fspath(path))
+            return real_listdir(path)
+
+        with mock.patch("os.listdir", side_effect=counting):
+            packs.read_pack_data(["P"], [self.root, missing])
+        self.assertEqual(calls.count(os.fspath(missing)), 1)
+        self.assertEqual(len(calls), 3)
+
 
 class PackBannerTests(unittest.TestCase):
     """The pack banner resolution (Proposal 0025 §4)."""
