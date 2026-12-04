@@ -771,6 +771,101 @@ class PackBannerTests(unittest.TestCase):
         info = packs.read_pack_data(["P"], [self.root, second])["P"]
         self.assertIsNone(info.banner_path)
 
+    def test_a_file_beside_the_pack_is_found_in_a_root_without_the_pack_folder(self):
+        # Issue #337: the beside step looks in every root, so a
+        # P.png file beside the pack in a root with no P/ folder
+        # is found — the old code never visited that root.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("P")
+        (second / "P.png").write_bytes(b"x")
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertEqual(info.banner_path, second / "P.png")
+
+    def test_a_beside_folder_does_not_block_a_file_in_a_root_without_the_pack(self):
+        # Issue #337: the first root's P.png folder beside the pack
+        # does not block the second root's P.png file, even though
+        # the second root holds no P/ folder.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("P")
+        (self.root / "P.png").mkdir()
+        (second / "P.png").write_bytes(b"x")
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertEqual(info.banner_path, second / "P.png")
+
+    def test_first_root_beside_file_beats_a_file_in_a_root_without_the_pack(self):
+        # Issue #337: both roots hold a P.png file beside the pack,
+        # so the first root's wins — reversing the beside traversal
+        # would return the second root's.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("P")
+        (self.root / "P.png").write_bytes(b"x")
+        (second / "P.png").write_bytes(b"y")
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertEqual(info.banner_path, self.root / "P.png")
+
+    def test_a_beside_file_beats_a_folder_in_a_root_without_the_pack_folder(self):
+        # Issue #337: the first root's P.png file beside the pack
+        # beats the second root's P.png folder, even though the
+        # second root holds no P/ folder.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("P")
+        (self.root / "P.png").write_bytes(b"x")
+        (second / "P.png").mkdir()
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertEqual(info.banner_path, self.root / "P.png")
+
+    def test_a_folder_in_a_root_without_the_pack_folder_still_blocks(self):
+        # Issue #337: a P.png folder beside the pack in a root with
+        # no P/ folder still blocks — the search does not fall
+        # through to the P.jpg file beside the pack in the first
+        # root, matching the game's element-0 rule.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("P")
+        (self.root / "P.jpg").write_bytes(b"x")
+        (second / "P.png").mkdir()
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertIsNone(info.banner_path)
+
+    def test_a_jpg_beside_the_pack_is_found_in_a_root_without_the_pack_folder(self):
+        # Revision 2 (CoPilot): the all-roots beside search is not
+        # just for .png — a P.jpg file beside the pack in a root
+        # with no P/ folder is found too.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("P")
+        (second / "P.jpg").write_bytes(b"x")
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertEqual(info.banner_path, second / "P.jpg")
+
+    def test_a_beside_file_without_the_pack_folder_matches_case_insensitively(self):
+        # Revision 2 (CoPilot): the beside lookup in a root with
+        # no P/ folder is case-insensitive like the in-pack one —
+        # an exact-case check would miss p.PNG.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("P")
+        (second / "p.PNG").write_bytes(b"x")
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertEqual(info.banner_path, second / "p.PNG")
+
+    def test_a_beside_file_in_a_root_without_the_pack_folder_wins_by_root_order(self):
+        # Revision 2 (CoPilot): root order is global, not
+        # pack-holding roots first — the first root's P.png file
+        # wins even though the first root holds no P/ folder.
+        second = self.base / "Second"
+        second.mkdir()
+        (self.root / "P.png").write_bytes(b"x")
+        folder2 = second / "P"
+        folder2.mkdir()
+        (second / "P.png").write_bytes(b"y")
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertEqual(info.banner_path, self.root / "P.png")
+
     def test_an_explicit_banner_with_a_leading_slash_resolves(self):
         # Revision 4 (Claude's re-review): a leading / is stripped
         # like a leading ./, so /b.png resolves — and a.png is there
