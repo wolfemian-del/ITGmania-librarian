@@ -1,8 +1,10 @@
 """Tests for the pack and series data module (Proposal 0025, stage 1b)."""
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from itgmania_library import library_packs as packs
 
@@ -317,6 +319,50 @@ class ReadPackDataTests(unittest.TestCase):
         self.assertEqual(info.series, "S")
         self.assertTrue(info.pack_ini_found)
         self.assertFalse(info.pack_ini_ignored)
+
+
+class ListDirCacheTests(unittest.TestCase):
+    """The per-read directory-listing cache (issue #339)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.root = self.base / "Songs"
+        self.root.mkdir()
+
+    def test_a_shared_listings_dict_lists_a_directory_once(self):
+        # The cache is the mechanism: two lookups in the same
+        # directory with the same dict list it once, and the
+        # second lookup still matches case-insensitively.
+        folder = self.root / "P"
+        folder.mkdir()
+        (folder / "banner.png").write_bytes(b"x")
+        listings = {}
+        first = packs._find_in_dir(folder, "banner.png", listings)
+        second = packs._find_in_dir(folder, "BANNER.PNG", listings)
+        self.assertEqual(first, folder / "banner.png")
+        self.assertEqual(second, folder / "banner.png")
+        self.assertEqual(list(listings), [os.fspath(folder)])
+
+    def test_read_pack_data_lists_each_songs_root_once(self):
+        # The point of the cache: with two banner-less packs in
+        # one root, the root is listed once, not once per pack
+        # per extension (ten times). The two pack folders are
+        # listed once each, for three listings in total.
+        for name in ("P", "Q"):
+            (self.root / name).mkdir()
+        calls = []
+        real_listdir = os.listdir
+
+        def counting(path):
+            calls.append(os.fspath(path))
+            return real_listdir(path)
+
+        with mock.patch("os.listdir", side_effect=counting):
+            packs.read_pack_data(["P", "Q"], [self.root])
+        self.assertEqual(calls.count(os.fspath(self.root)), 1)
+        self.assertEqual(len(calls), 3)
 
 
 class PackBannerTests(unittest.TestCase):
