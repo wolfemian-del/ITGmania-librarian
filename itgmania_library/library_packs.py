@@ -123,17 +123,47 @@ def _read_pack_ini_file(path):
     return {}
 
 
-def _find_in_dir(directory, name):
+def _list_dir(directory, listings=None):
+    """The entries of a directory, or None when it cannot be listed.
+
+    When `listings` is given, it is a per-read cache of directory
+    listings (issue #339): the directory is listed once per read
+    and the result reused, instead of once per lookup. A listing
+    that fails is cached as None too (Revision 2, Greptile): a
+    root that cannot be listed would otherwise be re-tried once
+    per extension per pack, which stalls a slow network folder.
+    The cache dies with the read, so a transient failure is only
+    frozen for one load — the next read lists it fresh.
+    """
+    if listings is not None:
+        key = os.fspath(directory)
+        if key in listings:
+            return listings[key]
+        try:
+            entries = os.listdir(directory)
+        except OSError:
+            listings[key] = None
+            return None
+        listings[key] = entries
+        return entries
+    try:
+        return os.listdir(directory)
+    except OSError:
+        return None
+
+
+def _find_in_dir(directory, name, listings=None):
     """An entry in a directory by case-insensitive name, or None.
 
     The engine's file layer matches names case-insensitively
     (RageUtil_FileDB.cpp:24-30), so on a case-sensitive filesystem
     the listing is compared lower-cased. `name` is a single entry
-    name, not a path.
+    name, not a path. `listings` is the per-read cache from
+    `_list_dir` (issue #339); without it the directory is listed
+    on every call.
     """
-    try:
-        entries = os.listdir(directory)
-    except OSError:
+    entries = _list_dir(directory, listings)
+    if entries is None:
         return None
     wanted = name.lower()
     for entry in entries:
@@ -240,7 +270,7 @@ class PackInfo:
     banner_path: object = None
 
 
-def _merged_listing(directories):
+def _merged_listing(directories, listings=None):
     """The entries across directories as one merged listing.
 
     The engine's file layer merges the mounts' listings this way
@@ -250,13 +280,14 @@ def _merged_listing(directories):
     the pack folder is taken from. Entries starting with `._` are
     macOS AppleDouble companion files, not images, so they are
     skipped — otherwise `._banner.png` sorts before `banner.png`
-    and wins.
+    and wins. `listings` is the per-read cache from `_list_dir`
+    (issue #339); without it each directory is listed on every
+    call.
     """
     seen = {}
     for directory in directories:
-        try:
-            entries = os.listdir(directory)
-        except OSError:
+        entries = _list_dir(directory, listings)
+        if entries is None:
             continue
         for entry in entries:
             if entry.startswith("._"):
@@ -304,7 +335,7 @@ def _collapse_banner_value(value):
     return kept[:-1], kept[-1]
 
 
-def _explicit_banner_leaf(folders, banner_value):
+def _explicit_banner_leaf(folders, banner_value, listings=None):
     """The leaf of the first explicit-banner match, or None.
 
     The game's rule (issue #315): collapse the value, list the
@@ -327,7 +358,7 @@ def _explicit_banner_leaf(folders, banner_value):
             if part == "..":
                 current = current.parent
             else:
-                found = _find_in_dir(current, part)
+                found = _find_in_dir(current, part, listings)
                 if found is None or not found.is_dir():
                     current = None
                     break
@@ -337,13 +368,14 @@ def _explicit_banner_leaf(folders, banner_value):
     if not dirs:
         return None
     wanted = mask.lower()
-    for path in _merged_listing(dirs):
+    for path in _merged_listing(dirs, listings):
         if _star_match(path.name.lower(), wanted):
             return path.name
     return None
 
 
-def _resolve_pack_banner_across(folders, banner_value, pack, roots):
+def _resolve_pack_banner_across(folders, banner_value, pack, roots,
+                                listings=None):
     """The pack banner file for a pack's folders, or None.
 
     The engine's rule (SongManager.cpp:313, AddGroup — the explicit
@@ -375,7 +407,7 @@ def _resolve_pack_banner_across(folders, banner_value, pack, roots):
     pack folder would be counts even when that root holds no
     pack folder.
     """
-    merged = _merged_listing(folders)
+    merged = _merged_listing(folders, listings)
     if banner_value:
         # Issue #315: the game records the leaf of the first match
         # of the collapsed value in the folder it names, and that
@@ -386,10 +418,10 @@ def _resolve_pack_banner_across(folders, banner_value, pack, roots):
         # lookup takes the first root where the leaf is a file: the
         # game opens the banner path through the mounts, moving on
         # when an open fails.
-        leaf = _explicit_banner_leaf(folders, banner_value)
+        leaf = _explicit_banner_leaf(folders, banner_value, listings)
         if leaf is not None:
             for folder in folders:
-                match = _find_in_dir(folder, leaf)
+                match = _find_in_dir(folder, leaf, listings)
                 if match is not None and match.is_file():
                     return match
             return None
@@ -400,7 +432,7 @@ def _resolve_pack_banner_across(folders, banner_value, pack, roots):
                 # first root where that name is a file wins. A folder
                 # with no file anywhere still blocks.
                 for folder in folders:
-                    match = _find_in_dir(folder, path.name)
+                    match = _find_in_dir(folder, path.name, listings)
                     if match is not None and match.is_file():
                         return match
                 return None
@@ -410,7 +442,7 @@ def _resolve_pack_banner_across(folders, banner_value, pack, roots):
         # pack folder still holds a file beside where it would be.
         blocked = False
         for root in roots:
-            match = _find_in_dir(Path(root), pack + ext)
+            match = _find_in_dir(Path(root), pack + ext, listings)
             if match is None:
                 continue
             if match.is_file():
@@ -421,7 +453,7 @@ def _resolve_pack_banner_across(folders, banner_value, pack, roots):
     return None
 
 
-def _pack_info_for(pack, roots):
+def _pack_info_for(pack, roots, listings=None):
     """The PackInfo for one pack folder name, from the ordered roots.
 
     The pack folder is taken from the first root (in song_roots order,
@@ -443,7 +475,7 @@ def _pack_info_for(pack, roots):
     folder = folders[0]
     pack_ini = None
     for candidate in folders:
-        ini = _find_in_dir(candidate, "Pack.ini")
+        ini = _find_in_dir(candidate, "Pack.ini", listings)
         if ini is not None and ini.is_file():
             pack_ini = ini
             break
@@ -473,7 +505,7 @@ def _pack_info_for(pack, roots):
         pack_ini_found=pack_ini_found,
         pack_ini_ignored=ignored,
         banner_path=_resolve_pack_banner_across(
-            folders, banner_value, pack, roots),
+            folders, banner_value, pack, roots, listings),
     )
 
 
@@ -485,9 +517,16 @@ def read_pack_data(pack_names, roots):
     returns what each pack's Pack.ini says and which banner the game
     would choose. It does not touch the snapshot, the table, or the
     filter. Pack.ini is read fresh each time, matching how the game
-    only reads it at load/reload.
+    only reads it at load/reload. Directory listings are cached for
+    the duration of the read (issue #339): a directory is listed
+    once and the result reused across packs and lookups, so a
+    banner-less pack stops re-listing each Songs root per
+    extension. The cache is created here and discarded with the
+    call, so a later read sees a changed library.
     """
-    return {pack: _pack_info_for(pack, roots) for pack in pack_names}
+    listings = {}
+    return {pack: _pack_info_for(pack, roots, listings)
+            for pack in pack_names}
 
 
 def resolve_series_banner(series, pack_infos):
