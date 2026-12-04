@@ -831,6 +831,41 @@ class PackBannerTests(unittest.TestCase):
         info = packs.read_pack_data(["P"], [self.root, second])["P"]
         self.assertIsNone(info.banner_path)
 
+    def test_a_jpg_beside_the_pack_is_found_in_a_root_without_the_pack_folder(self):
+        # Revision 2 (CoPilot): the all-roots beside search is not
+        # just for .png — a P.jpg file beside the pack in a root
+        # with no P/ folder is found too.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("P")
+        (second / "P.jpg").write_bytes(b"x")
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertEqual(info.banner_path, second / "P.jpg")
+
+    def test_a_beside_file_without_the_pack_folder_matches_case_insensitively(self):
+        # Revision 2 (CoPilot): the beside lookup in a root with
+        # no P/ folder is case-insensitive like the in-pack one —
+        # an exact-case check would miss p.PNG.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("P")
+        (second / "p.PNG").write_bytes(b"x")
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertEqual(info.banner_path, second / "p.PNG")
+
+    def test_a_beside_file_in_a_root_without_the_pack_folder_wins_by_root_order(self):
+        # Revision 2 (CoPilot): root order is global, not
+        # pack-holding roots first — the first root's P.png file
+        # wins even though the first root holds no P/ folder.
+        second = self.base / "Second"
+        second.mkdir()
+        (self.root / "P.png").write_bytes(b"x")
+        folder2 = second / "P"
+        folder2.mkdir()
+        (second / "P.png").write_bytes(b"y")
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertEqual(info.banner_path, self.root / "P.png")
+
     def test_an_explicit_banner_with_a_leading_slash_resolves(self):
         # Revision 4 (Claude's re-review): a leading / is stripped
         # like a leading ./, so /b.png resolves — and a.png is there
