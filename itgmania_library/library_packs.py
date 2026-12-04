@@ -343,7 +343,7 @@ def _explicit_banner_leaf(folders, banner_value):
     return None
 
 
-def _resolve_pack_banner_across(folders, banner_value, pack):
+def _resolve_pack_banner_across(folders, banner_value, pack, roots):
     """The pack banner file for a pack's folders, or None.
 
     The engine's rule (SongManager.cpp:313, AddGroup — the explicit
@@ -369,7 +369,11 @@ def _resolve_pack_banner_across(folders, banner_value, pack):
     that hold it, so the extension steps run over one merged
     listing across the roots (issue #307), not root by root — a
     name that sorts first in the merged listing wins over a name
-    in an earlier root.
+    in an earlier root. The beside-the-folder step looks in every
+    root, not just the roots that hold the pack folder
+    (issue #337): a file named after the pack beside where the
+    pack folder would be counts even when that root holds no
+    pack folder.
     """
     merged = _merged_listing(folders)
     if banner_value:
@@ -401,9 +405,12 @@ def _resolve_pack_banner_across(folders, banner_value, pack):
                         return match
                 return None
     for ext in _BANNER_EXTENSIONS:
+        # Issue #337: the beside step looks in every root, not
+        # just the roots holding the pack folder — a root with no
+        # pack folder still holds a file beside where it would be.
         blocked = False
-        for folder in folders:
-            match = _find_in_dir(Path(folder).parent, pack + ext)
+        for root in roots:
+            match = _find_in_dir(Path(root), pack + ext)
             if match is None:
                 continue
             if match.is_file():
@@ -466,7 +473,7 @@ def _pack_info_for(pack, roots):
         pack_ini_found=pack_ini_found,
         pack_ini_ignored=ignored,
         banner_path=_resolve_pack_banner_across(
-            folders, banner_value, pack),
+            folders, banner_value, pack, roots),
     )
 
 
