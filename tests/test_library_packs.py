@@ -651,6 +651,51 @@ class PackBannerTests(unittest.TestCase):
         info = packs.read_pack_data(["P"], [self.root, second])["P"]
         self.assertEqual(info.banner_path, second / "P" / "banner.png")
 
+    def test_a_beside_file_in_the_first_root_wins_over_a_folder_in_the_second(self):
+        # Revision 3 (CoPilot, ChatGPT-6): the beside-the-folder step
+        # takes the first root where P.png is a file. Both roots hold
+        # a P.png file here, so the first root's file must win —
+        # reversing the traversal would return the second root's.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("P")
+        (self.root / "P.png").write_bytes(b"x")
+        folder2 = second / "P"
+        folder2.mkdir()
+        (second / "P.png").write_bytes(b"y")
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertEqual(info.banner_path, self.root / "P.png")
+
+    def test_a_folder_in_one_root_still_blocks_when_the_other_root_has_no_entry(self):
+        # Revision 3 (CoPilot): the extension step blocks when no
+        # root holds the name as a file — the second root having no
+        # banner.png at all does not lift the block, so the search
+        # does not fall through to other.jpg.
+        second = self.base / "Second"
+        second.mkdir()
+        folder = self._pack("P")
+        (folder / "banner.png").mkdir()
+        folder2 = second / "P"
+        folder2.mkdir()
+        (folder2 / "other.jpg").write_bytes(b"x")
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertIsNone(info.banner_path)
+
+    def test_a_folder_beside_the_pack_blocks_when_the_other_root_has_no_entry(self):
+        # Revision 3 (CoPilot): the beside-the-folder step blocks
+        # when no root holds P.png as a file — the second root having
+        # no P.png at all does not lift the block, so the search does
+        # not fall through to P.jpg.
+        second = self.base / "Second"
+        second.mkdir()
+        self._pack("P")
+        (self.root / "P.png").mkdir()
+        folder2 = second / "P"
+        folder2.mkdir()
+        (second / "P.jpg").write_bytes(b"x")
+        info = packs.read_pack_data(["P"], [self.root, second])["P"]
+        self.assertIsNone(info.banner_path)
+
     def test_a_folder_in_one_root_does_not_block_a_file_in_another(self):
         # Issue #316: the merged listing gives one name, and the
         # first root where that name is a file wins — the first
