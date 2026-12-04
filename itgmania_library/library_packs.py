@@ -357,9 +357,14 @@ def _resolve_pack_banner_across(folders, banner_value, pack):
     (issue #316): the game opens the recorded path through the
     mounts in priority order, moving on when an open fails, so a
     folder in an earlier root does not block a file of the same
-    name in a later root. Whether the Windows runtime fails to
-    open a directory this way is unverified, so this is the app's
-    policy, the same inference the explicit step already rests on
+    name in a later root. That holds under the game's default
+    ImageCache setting (LowResPreload); with ImageCache Off or
+    Full the banner actor checks the path type first and a folder
+    does block (Claude, PR #336). Microsoft's `_open`
+    documentation lists EACCES when the path is a directory, so
+    the directory-open inference has documentation behind it,
+    but no run has confirmed it — this is the app's policy, the
+    same inference the explicit step already rests on
     (issue #315). The pack folder is a merged view over the roots
     that hold it, so the extension steps run over one merged
     listing across the roots (issue #307), not root by root — a
