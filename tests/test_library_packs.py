@@ -24,7 +24,48 @@ class CollapseBannerValueTests(unittest.TestCase):
         # unreachable through the caller (which guards on the
         # value), but the helper must not fail on it — it is the
         # pack folder with the `*` mask.
-        self.assertEqual(packs._collapse_banner_value(""), ([], "*"))
+        self.assertEqual(packs._collapse_banner_value("", "P"),
+                         (["Songs", "P"], "*"))
+
+    def test_one_leading_dot_dot_lands_in_the_songs_folder(self):
+        # Issue #334: the collapse starts from /Songs/P, so one
+        # `..` cancels the pack folder.
+        self.assertEqual(packs._collapse_banner_value("../x.png", "P"),
+                         (["Songs"], "x.png"))
+
+    def test_two_leading_dot_dots_land_at_the_virtual_root(self):
+        # Issue #334: two `..` cancel the pack folder and the
+        # Songs folder, leaving the value at the root.
+        self.assertEqual(packs._collapse_banner_value("../../x.png", "P"),
+                         ([], "x.png"))
+
+    def test_three_leading_dot_dots_escape(self):
+        # Issue #334: three `..` would go below the root, so the
+        # value lists nothing.
+        self.assertIsNone(
+            packs._collapse_banner_value("../../../x.png", "P"))
+
+    def test_a_dot_dot_prefixed_name_lists_nothing(self):
+        # Revision 2 (Claude): GetDirListing rejects any path
+        # containing the substring `/..`, so a segment merely
+        # starting with `..` lists nothing — not just a literal
+        # `..` segment.
+        self.assertIsNone(
+            packs._collapse_banner_value("art/..b.png", "P"))
+
+    def test_a_leading_dot_dot_prefixed_name_lists_nothing(self):
+        # Revision 2 (Claude): the same `/..` rule covers the
+        # first segment too — `..a.png` at the top of the pack
+        # folder lists nothing.
+        self.assertIsNone(
+            packs._collapse_banner_value("..a.png", "P"))
+
+    def test_dot_dots_that_return_to_the_pack_folder(self):
+        # Issue #334: ../../Songs/P/b.png cancels back to the
+        # pack folder it started from.
+        self.assertEqual(
+            packs._collapse_banner_value("../../Songs/P/b.png", "P"),
+            (["Songs", "P"], "b.png"))
 
 
 class ParsePackIniTests(unittest.TestCase):
@@ -521,19 +562,189 @@ class PackBannerTests(unittest.TestCase):
         (self.root / "x.png").write_bytes(b"x")
         self.assertIsNone(self._info("P").banner_path)
 
-    def test_an_explicit_banner_that_escapes_too_far_falls_through(self):
-        # Issue #315: a value that still contains /.. after
-        # collapsing lists nothing, so the explicit step yields
-        # nothing and the extension search runs — even though an
-        # x.png sits two levels up, where an uncollapsed walk
-        # would find it. A deliberate simplification: the engine
-        # collapses the whole /Songs/P/<value> path, so ../../x.png
-        # reaches the VFS root and lists there, but the app has no
-        # folder for the VFS root (issue #334).
+    def test_an_explicit_banner_at_the_virtual_root_blocks_the_search(self):
+        # Issue #334: ../../x.png collapses to the virtual root,
+        # lists the song roots' parents, and finds x.png there —
+        # but the leaf is recorded under the pack folder, where no
+        # x.png sits, so the pack shows no banner and the
+        # extension search does not run.
         self._pack("P", _pack_ini(Banner="../../x.png"),
                    files=["banner.png"])
         (self.base / "x.png").write_bytes(b"x")
+        self.assertIsNone(self._info("P").banner_path)
+
+    def test_an_explicit_banner_that_escapes_too_far_falls_through(self):
+        # Issue #334: ../../../x.png still escapes after the
+        # whole-path collapse, so the explicit step yields nothing
+        # and the extension search runs.
+        self._pack("P", _pack_ini(Banner="../../../x.png"),
+                   files=["banner.png"])
+        (self.base / "x.png").write_bytes(b"x")
         self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "banner.png")
+
+    def test_an_explicit_banner_above_the_pack_folder_in_another_root_blocks(self):
+        # Issue #334: ../x.png lists the Songs folder merged
+        # across all roots, finds x.png in a root that lacks the
+        # pack, and the leaf is not in the pack folder, so the
+        # pack shows no banner.
+        self._pack("P", _pack_ini(Banner="../x.png"),
+                   files=["banner.png"])
+        other = self.base / "Songs2"
+        other.mkdir()
+        (other / "x.png").write_bytes(b"x")
+        info = packs.read_pack_data(["P"], [self.root, other])["P"]
+        self.assertIsNone(info.banner_path)
+
+    def test_an_explicit_banner_wildcard_above_the_pack_uses_the_merged_roots(self):
+        # Issue #334: ../*.png lists the Songs folder merged
+        # across all roots, so the lowest name wins even when it
+        # lives in another root — a.png from the second root beats
+        # z.png from the pack's own root.
+        self._pack("P", _pack_ini(Banner="../*.png"),
+                   files=["a.png", "z.png"])
+        (self.root / "z.png").write_bytes(b"z")
+        other = self.base / "Songs2"
+        other.mkdir()
+        (other / "a.png").write_bytes(b"a")
+        info = packs.read_pack_data(["P"], [self.root, other])["P"]
+        self.assertEqual(info.banner_path, self.root / "P" / "a.png")
+
+    def test_an_explicit_banner_that_returns_to_the_pack_folder_resolves(self):
+        # Issue #334: ../../Songs/P/b.png collapses back to the
+        # pack folder, so b.png wins over the extension search's
+        # a.png.
+        self._pack("P", _pack_ini(Banner="../../Songs/P/b.png"),
+                   files=["a.png", "b.png"])
+        self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "b.png")
+
+    def test_a_lowercase_songs_folder_uses_the_merged_roots(self):
+        # Issue #334: the collapsed path's Songs part matches
+        # case-insensitively when choosing the start set, so a
+        # lowercase `songs` still lists every root merged — the
+        # second root is named Tunes, so only the merged listing
+        # finds its a.png.
+        self._pack("P", _pack_ini(Banner="../../songs/*.png"),
+                   files=["a.png", "z.png"])
+        (self.root / "z.png").write_bytes(b"z")
+        other = self.base / "Tunes"
+        other.mkdir()
+        (other / "a.png").write_bytes(b"a")
+        info = packs.read_pack_data(["P"], [self.root, other])["P"]
+        self.assertEqual(info.banner_path, self.root / "P" / "a.png")
+
+    def test_an_explicit_banner_with_a_lowercase_songs_prefix_resolves(self):
+        # Issue #334: the collapsed path's Songs and pack parts
+        # match case-insensitively, so a lowercase prefix still
+        # resolves in the pack folder.
+        self._pack("P", _pack_ini(Banner="../../songs/p/b.png"),
+                   files=["a.png", "b.png"])
+        self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "b.png")
+
+    def test_an_explicit_banner_in_a_sibling_pack_folder_resolves(self):
+        # Issue #334: ../Q/b.png lists the sibling pack's folder
+        # and the leaf is looked up under this pack, as the game
+        # records it — P's own b.png shows. The old parent walk
+        # already handled this one; the refactor must keep it.
+        self._pack("P", _pack_ini(Banner="../Q/b.png"),
+                   files=["a.png", "b.png"])
+        self._pack("Q", files=["b.png"])
+        self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "b.png")
+
+    def test_an_explicit_banner_with_a_dot_dot_prefixed_name_falls_through(self):
+        # Revision 2 (Claude): a segment starting with `..`
+        # lists nothing in the game, so art/..b.png falls through
+        # to the extension search even though the file exists.
+        folder = self._pack("P", _pack_ini(Banner="art/..b.png"),
+                            files=["fallback.png"])
+        (folder / "art").mkdir()
+        (folder / "art" / "..b.png").write_bytes(b"x")
+        self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "fallback.png")
+
+    def test_an_appledouble_file_at_the_virtual_root_is_skipped(self):
+        # Revision 2 (CoPilot): the root listing skips `._`
+        # entries like every other listing, so a lone `._x.png`
+        # at the virtual root does not block the extension search.
+        self._pack("P", _pack_ini(Banner="../../x.png"),
+                   files=["banner.png"])
+        (self.base / "._x.png").write_bytes(b"x")
+        self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "banner.png")
+
+    def test_two_roots_sharing_a_parent_still_find_the_file(self):
+        # Revision 2 (CoPilot): two roots under the same parent
+        # still find the file there.
+        self._pack("P", _pack_ini(Banner="../../x.png"),
+                   files=["banner.png"])
+        other = self.base / "Songs2"
+        other.mkdir()
+        (self.base / "x.png").write_bytes(b"x")
+        info = packs.read_pack_data(["P"], [self.root, other])["P"]
+        self.assertIsNone(info.banner_path)
+
+    def test_empty_root_dirs_does_not_fall_back_to_parents(self):
+        # Revision 3 (CoPilot): an explicit empty mount list is
+        # not the same as no mount data — the root listing is
+        # empty, so the explicit step yields nothing and the
+        # extension search runs.
+        self._pack("P", _pack_ini(Banner="../../x.png"),
+                   files=["banner.png"])
+        (self.base / "x.png").write_bytes(b"x")
+        info = packs.read_pack_data(["P"], [self.root],
+                                    root_dirs=[])["P"]
+        self.assertEqual(info.banner_path,
+                         self.root / "P" / "banner.png")
+
+    def test_the_virtual_root_excludes_the_user_data_folder(self):
+        # Revision 2 (Claude, Option A): the user-data folder is
+        # never mounted at `/`, so with the mount dirs given, a
+        # file beside the user Songs folder does not count — the
+        # explicit step yields nothing and the extension search
+        # runs.
+        self._pack("P", _pack_ini(Banner="../../x.png"),
+                   files=["banner.png"])
+        install_songs = self.base / "Install" / "Songs"
+        install_songs.mkdir(parents=True)
+        (self.base / "x.png").write_bytes(b"x")
+        info = packs.read_pack_data(
+            ["P"], [self.root, install_songs],
+            root_dirs=[self.base / "Install"])["P"]
+        self.assertEqual(info.banner_path,
+                         self.root / "P" / "banner.png")
+
+    def test_the_virtual_root_uses_the_install_root(self):
+        # Revision 2 (Claude, Option A): the install folder is
+        # mounted at `/`, so a file there is found and its leaf
+        # blocks the extension search.
+        self._pack("P", _pack_ini(Banner="../../x.png"),
+                   files=["banner.png"])
+        install_songs = self.base / "Install" / "Songs"
+        install_songs.mkdir(parents=True)
+        (self.base / "Install" / "x.png").write_bytes(b"x")
+        info = packs.read_pack_data(
+            ["P"], [self.root, install_songs],
+            root_dirs=[self.base / "Install"])["P"]
+        self.assertIsNone(info.banner_path)
+
+    def test_the_virtual_root_excludes_an_additional_song_folder_parent(self):
+        # Revision 2 (ChatGPT-6, Option A): an additional song
+        # folder mounts at `/Songs`, not `/`, so a file beside it
+        # does not count — the explicit step yields nothing.
+        self._pack("P", _pack_ini(Banner="../../x.png"),
+                   files=["banner.png"])
+        additional = self.base / "SharedSongs"
+        additional.mkdir()
+        install_parent = self.base / "Install"
+        install_parent.mkdir()
+        (self.base / "x.png").write_bytes(b"x")
+        info = packs.read_pack_data(
+            ["P"], [self.root, additional],
+            root_dirs=[install_parent])["P"]
+        self.assertEqual(info.banner_path,
                          self.root / "P" / "banner.png")
 
     def test_an_explicit_banner_ending_in_a_dot_falls_through(self):

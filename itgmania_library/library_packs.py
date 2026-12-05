@@ -307,28 +307,33 @@ def _merged_listing(directories, listings=None):
     return [seen[name] for name in sorted(seen)]
 
 
-def _collapse_banner_value(value):
+def _collapse_banner_value(value, pack_name):
     """The (dir parts, mask) of a Banner= value after CollapsePath.
 
-    CollapsePath (RageUtil.cpp:1855, via NormalizePath): `.`
-    segments drop out, `dir/..` pairs collapse, a leading `../`
-    is kept. A trailing slash leaves an empty last element, which
-    the game's listing turns into the mask `*`
-    (RageUtil_FileDB.cpp:597). A value that ends in `.` or `..`
-    without a slash is not collapsible — CollapsePath only treats
-    `./` and `../` specially, with the slash — so it lists
-    nothing. Returns None when the collapsed path still contains
-    `/..`: a deliberate simplification — the engine collapses the
-    whole `/Songs/P/<value>` path, so `../../x.png` reaches the
-    VFS root and lists there, but the app has no folder for the
-    VFS root, so two or more leading `..` are treated as an
-    escape (issue #334).
+    The game collapses the whole `/Songs/<pack>/<value>` path
+    (SongManager.cpp:340-343, via GetDirListing), so the collapse
+    starts from `["Songs", pack_name]` and the value's `..`
+    segments cancel against the pack folder, then the Songs
+    folder: one leading `..` lands in the Songs folder, two
+    land at the virtual root, three escape and the value lists
+    nothing. CollapsePath (RageUtil.cpp:1855, via NormalizePath):
+    `.` segments drop out, `dir/..` pairs collapse, a leading
+    `../` is kept. GetDirListing then rejects any path still
+    containing the substring `/..` (RageFileManager.cpp:503-563),
+    so a segment merely starting with `..` — `..b.png`, `...` —
+    lists nothing too, not just a literal `..` segment. A trailing
+    slash leaves an empty last element, which the game's listing
+    turns into the mask `*` (RageUtil_FileDB.cpp:597). A value that
+    ends in `.` or `..` without a slash is not collapsible —
+    CollapsePath only treats `./` and `../` specially, with the
+    slash — so it lists nothing. An empty value collapses to the
+    pack folder with the `*` mask.
     """
     text = value.replace("\\", "/")
     if text.split("/")[-1] in (".", ".."):
         return None
     trailing_slash = text.endswith("/")
-    kept = []
+    kept = ["Songs", pack_name]
     for part in text.split("/"):
         if part in ("", "."):
             continue
@@ -339,41 +344,85 @@ def _collapse_banner_value(value):
                 kept.append(part)
             continue
         kept.append(part)
-    if "/.." in "/".join(kept):
+    if "/.." in "/" + "/".join(kept):
         return None
-    if trailing_slash or not kept:
+    if trailing_slash or not text:
         return kept, "*"
     return kept[:-1], kept[-1]
 
 
-def _explicit_banner_leaf(folders, banner_value, listings=None):
+def _explicit_banner_leaf(folders, banner_value, roots, listings=None,
+                          root_dirs=None):
     """The leaf of the first explicit-banner match, or None.
 
     The game's rule (issue #315): collapse the value, list the
     matches in the folder it names, take the first match's leaf.
-    The folder is named relative to the pack folder, across the
-    roots, so the listing is the merged view of that folder
-    (issue #307) — the lowest lower-cased name wins. An empty
-    listing (no match, or a value that still escapes after
-    collapsing) means the explicit step yields nothing and the
-    extension search runs, as for a missing plain value.
+    The collapse is over the whole `/Songs/<pack>/<value>` path
+    (issue #334), so the folder the value names can sit above
+    the pack folder: a value in the Songs folder lists every
+    configured Songs root merged, and a value at the virtual
+    root lists the engine's `/` mounts — the install root and
+    the AdditionalFolders parents (StepMania.cpp:826-827) — when
+    `root_dirs` gives them. Without `root_dirs` the root lists
+    the song roots' parents merged instead, an approximation
+    that also covers the user-data folder and the parents of
+    additional song folders, which the engine does not mount at
+    `/` (MountUserFilesystems mounts each subfolder separately,
+    ArchHooks_Win32Static.cpp:66-103; additional song folders
+    mount at `/Songs`, StepMania.cpp:828-831); it only matters
+    for a `../../` value naming a file in such a parent. The
+    engine's root listing also carries the mount names
+    themselves (Songs, Save, ...) through its mountpoints
+    driver (RageFileManager.cpp:274-301); the viewer does not
+    model those. ZIP packages in the Packages folder are also
+    mounted at `/` (StepMania.cpp:686, 837) and the user-data
+    subfolders sit at `/Themes`, `/Save`, and so on
+    (ArchHooks_Win32Static.cpp:66-103); the viewer lists
+    neither, so a `../../` value naming a single file inside an
+    archive or a user-data subfolder falls through instead of
+    blocking — a wildcard reaching into a user-data subfolder
+    can instead match the install folder's copy of that
+    subfolder and pick a different name than the game
+    (issue #343 for the archives). An empty listing (no match, or a value that
+    still escapes after collapsing) means the explicit step
+    yields nothing and the extension search runs, as for a
+    missing plain value.
     """
-    collapsed = _collapse_banner_value(banner_value)
+    if not folders:
+        return None
+    pack = folders[0].name
+    collapsed = _collapse_banner_value(banner_value, pack)
     if collapsed is None:
         return None
     dir_parts, mask = collapsed
+    if (len(dir_parts) >= 2 and dir_parts[0].lower() == "songs"
+            and dir_parts[1].lower() == pack.lower()):
+        start = folders
+        rest = dir_parts[2:]
+    elif dir_parts and dir_parts[0].lower() == "songs":
+        start = roots
+        rest = dir_parts[1:]
+    else:
+        if root_dirs is not None:
+            start = list(root_dirs)
+        else:
+            seen = set()
+            start = []
+            for root in roots:
+                parent = Path(root).parent
+                if parent not in seen:
+                    seen.add(parent)
+                    start.append(parent)
+        rest = dir_parts
     dirs = []
-    for folder in folders:
+    for folder in start:
         current = Path(folder)
-        for part in dir_parts:
-            if part == "..":
-                current = current.parent
-            else:
-                found = _find_in_dir(current, part, listings)
-                if found is None or not found.is_dir():
-                    current = None
-                    break
-                current = found
+        for part in rest:
+            found = _find_in_dir(current, part, listings)
+            if found is None or not found.is_dir():
+                current = None
+                break
+            current = found
         if current is not None:
             dirs.append(current)
     if not dirs:
@@ -386,7 +435,7 @@ def _explicit_banner_leaf(folders, banner_value, listings=None):
 
 
 def _resolve_pack_banner_across(folders, banner_value, pack, roots,
-                                listings=None):
+                                listings=None, root_dirs=None):
     """The pack banner file for a pack's folders, or None.
 
     The engine's rule (SongManager.cpp:313, AddGroup — the explicit
@@ -423,13 +472,17 @@ def _resolve_pack_banner_across(folders, banner_value, pack, roots,
         # Issue #315: the game records the leaf of the first match
         # of the collapsed value in the folder it names, and that
         # path is shown if a file of that name exists under the pack
-        # folder. A value that lists nothing falls through to the
-        # extension search, as for a missing plain value; a leaf
-        # that is not a file under the pack folder blocks it. The
-        # lookup takes the first root where the leaf is a file: the
-        # game opens the banner path through the mounts, moving on
-        # when an open fails.
-        leaf = _explicit_banner_leaf(folders, banner_value, listings)
+        # folder. The collapse is over the whole
+        # `/Songs/<pack>/<value>` path (issue #334), so the folder
+        # the value names can sit above the pack folder. A value
+        # that lists nothing falls through to the extension search,
+        # as for a missing plain value; a leaf that is not a file
+        # under the pack folder blocks it. The lookup takes the
+        # first root where the leaf is a file: the game opens the
+        # banner path through the mounts, moving on when an open
+        # fails.
+        leaf = _explicit_banner_leaf(folders, banner_value, roots,
+                                     listings, root_dirs)
         if leaf is not None:
             for folder in folders:
                 match = _find_in_dir(folder, leaf, listings)
@@ -464,7 +517,7 @@ def _resolve_pack_banner_across(folders, banner_value, pack, roots,
     return None
 
 
-def _pack_info_for(pack, roots, listings=None):
+def _pack_info_for(pack, roots, listings=None, root_dirs=None):
     """The PackInfo for one pack folder name, from the ordered roots.
 
     The pack folder is taken from the first root (in song_roots order,
@@ -516,11 +569,11 @@ def _pack_info_for(pack, roots, listings=None):
         pack_ini_found=pack_ini_found,
         pack_ini_ignored=ignored,
         banner_path=_resolve_pack_banner_across(
-            folders, banner_value, pack, roots, listings),
+            folders, banner_value, pack, roots, listings, root_dirs),
     )
 
 
-def read_pack_data(pack_names, roots):
+def read_pack_data(pack_names, roots, root_dirs=None):
     """The pack → PackInfo mapping for the given packs and roots.
 
     A small Tk-free data function (Proposal 0025, D8): given the set
@@ -533,10 +586,13 @@ def read_pack_data(pack_names, roots):
     once and the result reused across packs and lookups, so a
     banner-less pack stops re-listing each Songs root per
     extension. The cache is created here and discarded with the
-    call, so a later read sees a changed library.
+    call, so a later read sees a changed library. `root_dirs` is
+    the engine's `/` mounts (library_media.root_mount_dirs); a
+    `../../` value lists them, and without it the song roots'
+    parents are listed instead (see _explicit_banner_leaf).
     """
     listings = {}
-    return {pack: _pack_info_for(pack, roots, listings)
+    return {pack: _pack_info_for(pack, roots, listings, root_dirs)
             for pack in pack_names}
 
 

@@ -1774,9 +1774,9 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
                 reads = []
                 original = library_packs.read_pack_data
 
-                def counting(pack_names, roots):
+                def counting(pack_names, roots, root_dirs=None):
                     reads.append(1)
-                    return original(pack_names, roots)
+                    return original(pack_names, roots, root_dirs=root_dirs)
 
                 with patch.object(library_packs, "read_pack_data",
                                   counting):
@@ -4211,12 +4211,16 @@ class RefreshPackDataTests(unittest.TestCase):
                     return_value=(install_songs,
                                   Path(tmp) / "install")) as finder, \
                     patch.object(app, "song_roots",
-                                 return_value=[]) as roots:
+                                 return_value=[]) as roots, \
+                    patch.object(app, "root_mount_dirs",
+                                 return_value=[]) as mounts:
                 app._pack_data_roots(cache_dir, str(install_songs))
             finder.assert_called_once_with(str(install_songs))
             roots.assert_called_once_with(
                 Path(cache_dir), install_root=Path(tmp) / "install",
                 install_songs_dir=install_songs)
+            mounts.assert_called_once_with(
+                Path(cache_dir), install_root=Path(tmp) / "install")
 
     def test_refresh_pack_data_passes_no_install_root_for_a_bare_songs_folder(self):
         """Proposal 0026, issue #305: a bare Songs-folder setting
@@ -4229,12 +4233,16 @@ class RefreshPackDataTests(unittest.TestCase):
                     app, "find_install_songs_dir",
                     return_value=(bare_songs, None)) as finder, \
                     patch.object(app, "song_roots",
-                                 return_value=[]) as roots:
+                                 return_value=[]) as roots, \
+                    patch.object(app, "root_mount_dirs",
+                                 return_value=[]) as mounts:
                 app._pack_data_roots(cache_dir, str(bare_songs))
             finder.assert_called_once_with(str(bare_songs))
             roots.assert_called_once_with(
                 Path(cache_dir), install_root=None,
                 install_songs_dir=bare_songs)
+            mounts.assert_called_once_with(
+                Path(cache_dir), install_root=None)
 
 
 class PackDataWorkerTests(unittest.TestCase):
@@ -4268,7 +4276,7 @@ class PackDataWorkerTests(unittest.TestCase):
         started = threading.Event()
         release = threading.Event()
 
-        def slow_read(pack_names, roots):
+        def slow_read(pack_names, roots, root_dirs=None):
             started.set()
             release.wait(timeout=10)
             return {"P": "data"}
@@ -4292,6 +4300,31 @@ class PackDataWorkerTests(unittest.TestCase):
             instance._poll_pack_data()
         self.assertEqual(instance._pack_data, {"P": "data"})
         instance._tree.refresh_tree.assert_called_once()
+
+    def test_the_worker_passes_the_mount_dirs_to_the_read(self):
+        # Revision 3 (Claude): the worker must hand the mount dirs
+        # to the read — dropping the keyword leaves the packs,
+        # media and librarian tests green, so only this test pins it.
+        instance = self._bare_instance([{"Pack": "P", "Title": "One"}])
+        expected_roots = [Path("r")]
+        expected_mounts = [Path("m")]
+        calls = []
+
+        def recording_read(pack_names, roots, root_dirs=None):
+            calls.append((pack_names, roots, root_dirs))
+            return {"P": "data"}
+
+        with patch.object(library_packs, "read_pack_data",
+                          side_effect=recording_read), \
+             patch.object(app, "_pack_data_roots",
+                          return_value=(expected_roots,
+                                        expected_mounts)):
+            instance._refresh_pack_data()
+            self._wait_for_result(instance)
+            instance._poll_pack_data()
+        self.assertEqual(calls, [({"P"}, expected_roots,
+                                  expected_mounts)])
+        self.assertEqual(instance._pack_data, {"P": "data"})
 
     def test_apply_discards_a_stale_generation(self):
         # The focused guard: a result for an older generation — a load
@@ -4318,7 +4351,7 @@ class PackDataWorkerTests(unittest.TestCase):
         release_first = threading.Event()
         calls = []
 
-        def snapshot(pack_names, roots):
+        def snapshot(pack_names, roots, root_dirs=None):
             calls.append(1)
             if len(calls) == 1:
                 first_started.set()
@@ -4352,7 +4385,7 @@ class PackDataWorkerTests(unittest.TestCase):
         instance._pack_data = {"P": "old"}
         calls = []
 
-        def snapshot(pack_names, roots):
+        def snapshot(pack_names, roots, root_dirs=None):
             calls.append(1)
             if len(calls) == 1:
                 raise OSError("disk gone")
@@ -4387,7 +4420,7 @@ class PackDataWorkerTests(unittest.TestCase):
         started = threading.Event()
         release = threading.Event()
 
-        def slow_read(pack_names, roots):
+        def slow_read(pack_names, roots, root_dirs=None):
             started.set()
             release.wait(timeout=10)
             return {"P": "new-library"}

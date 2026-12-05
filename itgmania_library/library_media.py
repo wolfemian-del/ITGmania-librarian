@@ -364,6 +364,34 @@ def find_install_songs_dir(saved_setting=None, common_roots=None):
     return None, None
 
 
+def _song_folder_prefs(cache_dir, install_root):
+    """The (Preferences.ini values, user-data root) for a cache dir.
+
+    Shared by song_roots and root_mount_dirs so the two derivations
+    cannot drift: the AdditionalFolders and AdditionalSongFolders
+    entries come from the same Preferences.ini (with the install
+    Static.ini override when install_root is given).
+    """
+    cache_dir = Path(cache_dir)
+    user_data_root = cache_dir.parent.parent
+    prefs = _read_preferences(user_data_root / "Save" / "Preferences.ini")
+    if install_root is not None:
+        prefs.update(_read_static_ini(install_root))
+    return prefs, user_data_root
+
+
+def _effective_list(prefs, deprecated_key, writable_key):
+    """The effective list for a deprecated/writable key pair.
+
+    The deprecated value wins over its Writable one whenever it is
+    nonempty (PrefsManager.cpp:548-556).
+    """
+    deprecated = _split_list(prefs.get(deprecated_key, ""))
+    if deprecated:
+        return deprecated
+    return _split_list(prefs.get(writable_key, ""))
+
+
 def song_roots(cache_dir, install_root=None, install_songs_dir=None):
     """The ordered song-folder roots for a cache dir, highest first.
 
@@ -388,24 +416,16 @@ def song_roots(cache_dir, install_root=None, install_songs_dir=None):
     """
     if cache_dir is None:
         return []
-    cache_dir = Path(cache_dir)
-    user_data_root = cache_dir.parent.parent
-    prefs = _read_preferences(user_data_root / "Save" / "Preferences.ini")
-    if install_root is not None:
-        prefs.update(_read_static_ini(install_root))
-
-    def effective(deprecated_key, writable_key):
-        deprecated = _split_list(prefs.get(deprecated_key, ""))
-        if deprecated:
-            return deprecated
-        return _split_list(prefs.get(writable_key, ""))
+    prefs, user_data_root = _song_folder_prefs(cache_dir, install_root)
 
     roots = []
-    for entry in reversed(effective(_SONG_DEPRECATED_KEY, _SONG_WRITABLE_KEY)):
+    for entry in reversed(_effective_list(
+            prefs, _SONG_DEPRECATED_KEY, _SONG_WRITABLE_KEY)):
         roots.append(Path(entry))
     for entry in reversed(_split_list(prefs.get(_SONG_READONLY_KEY, ""))):
         roots.append(Path(entry))
-    for entry in reversed(effective(_FOLDERS_DEPRECATED_KEY, _FOLDERS_WRITABLE_KEY)):
+    for entry in reversed(_effective_list(
+            prefs, _FOLDERS_DEPRECATED_KEY, _FOLDERS_WRITABLE_KEY)):
         roots.append(Path(entry) / "Songs")
     for entry in reversed(_split_list(prefs.get(_FOLDERS_READONLY_KEY, ""))):
         roots.append(Path(entry) / "Songs")
@@ -418,6 +438,40 @@ def song_roots(cache_dir, install_root=None, install_songs_dir=None):
         if root not in seen:
             seen.add(root)
             unique.append(root)
+    return unique
+
+
+def root_mount_dirs(cache_dir, install_root=None):
+    """The directories mounted at the engine's virtual root, highest first.
+
+    The engine mounts the install folder at `/` and each
+    AdditionalFolders entry at `/` (StepMania.cpp:826-827); the
+    user-data folder is never mounted at `/` — MountUserFilesystems
+    mounts each subfolder (/Songs, /Save, ...) separately
+    (ArchHooks_Win32Static.cpp:66-103) — and additional song
+    folders mount at `/Songs` (StepMania.cpp:828-831), so their
+    parents contribute nothing to the root. The order follows
+    song_roots: AdditionalFolders entries (later entries first),
+    then the install root last. A missing or unreadable
+    Preferences.ini means no additional folders.
+    """
+    if cache_dir is None:
+        return []
+    prefs, _user_data_root = _song_folder_prefs(cache_dir, install_root)
+    mounts = []
+    for entry in reversed(_effective_list(
+            prefs, _FOLDERS_DEPRECATED_KEY, _FOLDERS_WRITABLE_KEY)):
+        mounts.append(Path(entry))
+    for entry in reversed(_split_list(prefs.get(_FOLDERS_READONLY_KEY, ""))):
+        mounts.append(Path(entry))
+    if install_root is not None:
+        mounts.append(Path(install_root))
+    seen = set()
+    unique = []
+    for mount in mounts:
+        if mount not in seen:
+            seen.add(mount)
+            unique.append(mount)
     return unique
 
 
