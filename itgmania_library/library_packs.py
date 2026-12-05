@@ -194,8 +194,8 @@ def _star_match(name, mask):
     return rest.endswith(parts[-1])
 
 
-def _resolve_in_dir(directory, value):
-    """A SeriesBanner value resolved in a directory, or None.
+def _resolve_in_dirs(directories, value):
+    """A SeriesBanner value resolved in merged directories, or None.
 
     The engine's rule (SongManager.cpp:407-411): a directory listing
     finds an entry with that name, file or folder, matched
@@ -205,33 +205,44 @@ def _resolve_in_dir(directory, value):
     `art/series.png` works, the last element being the mask. A
     trailing slash lists the folder's entries: the empty last
     element is the mask `*` (RageUtil_FileDB.cpp:597), so the
-    folder's first entry wins, not "no mask" (issue #315). Returns
-    the matched path, or None when nothing matches.
+    folder's first entry wins, not "no mask" (issue #315). The
+    listing is the merged view over the directories (issue #335):
+    the mounts' listings are merged (RageFileManager.cpp:503-563),
+    sorted by lower-cased name and de-duplicated
+    case-insensitively (issue #307), so the first match in the
+    merged listing wins — not the first directory with a match.
+    `..` parts are not collapsed, unlike the game, so a value
+    containing `..` resolves to nothing here; the old
+    single-directory lookup had the same gap. The merged listing
+    skips `._` companion files, as the pack banner search does.
+    That is a deliberate difference from the game for
+    SeriesBanner: the game's listing carries full paths, and its
+    strip only removes names whose first two characters are `._`
+    (RageUtil.cpp:1059-1065), so a plain value naming a `._` file
+    resolves in the game but not here — the viewer shows a real
+    banner where the game would show its fallback. Returns the
+    matched path, or None when nothing matches.
     """
     if not value:
         return None
     parts = value.replace("\\", "/").split("/")
-    parent = Path(directory)
+    parents = [Path(directory) for directory in directories]
     for part in parts[:-1]:
         if not part or part == ".":
             continue
-        found = _find_in_dir(parent, part)
-        if found is None or not found.is_dir():
+        walked = []
+        for parent in parents:
+            found = _find_in_dir(parent, part)
+            if found is not None and found.is_dir():
+                walked.append(found)
+        if not walked:
             return None
-        parent = found
+        parents = walked
     mask = parts[-1] or "*"
-    if "*" not in mask:
-        return _find_in_dir(parent, mask)
-    try:
-        entries = os.listdir(parent)
-    except OSError:
-        return None
     wanted = mask.lower()
-    for entry in sorted(entries, key=str.lower):
-        if entry.startswith("._"):
-            continue
-        if _star_match(entry.lower(), wanted):
-            return parent / entry
+    for path in _merged_listing(parents):
+        if _star_match(path.name.lower(), wanted):
+            return path
     return None
 
 
@@ -535,7 +546,9 @@ def resolve_series_banner(series, pack_infos):
     The engine's rule (SongManager.cpp:399-413,834-857): the first
     pack in byte-order of folder name whose SeriesBanner value
     resolves (a directory listing finds an entry with that name, file
-    or folder) wins. A value that resolves to a folder, or to a
+    or folder) wins. The named folder is the merged view over the
+    pack's roots (issue #335): the first match in the merged listing
+    wins, not the first root with a match. A value that resolves to a folder, or to a
     non-image file, counts as resolved — it blocks later packs — but
     shows a placeholder, not an image, so this returns None for it.
     When no pack supplies a working banner, the fallback is the
@@ -548,11 +561,7 @@ def resolve_series_banner(series, pack_infos):
     for info in ordered:
         if not info.series_banner or not info.folders:
             continue
-        resolved = None
-        for folder in info.folders:
-            resolved = _resolve_in_dir(folder, info.series_banner)
-            if resolved is not None:
-                break
+        resolved = _resolve_in_dirs(info.folders, info.series_banner)
         if resolved is None:
             continue
         # It resolved, so later packs cannot supply one — but a folder
