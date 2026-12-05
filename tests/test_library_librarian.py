@@ -5345,10 +5345,16 @@ class LiveSongPageDirectTests(unittest.TestCase):
                                            when="now")
         root.update()
         self.assertGreater(page._charts_canvas.yview()[0], before)
-        # The X11 wheel events are bound too (a real wheel on X11 sends
-        # Button-4/Button-5, not MouseWheel), but those buttons do not
-        # exist on Windows, so the event is only generated there.
-        if sys.platform != "win32":
+        # The X11 wheel events are bound too, for older Tk on X11,
+        # where a real wheel sends Button-4/Button-5 instead of
+        # MouseWheel; those buttons do not exist on Windows, so the
+        # event is only generated there. Under Tk 9 a generated
+        # <Button-5> is renumbered to button 9, which nothing is
+        # bound to (issue #344), and a real wheel notch reaches the
+        # app as <MouseWheel>, so the event is only generated below
+        # Tk 9. The bindings stay: they are for older Tk on X11.
+        if (sys.platform != "win32"
+                and float(root.tk.call("info", "tclversion")) < 9):
             before = page._charts_canvas.yview()[0]
             page._charts_canvas.event_generate("<Button-5>", when="now")
             root.update()
