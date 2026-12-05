@@ -318,13 +318,16 @@ def _collapse_banner_value(value, pack_name):
     land at the virtual root, three escape and the value lists
     nothing. CollapsePath (RageUtil.cpp:1855, via NormalizePath):
     `.` segments drop out, `dir/..` pairs collapse, a leading
-    `../` is kept. A trailing slash leaves an empty last
-    element, which the game's listing turns into the mask `*`
-    (RageUtil_FileDB.cpp:597). A value that ends in `.` or `..`
-    without a slash is not collapsible — CollapsePath only treats
-    `./` and `../` specially, with the slash — so it lists
-    nothing. An empty value collapses to the pack folder with
-    the `*` mask.
+    `../` is kept. GetDirListing then rejects any path still
+    containing the substring `/..` (RageFileManager.cpp:503-563),
+    so a segment merely starting with `..` — `..b.png`, `...` —
+    lists nothing too, not just a literal `..` segment. A trailing
+    slash leaves an empty last element, which the game's listing
+    turns into the mask `*` (RageUtil_FileDB.cpp:597). A value that
+    ends in `.` or `..` without a slash is not collapsible —
+    CollapsePath only treats `./` and `../` specially, with the
+    slash — so it lists nothing. An empty value collapses to the
+    pack folder with the `*` mask.
     """
     text = value.replace("\\", "/")
     if text.split("/")[-1] in (".", ".."):
@@ -341,14 +344,15 @@ def _collapse_banner_value(value, pack_name):
                 kept.append(part)
             continue
         kept.append(part)
-    if kept and kept[0] == "..":
+    if "/.." in "/" + "/".join(kept):
         return None
     if trailing_slash or not text:
         return kept, "*"
     return kept[:-1], kept[-1]
 
 
-def _explicit_banner_leaf(folders, banner_value, roots, listings=None):
+def _explicit_banner_leaf(folders, banner_value, roots, listings=None,
+                          root_dirs=None):
     """The leaf of the first explicit-banner match, or None.
 
     The game's rule (issue #315): collapse the value, list the
@@ -357,17 +361,23 @@ def _explicit_banner_leaf(folders, banner_value, roots, listings=None):
     (issue #334), so the folder the value names can sit above
     the pack folder: a value in the Songs folder lists every
     configured Songs root merged, and a value at the virtual
-    root lists the song roots' parents merged — the install,
-    user-data, and AdditionalFolders mounts, which the engine
-    mounts at `/` (StepMania.cpp:826-827), while additional
-    song folders mount at `/Songs` (StepMania.cpp:828-831) and
-    so contribute nothing to the root. Their parents are still
-    listed, an approximation that only matters for a `../../`
-    value naming a file in such a parent; it is documented
-    here, not hidden. An empty listing (no match, or a value
-    that still escapes after collapsing) means the explicit
-    step yields nothing and the extension search runs, as for
-    a missing plain value.
+    root lists the engine's `/` mounts — the install root and
+    the AdditionalFolders parents (StepMania.cpp:826-827) — when
+    `root_dirs` gives them. Without `root_dirs` the root lists
+    the song roots' parents merged instead, an approximation
+    that also covers the user-data folder and the parents of
+    additional song folders, which the engine does not mount at
+    `/` (MountUserFilesystems mounts each subfolder separately,
+    ArchHooks_Win32Static.cpp:66-103; additional song folders
+    mount at `/Songs`, StepMania.cpp:828-831); it only matters
+    for a `../../` value naming a file in such a parent. The
+    engine's root listing also carries the mount names
+    themselves (Songs, Save, ...) through its mountpoints
+    driver (RageFileManager.cpp:274-301); the viewer does not
+    model those. An empty listing (no match, or a value that
+    still escapes after collapsing) means the explicit step
+    yields nothing and the extension search runs, as for a
+    missing plain value.
     """
     if not folders:
         return None
@@ -384,13 +394,16 @@ def _explicit_banner_leaf(folders, banner_value, roots, listings=None):
         start = roots
         rest = dir_parts[1:]
     else:
-        seen = set()
-        start = []
-        for root in roots:
-            parent = Path(root).parent
-            if parent not in seen:
-                seen.add(parent)
-                start.append(parent)
+        if root_dirs is not None:
+            start = list(root_dirs)
+        else:
+            seen = set()
+            start = []
+            for root in roots:
+                parent = Path(root).parent
+                if parent not in seen:
+                    seen.add(parent)
+                    start.append(parent)
         rest = dir_parts
     dirs = []
     for folder in start:
@@ -413,7 +426,7 @@ def _explicit_banner_leaf(folders, banner_value, roots, listings=None):
 
 
 def _resolve_pack_banner_across(folders, banner_value, pack, roots,
-                                listings=None):
+                                listings=None, root_dirs=None):
     """The pack banner file for a pack's folders, or None.
 
     The engine's rule (SongManager.cpp:313, AddGroup — the explicit
@@ -460,7 +473,7 @@ def _resolve_pack_banner_across(folders, banner_value, pack, roots,
         # banner path through the mounts, moving on when an open
         # fails.
         leaf = _explicit_banner_leaf(folders, banner_value, roots,
-                                     listings)
+                                     listings, root_dirs)
         if leaf is not None:
             for folder in folders:
                 match = _find_in_dir(folder, leaf, listings)
@@ -495,7 +508,7 @@ def _resolve_pack_banner_across(folders, banner_value, pack, roots,
     return None
 
 
-def _pack_info_for(pack, roots, listings=None):
+def _pack_info_for(pack, roots, listings=None, root_dirs=None):
     """The PackInfo for one pack folder name, from the ordered roots.
 
     The pack folder is taken from the first root (in song_roots order,
@@ -547,11 +560,11 @@ def _pack_info_for(pack, roots, listings=None):
         pack_ini_found=pack_ini_found,
         pack_ini_ignored=ignored,
         banner_path=_resolve_pack_banner_across(
-            folders, banner_value, pack, roots, listings),
+            folders, banner_value, pack, roots, listings, root_dirs),
     )
 
 
-def read_pack_data(pack_names, roots):
+def read_pack_data(pack_names, roots, root_dirs=None):
     """The pack → PackInfo mapping for the given packs and roots.
 
     A small Tk-free data function (Proposal 0025, D8): given the set
@@ -564,10 +577,13 @@ def read_pack_data(pack_names, roots):
     once and the result reused across packs and lookups, so a
     banner-less pack stops re-listing each Songs root per
     extension. The cache is created here and discarded with the
-    call, so a later read sees a changed library.
+    call, so a later read sees a changed library. `root_dirs` is
+    the engine's `/` mounts (library_media.root_mount_dirs); a
+    `../../` value lists them, and without it the song roots'
+    parents are listed instead (see _explicit_banner_leaf).
     """
     listings = {}
-    return {pack: _pack_info_for(pack, roots, listings)
+    return {pack: _pack_info_for(pack, roots, listings, root_dirs)
             for pack in pack_names}
 
 

@@ -126,6 +126,75 @@ class SongRootsTests(unittest.TestCase):
         self.assertEqual(media.song_roots(None), [])
 
 
+class RootMountDirsTests(unittest.TestCase):
+    """The virtual-root mount dirs (issue #334, Revision 2)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.user_data = self.base / "userdata"
+        self.cache_dir = self.user_data / "Cache" / "Songs"
+        self.cache_dir.mkdir(parents=True)
+        self.save_dir = self.user_data / "Save"
+        self.save_dir.mkdir(parents=True)
+
+    def _write_prefs(self, text, encoding="utf-8"):
+        (self.save_dir / "Preferences.ini").write_text(text, encoding=encoding)
+
+    def test_mount_dirs_from_preferences_ini(self):
+        extra1 = self.base / "extra1"
+        extra2 = self.base / "extra2"
+        readonly = self.base / "readonly"
+        folders1 = self.base / "folders1"
+        folders2 = self.base / "folders2"
+        install = self.base / "install"
+        self._write_prefs(
+            "AdditionalSongFoldersWritable="
+            f"{extra1},{extra2}\n"
+            f"AdditionalSongFoldersReadOnly={readonly}\n"
+            f"AdditionalFoldersWritable={folders1}\n"
+            f"AdditionalFoldersReadOnly={folders2}\n"
+        )
+        # Only the AdditionalFolders entries and the install root
+        # are mounted at `/` — the song folders and the user-data
+        # folder contribute nothing.
+        self.assertEqual(
+            media.root_mount_dirs(self.cache_dir, install_root=install),
+            [folders1, folders2, install])
+
+    def test_song_folders_and_user_data_contribute_nothing(self):
+        extra = self.base / "extra"
+        self._write_prefs(
+            f"AdditionalSongFoldersWritable={extra}\n"
+        )
+        self.assertEqual(media.root_mount_dirs(self.cache_dir), [])
+
+    def test_install_root_is_last(self):
+        folders = self.base / "folders"
+        install = self.base / "install"
+        self._write_prefs(
+            f"AdditionalFoldersWritable={folders}\n"
+        )
+        self.assertEqual(
+            media.root_mount_dirs(self.cache_dir, install_root=install),
+            [folders, install])
+
+    def test_deprecated_additional_folders_win_when_nonempty(self):
+        deprecated = self.base / "deprecated"
+        writable = self.base / "writable"
+        self._write_prefs(
+            f"AdditionalFolders={deprecated}\n"
+            f"AdditionalFoldersWritable={writable}\n"
+        )
+        mounts = media.root_mount_dirs(self.cache_dir)
+        self.assertEqual(mounts, [deprecated])
+        self.assertNotIn(writable, mounts)
+
+    def test_none_cache_dir(self):
+        self.assertEqual(media.root_mount_dirs(None), [])
+
+
 class FindInstallSongsDirTests(unittest.TestCase):
     """The install Songs folder discovery (Proposal 0025, D6).
 

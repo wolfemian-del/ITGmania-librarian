@@ -61,6 +61,7 @@ from itgmania_library.library_media import (
     find_install_songs_dir,
     open_song_folder,
     player_available,
+    root_mount_dirs,
     song_roots,
 )
 from itgmania_library import library_packs
@@ -100,21 +101,25 @@ from itgmania_library.library_stores import (
 
 
 def _pack_data_roots(cache_dir, install_songs_dir):
-    """The ordered song roots for a pack-data read.
+    """The (song roots, virtual-root mount dirs) for a pack-data read.
 
     A small composition (Proposal 0025, D8; Proposal 0026, D1): the
     cache dir gives the user-data root, and the saved install Songs
     folder gives the install root. It runs on the UI thread, because
     it needs the settings values, but it only does a handful of path
     checks and two small INI reads — the slow part, reading each
-    pack's Pack.ini, stays on the worker in `library_packs`.
+    pack's Pack.ini, stays on the worker in `library_packs`. The
+    mount dirs are the engine's `/` mounts (install root plus
+    AdditionalFolders parents, library_media.root_mount_dirs), so a
+    `../../` Banner= value lists exactly what the game lists.
     """
     cache_path = (Path(cache_dir) if cache_dir
                   else first_existing_directory(cache_dir_candidates()))
     songs_dir, install_root = find_install_songs_dir(
         (install_songs_dir or "").strip() or None)
-    return song_roots(cache_path, install_root=install_root,
-                      install_songs_dir=songs_dir)
+    return (song_roots(cache_path, install_root=install_root,
+                       install_songs_dir=songs_dir),
+            root_mount_dirs(cache_path, install_root=install_root))
 
 
 class LibraryApp:
@@ -1098,10 +1103,11 @@ class LibraryApp:
         install_var = getattr(self, "install_songs_var", None)
         install_songs_dir = (install_var.get()
                              if install_var is not None else "")
-        # The roots are built here, on the UI thread, and passed in:
-        # the worker only does the slow Pack.ini read. (The layer
-        # guard forbids the data modules importing each other, so the
-        # composition cannot live in library_packs.)
+        # The roots and the virtual-root mounts are built here, on
+        # the UI thread, and passed in: the worker only does the
+        # slow Pack.ini read. (The layer guard forbids the data
+        # modules importing each other, so the composition cannot
+        # live in library_packs.)
         self._pack_data_queue.put((
             self._pack_data_generation, pack_names,
             _pack_data_roots(cache_dir, install_songs_dir)))
@@ -1147,9 +1153,10 @@ class LibraryApp:
                     request = self._pack_data_queue.get_nowait()
                 except queue.Empty:
                     break
-            generation, pack_names, roots = request
+            generation, pack_names, (roots, root_dirs) = request
             try:
-                pack_data = library_packs.read_pack_data(pack_names, roots)
+                pack_data = library_packs.read_pack_data(
+                    pack_names, roots, root_dirs=root_dirs)
             except Exception:
                 pack_data = None
             self._pack_data_results.put((generation, pack_data))

@@ -45,6 +45,21 @@ class CollapseBannerValueTests(unittest.TestCase):
         self.assertIsNone(
             packs._collapse_banner_value("../../../x.png", "P"))
 
+    def test_a_dot_dot_prefixed_name_lists_nothing(self):
+        # Revision 2 (Claude): GetDirListing rejects any path
+        # containing the substring `/..`, so a segment merely
+        # starting with `..` lists nothing — not just a literal
+        # `..` segment.
+        self.assertIsNone(
+            packs._collapse_banner_value("art/..b.png", "P"))
+
+    def test_a_leading_dot_dot_prefixed_name_lists_nothing(self):
+        # Revision 2 (Claude): the same `/..` rule covers the
+        # first segment too — `..a.png` at the top of the pack
+        # folder lists nothing.
+        self.assertIsNone(
+            packs._collapse_banner_value("..a.png", "P"))
+
     def test_dot_dots_that_return_to_the_pack_folder(self):
         # Issue #334: ../../Songs/P/b.png cancels back to the
         # pack folder it started from.
@@ -638,6 +653,87 @@ class PackBannerTests(unittest.TestCase):
         self._pack("Q", files=["b.png"])
         self.assertEqual(self._info("P").banner_path,
                          self.root / "P" / "b.png")
+
+    def test_an_explicit_banner_with_a_dot_dot_prefixed_name_falls_through(self):
+        # Revision 2 (Claude): a segment starting with `..`
+        # lists nothing in the game, so art/..b.png falls through
+        # to the extension search even though the file exists.
+        folder = self._pack("P", _pack_ini(Banner="art/..b.png"),
+                            files=["fallback.png"])
+        (folder / "art").mkdir()
+        (folder / "art" / "..b.png").write_bytes(b"x")
+        self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "fallback.png")
+
+    def test_an_appledouble_file_at_the_virtual_root_is_skipped(self):
+        # Revision 2 (CoPilot): the root listing skips `._`
+        # entries like every other listing, so a lone `._x.png`
+        # at the virtual root does not block the extension search.
+        self._pack("P", _pack_ini(Banner="../../x.png"),
+                   files=["banner.png"])
+        (self.base / "._x.png").write_bytes(b"x")
+        self.assertEqual(self._info("P").banner_path,
+                         self.root / "P" / "banner.png")
+
+    def test_two_roots_sharing_a_parent_list_it_once(self):
+        # Revision 2 (CoPilot): two roots under the same parent
+        # still find the file there — the parents are de-duplicated
+        # before listing.
+        self._pack("P", _pack_ini(Banner="../../x.png"),
+                   files=["banner.png"])
+        other = self.base / "Songs2"
+        other.mkdir()
+        (self.base / "x.png").write_bytes(b"x")
+        info = packs.read_pack_data(["P"], [self.root, other])["P"]
+        self.assertIsNone(info.banner_path)
+
+    def test_the_virtual_root_excludes_the_user_data_folder(self):
+        # Revision 2 (Claude, Option A): the user-data folder is
+        # never mounted at `/`, so with the mount dirs given, a
+        # file beside the user Songs folder does not count — the
+        # explicit step yields nothing and the extension search
+        # runs.
+        self._pack("P", _pack_ini(Banner="../../x.png"),
+                   files=["banner.png"])
+        install_songs = self.base / "Install" / "Songs"
+        install_songs.mkdir(parents=True)
+        (self.base / "x.png").write_bytes(b"x")
+        info = packs.read_pack_data(
+            ["P"], [self.root, install_songs],
+            root_dirs=[self.base / "Install"])["P"]
+        self.assertEqual(info.banner_path,
+                         self.root / "P" / "banner.png")
+
+    def test_the_virtual_root_uses_the_install_root(self):
+        # Revision 2 (Claude, Option A): the install folder is
+        # mounted at `/`, so a file there is found and its leaf
+        # blocks the extension search.
+        self._pack("P", _pack_ini(Banner="../../x.png"),
+                   files=["banner.png"])
+        install_songs = self.base / "Install" / "Songs"
+        install_songs.mkdir(parents=True)
+        (self.base / "Install" / "x.png").write_bytes(b"x")
+        info = packs.read_pack_data(
+            ["P"], [self.root, install_songs],
+            root_dirs=[self.base / "Install"])["P"]
+        self.assertIsNone(info.banner_path)
+
+    def test_the_virtual_root_excludes_an_additional_song_folder_parent(self):
+        # Revision 2 (ChatGPT-6, Option A): an additional song
+        # folder mounts at `/Songs`, not `/`, so a file beside it
+        # does not count — the explicit step yields nothing.
+        self._pack("P", _pack_ini(Banner="../../x.png"),
+                   files=["banner.png"])
+        additional = self.base / "SharedSongs"
+        additional.mkdir()
+        install_parent = self.base / "Install"
+        install_parent.mkdir()
+        (self.base / "x.png").write_bytes(b"x")
+        info = packs.read_pack_data(
+            ["P"], [self.root, additional],
+            root_dirs=[install_parent])["P"]
+        self.assertEqual(info.banner_path,
+                         self.root / "P" / "banner.png")
 
     def test_an_explicit_banner_ending_in_a_dot_falls_through(self):
         # Revision 2 (Claude): a terminal `.` is not collapsible —
