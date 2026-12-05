@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 1.5.0 - 2026-12-05
+
+### Upgrading from 1.4.0
+
+- Run `pip install -r requirements.txt` before starting the app: Pillow is now required — the pack/series tree's banner strip and the song page load images through it — and without it the app does not start. Version 1.4.0 did not need Pillow, so an environment set up for it does not have it yet.
+- The saved library rebuilds once on first launch: the snapshot format bumps from version 6 to 7, so a snapshot written by 1.4.0 is discarded and the table starts empty until you choose Load / refresh. Nothing is lost; the rebuild re-reads your cache and scores.
 
 ### Fonts
 
@@ -9,10 +14,11 @@
 ### Faster refresh
 
 - Refreshing after changing a few songs now re-reads only the files that changed, instead of the whole library. The reading step of a warm refresh drops from about 29 seconds to about 1 second when little changed. (Proposal 0018, PR #269.)
-- The table no longer throws away every row and puts them all back on each refresh. It now changes only the rows that actually changed. Together with Proposal 0022 below, narrowing to one difficulty takes 0.62 seconds (was 10.01) and widening back takes 12.30 seconds (was 358.55) on a 42,375-row library. (Proposal 0019, PR #271; Proposal 0022, PR #277.)
+- The table no longer throws away every row and puts them all back on each refresh. It now changes only the rows that actually changed. Together with Proposal 0022 below, narrowing to one difficulty takes 0.62 seconds (was 10.01) on a 42,375-row library. (Proposal 0019, PR #271; Proposal 0022, PR #277.)
 - Clicking a column title to re-sort is faster: the table rebuilds the display text only for rows the loader says changed, so a title click now takes about 0.7 seconds end to end. (Proposal 0022, PR #277.)
 - When a lot of files changed and the app has to read them all again, it now spreads the reading across your processor's cores instead of reading one file at a time, so a full re-read is faster on a multi-core machine. (Proposal 0020, PR #281.)
 - Narrowing a filter and widening it back is faster still: the table now hides rows it is not showing instead of deleting them, so widening back takes 2.24 seconds (was 12.30) on a 42,375-row library. (Proposal 0021, PR #283.)
+- Starting the app now builds the chart table in about half the time — about 12 seconds to about 6 on a 42,375-row library. (PR #313.)
 
 ### Main window
 
@@ -20,17 +26,30 @@
 
 ### Pack and series view
 
-- The Data paths dialog has a new Install Songs row: point it at your ITGmania install folder (or a Songs folder, or `Program\ITGmania.exe`) and the song page finds banners and art in install-folder packs. Leave it blank and the app discovers the install folder itself, then remembers what it found. (Proposal 0025, PR #296.)
+- The Data paths dialog has a new Install Songs row: point it at your ITGmania install folder (or a Songs folder, or `Program\ITGmania.exe`) and the song page finds banners and art in install-folder packs. Leave it blank and the app discovers the install folder itself, then remembers what it found. The game's `Data/Static.ini` folder overrides are read too. (Proposal 0025, PR #296; PR #318.)
+- New: the library has a Pack/Series view (View menu): packs group under their series, each with its banner, and a banner strip beside the tree. The song page now shows JPEG and BMP art too, not just PNG and GIF. (Proposal 0025, PRs #298, #299.)
+- New: pack and series banners are chosen by the same rules as the game (v1.3.0): an explicit `Banner=` in Pack.ini, a banner file beside the pack folder, and the merged listing across song folders, including a series banner shared across a series' packs. (PRs #333, #336, #338, #341, #342.)
+- The tree keeps your expanded packs, focus and selection when the list rebuilds, so a filter change or a score sync keeps your place. (PR #320.)
+- Opening the view, or loading a library, reads the pack files off the UI thread, so the window stays responsive while a slow or network Songs folder is read. (PR #322.)
+- At the smallest window width the banner strip gives up its width first, so the tree's columns stay readable. (PR #321.)
+- Switching views moves the keyboard focus to the view you can see, so Enter opens the song page for the song in front of you. (PR #329.)
+- Known limit: packs installed as ZIP files appear under "Series unknown" with no banner. (Issue #348.)
 
 ### Machine scores
 
 - The table can now show the machine's best for each chart: Machine Grade and Machine Best % are new columns under View → Columns (hidden by default), and the song page shows the machine's Grade and Best % alongside your own, read from Save\MachineProfile\Stats.xml. (Issue #262, PR #327.)
+
+### Library table
+
+- The View menu has a new Clear sort item that returns the table to load order, with no sort marker on any column. 'Reset column layout' moved into the Columns submenu, out of the way of Clear sort. In the Pack/Series view, Clear sort leaves the tree's footer as it is. (Proposal 0024, PRs #291, #295, #311.)
 
 ### Fixed
 
 - A Load that interrupts a score sync and then fails no longer leaves old scores on screen: the app now redraws the table from the current scores when the Load fails, without needing another sync. (PR #277.)
 - A row you selected while the table was still redrawing no longer keeps its white selected text after it is hidden and shown again. (PR #283.)
 - A chart you played but never scored no longer shows Best % 0.0 and Score 0: the player score fields stay blank until the chart has a real score, the way the machine fields already did. (Issue #328, PR #330.)
+- A scores sync can no longer get stuck "already in progress" after a Load supersedes it: every later sync was refused until restart. (PR #325.)
+- A row clicked while the table was still redrawing no longer keeps its white selected text after it is deselected. (PR #326.)
 
 ## 1.4.0 - 2026-11-20
 
