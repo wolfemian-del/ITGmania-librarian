@@ -21,6 +21,16 @@ from itgmania_library.library_format import (
 )
 
 
+def _has_percentdp(value: str | None) -> bool:
+    """True when a PercentDP value is a real record, not missing or empty.
+
+    The value-level test behind `_has_best`: a HighScore with no
+    PercentDP tag reads as None from findtext, and stats_index fills
+    a missing tag with "", so both read as no record (issue #331).
+    """
+    return value not in (None, "")
+
+
 def _has_best(entry: dict) -> bool:
     """True when a Stats.xml entry carries an actual score.
 
@@ -30,7 +40,7 @@ def _has_best(entry: dict) -> bool:
     counts (issue #331). This is the one definition every "has a
     score" check in this module and the loader uses.
     """
-    return entry.get("PercentDP") not in (None, "")
+    return _has_percentdp(entry.get("PercentDP"))
 
 
 def stats_index(stats_file: Path) -> dict[tuple, dict]:
@@ -56,7 +66,7 @@ def stats_index(stats_file: Path) -> dict[tuple, dict]:
             best = max(
                 scores,
                 key=lambda score: (number(score.findtext("PercentDP")),
-                                   score.findtext("PercentDP") not in (None, "")),
+                                   _has_percentdp(score.findtext("PercentDP"))),
                 default=None)
             best_data = {}
             if best is not None:
@@ -83,6 +93,11 @@ def stats_index(stats_file: Path) -> dict[tuple, dict]:
             # Merge them without letting a later, lower record replace the best.
             if best_data and (not _has_best(entry) or
                               number(best_data.get("PercentDP")) > number(entry.get("PercentDP"))):
+                # best_data replaces the entry wholesale: drop any tap
+                # counts the old record carried, or they survive beside
+                # the new record's score (issue #331, Claude's review).
+                for name in TAP_FIELDS:
+                    entry.pop("tap_" + name, None)
                 entry.update(best_data)
     return result
 

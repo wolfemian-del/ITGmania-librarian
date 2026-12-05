@@ -747,6 +747,49 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(entry["PercentDP"], "0.0")
         self.assertEqual(entry["Score"], "222000")
 
+    def test_stats_index_drops_stale_tap_counts_when_a_real_zero_wins_the_merge(self):
+        # Issue #331, Claude's review: the merge replaces the entry
+        # wholesale, but update() never removes keys, so tap counts
+        # from the old record survived beside the new record's score.
+        # The first entry is Grade-only with a W1 tap count; the
+        # second is a real 0.0 with no TapNoteScores. The merged
+        # entry must carry the real score and no tap counts.
+        with tempfile.TemporaryDirectory() as directory:
+            stats_file = Path(directory) / "Stats.xml"
+            stats_file.write_text(
+                "<Stats><SongScores>"
+                "<Song Dir='Songs/Pack/Song'>"
+                "<Steps StepsType='dance-single' Difficulty='Hard'>"
+                "<HighScoreList><NumTimesPlayed>8</NumTimesPlayed>"
+                "<LastPlayed>2026-01-01</LastPlayed>"
+                "<HighScore><Grade>Tier01</Grade><Score>111000</Score>"
+                "<TapNoteScores><W1>1</W1></TapNoteScores></HighScore>"
+                "</HighScoreList></Steps></Song>"
+                "<Song Dir='Songs/Pack/Song'>"
+                "<Steps StepsType='dance-single' Difficulty='Hard'>"
+                "<HighScoreList><NumTimesPlayed>5</NumTimesPlayed>"
+                "<LastPlayed>2026-02-01</LastPlayed>"
+                "<HighScore><PercentDP>0.0</PercentDP><Score>222000</Score></HighScore>"
+                "</HighScoreList></Steps></Song>"
+                "</SongScores></Stats>",
+                encoding="utf-8",
+            )
+            cache_file = Path(directory) / "song.cache"
+            cache_file.write_text(
+                "#TITLE:Song;\n"
+                "#SONGFILENAME:Songs/Pack/Song/audio.ogg;\n"
+                "#NOTEDATA:;\n"
+                "#STEPSTYPE:dance-single;\n"
+                "#DIFFICULTY:Hard;\n"
+                "#METER:10;\n",
+                encoding="utf-8",
+            )
+            scores = data.stats_index(stats_file)
+            rows, _ = data.parse_cache_file(cache_file, scores)
+        self.assertEqual(rows[0]["Best %"], 0.0)
+        self.assertEqual(rows[0]["Score"], 222000)
+        self.assertEqual(rows[0]["W1"], 0)
+
     def test_stats_index_accepts_profile_with_no_song_scores(self):
         with tempfile.TemporaryDirectory() as directory:
             stats_file = Path(directory) / "Stats.xml"
@@ -1857,6 +1900,31 @@ class MachineScoresTests(unittest.TestCase):
                 "<Stats><SongScores><Song Dir='Songs/Pack/Song'>"
                 "<Steps StepsType='dance-single' Difficulty='Hard'>"
                 "<HighScoreList><NumTimesPlayed>3</NumTimesPlayed>"
+                "</HighScoreList></Steps></Song></SongScores></Stats>",
+                encoding="utf-8")
+            machine_scores = data.stats_index(machine_file)
+            rows, _ = data.parse_cache_file(cache_file, scores,
+                                            machine_scores=machine_scores)
+        self.assertEqual(rows[0]["Machine Best %"], "")
+        self.assertEqual(rows[0]["Machine Grade"], "")
+
+    def test_parse_blanks_the_machine_fields_for_a_grade_only_high_score(self):
+        # Issue #331: a machine HighScore with a Grade but no
+        # PercentDP tag still carries the key (stats_index fills a
+        # missing tag with ""), so the machine fields must stay
+        # blank, not read as a 0.0 best the song page would show as
+        # "Machine 0%".
+        with tempfile.TemporaryDirectory() as directory:
+            cache_file = self._write_cache(directory)
+            scores = data.stats_index(self._write_stats(
+                directory, "player.xml",
+                [("Hard", "0.95", "Tier02", "")]))
+            machine_file = Path(directory) / "machine.xml"
+            machine_file.write_text(
+                "<Stats><SongScores><Song Dir='Songs/Pack/Song'>"
+                "<Steps StepsType='dance-single' Difficulty='Hard'>"
+                "<HighScoreList><NumTimesPlayed>3</NumTimesPlayed>"
+                "<HighScore><Grade>Tier01</Grade><Score>900000</Score></HighScore>"
                 "</HighScoreList></Steps></Song></SongScores></Stats>",
                 encoding="utf-8")
             machine_scores = data.stats_index(machine_file)
