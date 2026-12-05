@@ -7,7 +7,7 @@ guide stays in `README.md`.
 
 Run `launch.py` from the repository root (`python launch.py`). It is the
 file you run: it imports `main` from
-`itgmania_library.library_librarian` and calls it. The other 21 modules
+`itgmania_library.library_librarian` and calls it. The other 26 modules
 live in the `itgmania_library` package and are imported by it (directly or
 through each other), by their absolute package names
 (`from itgmania_library.library_sources import ...`). `python -m
@@ -20,8 +20,9 @@ A module only imports modules in lower layers. The layering below was
 measured from the import graph (no cycles) at main `5fc8d47` (v1.4.0), not
 drawn from intent; it was extended with `library_fonts.py` at layer 0 in
 the Proposal 0017 implementation and with `library_chart_fonts.py` at
-layer 2 in the issue #267 implementation, which the layer test verifies
-on every run.
+layer 2 in the issue #267 implementation, and with `library_tree.py` at
+layer 4 and `library_packs.py` and `library_images.py` at layer 2 in the
+Proposal 0025 implementation, which the layer test verifies on every run.
 
 ```
 5  library_librarian.py — the shell (LibraryApp)
@@ -31,6 +32,7 @@ on every run.
 2  library_filter.py · course_builder.py · library_sources.py
    library_dialog_query.py · library_distribution.py
    library_chart_fonts.py · library_media.py · song_page.py · library_packs.py
+   library_images.py
 1  library_format.py · library_search.py · row_tints.py
    window_placement.py
 0  library_constants.py · library_geometry.py · library_course.py · theme.py · library_fonts.py
@@ -55,20 +57,21 @@ manual check.
 
 Two naming facts to know before you trust the prefixes:
 
-- The `library_` prefix does **not** mean Tk-free. The ten Tk-free data
+- The `library_` prefix does **not** mean Tk-free. The twelve Tk-free data
   modules are `library_constants`, `library_format`, `library_sources`,
   `library_geometry`, `library_course`, `library_search`,
-  `library_dialog_query`, `library_stores`, `library_distribution` and
-  `library_media`.
+  `library_dialog_query`, `library_stores`, `library_distribution`,
+  `library_media`, `library_packs` and `library_images`.
   `library_loader`, `library_filter` and `library_table` are UI components
   that carry the same prefix: the loader and the table import Tkinter, while
   the filter does not import it (it works on the widgets it is handed, so a
   Tk-free stand-in can drive it in tests). `window_placement` follows the
   filter's pattern one layer down: it is not a window, imports no Tkinter,
-  and works on the parent window it is handed. Fourteen of the twenty-two
-  modules import no Tkinter at all — the ten data modules above, plus
-  `library_filter`, `window_placement`, `row_tints` and `theme` — so
-  "Tk-free" and "data module" are not the same list, and the eight that do
+  and works on the parent window it is handed. Eighteen of the twenty-seven
+  modules import no Tkinter at all — the twelve data modules above, plus
+  `library_filter`, `library_chart_fonts`, `window_placement`, `row_tints`,
+  `theme` and `library_fonts` — so
+  "Tk-free" and "data module" are not the same list, and the nine that do
   import Tkinter are exactly the window code plus the loader.
 - The UI components without the prefix are `advanced_search`,
   `course_builder`, `data_paths_dialog`, `distribution_panel` and
@@ -88,7 +91,7 @@ does not have to re-argue it.
 Tk use is a third axis, separate from kind: most presentation modules import
 Tkinter, most domain modules do not, and the loader and the filter are
 Tk-adjacent without being presentation — the loader drives the status line
-and the progress bar, the filter works on the widgets it is handed. The ten
+and the progress bar, the filter works on the widgets it is handed. The twelve
 Tk-free data modules are listed under "Layers" above.
 
 | Kind | Modules | What it holds |
@@ -137,6 +140,9 @@ Four modules sit between kinds, and each call is settled here rather than left t
 | `itgmania_library/theme.py` | every color, font, and fixed size the window uses | `tests/test_theme.py` |
 | `itgmania_library/row_tints.py` | the difficulty row tints, shared by the table and the course builder | `tests/test_row_tints.py` |
 | `itgmania_library/library_constants.py` | the shared column and grade tables | `tests/test_import_surface.py` |
+| `itgmania_library/library_tree.py` | the pack/series tree: series parents, pack rows, song rows, and the banner detail strip beside the tree (Proposal 0025) | `tests/test_library_tree.py` |
+| `itgmania_library/library_packs.py` | Pack.ini reading, pack and series banner resolution, series grouping in the game's order, and the ordered-songs seam (Proposal 0025) | `tests/test_library_packs.py` |
+| `itgmania_library/library_images.py` | the shared image layer: Pillow decode and contain resize, and the bounded LRU cache of display-sized Tk images (Proposal 0025) | `tests/test_library_images.py` |
 
 ## Rows, songs, and media
 
@@ -152,7 +158,7 @@ Rows are built fresh on every full load, in a background worker that reads Stats
 
 Rows are shared mutable dicts, but only the score fields may be rewritten, and only by the score merges. Two places assign into a row after creation: the player merge rewrites `Score`, `Grade`, `Best %`, `Plays`, `Last played`, the six tap judgments, and `Max combo`, blanking them when there is no Stats entry, and the machine merge rewrites `Machine Grade` and `Machine Best %`, blanking them when there is no machine best. The player merge runs once per row during the parse and again per row during a sync (which re-derives the machine fields in the same pass); the machine fields are written inline during the parse and re-derived over all rows on every load, so reused snapshot rows pick up a changed machine file (or a deleted one). The sync never adds or removes rows — a song added to the cache still needs a full refresh. Everything else about a row is read-only after the parse, and no code copies rows: the filter's filtered list, the song's chart list, and the opened-chart-first list are all new lists of the same dicts. That sharing is load-bearing: because the filter and the loader hold the same list, a sync's in-place rewrite is visible to the table without re-setting the rows, and a sync that built a fresh list would leave the filter showing old scores.
 
-The snapshot is `library_cache.json`, owned by `SnapshotStore`, at schema version 7. Its payload is the schema version, the two source paths, `refreshed_at`, the scan counters, and the row dicts written verbatim as compact JSON, atomically. Reading it has five outcomes — missing, unreadable, invalid, paths mismatch, or loaded — and a snapshot that fails any check is discarded, never repaired. Row validation requires every `HEADERS` key plus `Course path`, and every value to be a JSON scalar; it does not require the hidden keys, so a snapshot missing `bpm_min` or `Score description` still loads, and the sync then falls back to the `Chart` field for the score lookup while a BPM search against such a row simply never matches.
+The snapshot is `library_cache.json`, owned by `SnapshotStore`, at schema version 7 (1.5.0; v1.4.0 was 6). Its payload is the schema version, the two source paths, `refreshed_at`, the scan counters, and the row dicts written verbatim as compact JSON, atomically. Reading it has five outcomes — missing, unreadable, invalid, paths mismatch, or loaded — and a snapshot that fails any check is discarded, never repaired. Row validation requires every `HEADERS` key plus `Course path`, and every value to be a JSON scalar; it does not require the hidden keys, so a snapshot missing `bpm_min` or `Score description` still loads, and the sync then falls back to the `Chart` field for the score lookup while a BPM search against such a row simply never matches.
 
 Beside it sits `library_cache_manifest.json`, owned by `ManifestStore` (proposal 0018), at format version 1. Its payload is the two source paths, the Stats.xml mtime and size the scan recorded, and one record per cache file — name, mtime in nanoseconds, size, song directory, row count, skipped-blocks count — written as compact JSON, atomically, sorted by file name. Reading it has the same five outcomes as the snapshot, and a manifest that fails any check means a full parse, never a repair. The refresh worker uses it to decide, per file, whether to re-parse or reuse the snapshot's rows; validity is by coverage (the manifest's song directories exactly cover the snapshot's row groups), not timestamps, so a scores sync never invalidates it, and a changed Stats.xml re-derives scores over the reused rows instead of forcing a re-parse.
 
@@ -178,7 +184,7 @@ The previous section says who holds the rows. The rest of the state follows the 
 
 | State | Owner | Who reads it | Who writes it | Persisted |
 | --- | --- | --- | --- | --- |
-| Rows | The filter (`LibraryFilter._rows`), the single holder inside the UI; the loader holds the same list object (`LibraryLoader.rows`), which is what lets a sync re-score the rows in place without a re-set. | The table, the course builder (through the table), the song-page open, and the distribution panel — all through the filter. | The loader, on a load (fresh rows) or a sync (the same rows, re-scored). | `library_cache.json`, through the snapshot store (rows, scan counters, refreshed time, source paths; schema 6). |
+| Rows | The filter (`LibraryFilter._rows`), the single holder inside the UI; the loader holds the same list object (`LibraryLoader.rows`), which is what lets a sync re-score the rows in place without a re-set. | The table, the course builder (through the table), the song-page open, and the distribution panel — all through the filter. | The loader, on a load (fresh rows) or a sync (the same rows, re-scored). | `library_cache.json`, through the snapshot store (rows, scan counters, refreshed time, source paths; schema 7). |
 | Settings | The file belongs to the settings store (`SettingsStore`), which owns the dedup baseline and the atomic write; the assembled dict belongs to the shell (`LibraryApp._save_settings`). | The shell, which seeds every variable and geometry attribute from the once-loaded copy at startup. | Only `_save_settings`, called when a filter pick, a sort or column change, a panel toggle, a path choice, a view-mode change, or a window move changes something. | `settings.json` under `%APPDATA%\ITGmania Librarian`. The keys are the three paths, the column order, visibility and widths, the sort keys, the distribution visibility and metric, the three filter picks, the view mode (`show_tree_view`, Proposal 0025), the three window geometries, and the main window's geometry and maximized flag — the window geometries only once the owner has deliberately placed that window. The search text and the scored-only flag restart empty every session. |
 | Snapshots | The snapshot store (`SnapshotStore`) owns `library_cache.json`: the write, and the read with its five outcomes — missing, unreadable, invalid, paths mismatch, or loaded. | The loader, which reads it once at startup and maps each failure onto the status line. | The loader's scan worker after a scan, and its sync worker after merging scores. The store never touches Tk, the app, or the status line. | `library_cache.json`, beside the settings file; a hand-edited or damaged file is rejected whole rather than partly loaded. |
 | Manifest | The manifest store (`ManifestStore`) owns `library_cache_manifest.json`: the write, and the read with the same five outcomes. | The loader's scan worker, which reads it to decide per file whether to re-parse or reuse the snapshot's rows; any outcome but loaded means a full parse. | The scan worker after a scan, and only if the snapshot write succeeded. A failed manifest write leaves the previous manifest in place and the next refresh reuses it. The store never touches Tk, the app, or the status line. | `library_cache_manifest.json`, beside the settings file; a hand-edited or damaged file is rejected whole rather than partly loaded. |
@@ -235,7 +241,7 @@ The app reads files it does not own — the game's song cache, the player's scor
 
 **The player scores** are one file, `Stats.xml`, read by `library_sources.py` (`stats_index`) and joined to the cached charts by normalised song directory, steps type and difficulty, with Edit charts matched by description as well. Scores are read-only in both directions: the app never writes `Stats.xml`, and a scores-only sync (`library_loader.py`, `sync_scores`) re-reads it and refreshes just the score columns of rows that already exist — a song added to the cache still needs a full load, because there is no row to merge into.
 
-**The snapshot** is `library_cache.json` beside the settings file, owned by `library_stores.py` (`SnapshotStore`, schema version 7 at v1.4.0). It is a cache of the parse, not a source of truth: it stores the rows, the scan's summary counters, and the two source paths it was built from. Old schemas are never migrated — a snapshot whose version does not match is discarded, and rebuilt the next time the user loads, which is how the Edit-description fix (version 4), the media keys (versions 5 and 6), and the machine-score fields (version 7) shipped.
+**The snapshot** is `library_cache.json` beside the settings file, owned by `library_stores.py` (`SnapshotStore`, schema version 7 since 1.5.0; v1.4.0 was 6). It is a cache of the parse, not a source of truth: it stores the rows, the scan's summary counters, and the two source paths it was built from. Old schemas are never migrated — a snapshot whose version does not match is discarded, and rebuilt the next time the user loads, which is how the Edit-description fix (version 4), the media keys (versions 5 and 6), and the machine-score fields (version 7) shipped.
 
 **The settings** are `settings.json` in the same folder, owned by `library_stores.py` (`SettingsStore`) and validated where each key is used in `library_librarian.py`. There is no version field, so there is nothing to migrate: the file holds the two data paths, the filter selections, the column order, visibility and widths, the sort keys, the distribution panel state, and the remembered window geometries, and a key that is missing or invalid simply falls back to its default — except an empty `sort_keys` list, which is a valid value meaning unsorted; for `sort_keys`, a missing, non-list, or valid-entry-less value falls back to Pack ascending (Proposal 0024). Both files are written atomically, through a temp file moved into place with `os.replace`, so a crash mid-write cannot leave a half-written file.
 
