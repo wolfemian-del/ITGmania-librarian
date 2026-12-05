@@ -32,6 +32,7 @@ from pathlib import Path
 from itgmania_library.library_format import format_refresh_time
 from itgmania_library.library_sources import (
     PoolParseError,
+    _has_best,
     _init_pool_worker,
     _normalized_source_path,
     any_scores_match,
@@ -952,9 +953,10 @@ class LibraryLoader:
                                     f"Could not sync scores from Stats.xml.\n\n{exc}",
                                     generation))
             return
-        if not any("PercentDP" in entry for entry in scores.values()):
+        if not any(_has_best(entry) for entry in scores.values()):
             # A Stats.xml with no actual scores (a fresh profile, the
-            # wrong file, or HighScoreLists with no HighScore entries)
+            # wrong file, HighScoreLists with no HighScore entries, or
+            # HighScore entries with no PercentDP record, issue #331)
             # would blank every score and report success. Refuse the
             # sync instead, so nothing is changed.
             self._load_results.put(("scores_sync_failed",

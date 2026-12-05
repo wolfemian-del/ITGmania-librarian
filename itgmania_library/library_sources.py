@@ -21,6 +21,18 @@ from itgmania_library.library_format import (
 )
 
 
+def _has_best(entry: dict) -> bool:
+    """True when a Stats.xml entry carries an actual score.
+
+    An entry whose HighScore has a Grade but no PercentDP tag still
+    carries the key — stats_index fills a missing tag with "" — so
+    key presence is not enough: only a non-empty PercentDP record
+    counts (issue #331). This is the one definition every "has a
+    score" check in this module and the loader uses.
+    """
+    return entry.get("PercentDP") not in (None, "")
+
+
 def stats_index(stats_file: Path) -> dict[tuple, dict]:
     root = ET.parse(stats_file).getroot()
     result: dict[tuple, dict] = {}
@@ -37,7 +49,15 @@ def stats_index(stats_file: Path) -> dict[tuple, dict]:
             if score_list is None:
                 continue
             scores = score_list.findall("HighScore")
-            best = max(scores, key=lambda score: number(score.findtext("PercentDP")), default=None)
+            # On a numeric tie a HighScore with a PercentDP record wins
+            # over one without: an empty record ties with a real 0.0
+            # under number() and max() would keep whichever came first
+            # (issue #331).
+            best = max(
+                scores,
+                key=lambda score: (number(score.findtext("PercentDP")),
+                                   score.findtext("PercentDP") not in (None, "")),
+                default=None)
             best_data = {}
             if best is not None:
                 best_data = {tag: best.findtext(tag, "") for tag in
@@ -61,7 +81,7 @@ def stats_index(stats_file: Path) -> dict[tuple, dict]:
                 entry["last_played"] = last_played
             # Several Stats.xml Song entries can normalize to the same key.
             # Merge them without letting a later, lower record replace the best.
-            if best_data and ("PercentDP" not in entry or
+            if best_data and (not _has_best(entry) or
                               number(best_data.get("PercentDP")) > number(entry.get("PercentDP"))):
                 entry.update(best_data)
     return result
@@ -137,7 +157,10 @@ def _merged_edit_fallback(edit_index: dict, base_key: tuple[str, str, str]) -> d
     candidates = edit_index.get(base_key, [])
     if not candidates:
         return {}
-    scored = [entry for entry in candidates if "PercentDP" in entry]
+    # Only entries with a real score compete: an empty PercentDP
+    # record ties with a real 0.0 under max() and would keep the
+    # first (issue #331).
+    scored = [entry for entry in candidates if _has_best(entry)]
     merged = dict(max(scored, key=lambda entry: number(entry.get("PercentDP")))
                   if scored else candidates[0])
     plays = candidates[0].get("plays", "0")
@@ -191,12 +214,13 @@ def _apply_score_fields(row: dict, score: dict) -> None:
     an empty HighScoreList still produces an entry (plays and last
     played, no score), and writing Best % 0.0 for it would show a
     played-and-failed chart instead of an unscored one (issue #328).
-    The guard is the same one _apply_machine_score_fields uses: the
-    score fields are written only when the entry carries a PercentDP.
+    The guard is the shared `_has_best` check (issue #331), the same
+    one _apply_machine_score_fields uses: the score fields are
+    written only when the entry carries a PercentDP record.
     Plays and Last played are play data, not score data, so they are
     written whenever the entry exists.
     """
-    has_best = score.get("PercentDP") not in (None, "")
+    has_best = _has_best(score)
     percent = number(score.get("PercentDP")) * 100
     row["Score"] = number(score.get("Score")) if has_best else ""
     row["Grade"] = (
@@ -222,7 +246,7 @@ def _apply_machine_score_fields(row: dict, score: dict) -> None:
     score), and writing Best % 0.0 for it would show "Machine 0%" on
     the song page for a chart the machine has never scored.
     """
-    has_best = score.get("PercentDP") not in (None, "")
+    has_best = _has_best(score)
     percent = number(score.get("PercentDP")) * 100
     row["Machine Grade"] = (
         GRADE_NAMES.get(score.get("Grade", ""), score.get("Grade", ""))
@@ -278,13 +302,14 @@ def any_scores_match(rows: list[dict], scores: dict, edit_index: dict | None = N
     scores for this library is refused instead of merged. A row only
     counts as matching when its entry carries a PercentDP record: an
     entry with only plays/last_played (an empty HighScoreList) is not
-    a score for the chart. `edit_index` is the once-per-run index
-    edit_fallback_index built from `scores`; a caller without one
-    gets a fresh index for this call (issue #203).
+    a score for the chart, and neither is one whose HighScore has a
+    Grade but no PercentDP tag (issue #331). `edit_index` is the
+    once-per-run index edit_fallback_index built from `scores`; a
+    caller without one gets a fresh index for this call (issue #203).
     """
     if edit_index is None:
         edit_index = edit_fallback_index(scores)
-    return any("PercentDP" in _score_for_row(scores, row, edit_index) for row in rows)
+    return any(_has_best(_score_for_row(scores, row, edit_index)) for row in rows)
 
 
 def merge_scores(rows: list[dict], scores: dict, edit_index: dict | None = None,

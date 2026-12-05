@@ -1672,6 +1672,38 @@ class ScoresSyncTests(unittest.TestCase):
             self.assertIn("contains no scores", message)
             self.assertTrue(instance._load_results.empty())
 
+    def test_sync_worker_grade_only_high_score_fails_without_blanking_or_save(self):
+        # Issue #331: a HighScore with a Grade but no PercentDP tag
+        # still carries the key (stats_index fills it with ""), so
+        # the no-scores refusal counted it as a score and let the
+        # sync through to the second gate. Only a non-empty
+        # PercentDP record counts, so the sync refuses here.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache_dir, stats_file = self._write_song(root)
+            rows, _ = sources.parse_cache_file(
+                cache_dir / "song.cache", sources.stats_index(stats_file))
+            self.assertEqual(rows[0]["Score"], 900000)
+            stats_file.write_text(
+                "<Stats><SongScores><Song Dir='Songs/Pack/Song'>"
+                "<Steps StepsType='dance-single' Difficulty='Challenge'>"
+                "<HighScoreList><NumTimesPlayed>7</NumTimesPlayed>"
+                "<LastPlayed>2026-02-01</LastPlayed>"
+                "<HighScore><Grade>Tier01</Grade><Score>900000</Score></HighScore>"
+                "</HighScoreList></Steps>"
+                "</Song></SongScores></Stats>",
+                encoding="utf-8",
+            )
+            instance = self._sync_instance(root, rows)
+            instance._sync_scores_worker(cache_dir, stats_file, rows, generation=1)
+
+            self.assertEqual(rows[0]["Score"], 900000)  # unchanged, not blanked
+            self.assertFalse((root / "library_cache.json").exists())
+            kind, message, generation = instance._load_results.get_nowait()
+            self.assertEqual((kind, generation), ("scores_sync_failed", 1))
+            self.assertIn("contains no scores", message)
+            self.assertTrue(instance._load_results.empty())
+
     def test_sync_worker_stats_with_no_matching_scores_fails_without_blanking_or_save(self):
         # A Stats.xml with real scores, but none for the songs in this
         # library (for example a profile from another install), would
