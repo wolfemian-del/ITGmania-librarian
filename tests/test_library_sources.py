@@ -790,6 +790,51 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(rows[0]["Score"], 222000)
         self.assertEqual(rows[0]["W1"], 0)
 
+    def test_stats_index_losing_record_keeps_the_winners_tap_counts(self):
+        # Issue #331, Claude's Rev 2 review: the tap clearing must
+        # run only when the incoming record wins the merge. A later
+        # record with a lower score loses, so the winner's tap counts
+        # stay. (Moving the clear above the merge condition would
+        # wipe them, and the suite would still pass without this test.)
+        # The winner carries TapNoteScores here, so this also covers
+        # the winner-with-taps case.
+        with tempfile.TemporaryDirectory() as directory:
+            stats_file = Path(directory) / "Stats.xml"
+            stats_file.write_text(
+                "<Stats><SongScores>"
+                "<Song Dir='Songs/Pack/Song'>"
+                "<Steps StepsType='dance-single' Difficulty='Hard'>"
+                "<HighScoreList><NumTimesPlayed>8</NumTimesPlayed>"
+                "<LastPlayed>2026-01-01</LastPlayed>"
+                "<HighScore><PercentDP>0.9</PercentDP><Score>900000</Score>"
+                "<TapNoteScores><W1>3</W1><W2>2</W2></TapNoteScores></HighScore>"
+                "</HighScoreList></Steps></Song>"
+                "<Song Dir='Songs/Pack/Song'>"
+                "<Steps StepsType='dance-single' Difficulty='Hard'>"
+                "<HighScoreList><NumTimesPlayed>5</NumTimesPlayed>"
+                "<LastPlayed>2026-02-01</LastPlayed>"
+                "<HighScore><PercentDP>0.5</PercentDP><Score>500000</Score></HighScore>"
+                "</HighScoreList></Steps></Song>"
+                "</SongScores></Stats>",
+                encoding="utf-8",
+            )
+            cache_file = Path(directory) / "song.cache"
+            cache_file.write_text(
+                "#TITLE:Song;\n"
+                "#SONGFILENAME:Songs/Pack/Song/audio.ogg;\n"
+                "#NOTEDATA:;\n"
+                "#STEPSTYPE:dance-single;\n"
+                "#DIFFICULTY:Hard;\n"
+                "#METER:10;\n",
+                encoding="utf-8",
+            )
+            scores = data.stats_index(stats_file)
+            rows, _ = data.parse_cache_file(cache_file, scores)
+        self.assertEqual(rows[0]["Best %"], 90.0)
+        self.assertEqual(rows[0]["Score"], 900000)
+        self.assertEqual(rows[0]["W1"], 3)
+        self.assertEqual(rows[0]["W2"], 2)
+
     def test_stats_index_accepts_profile_with_no_song_scores(self):
         with tempfile.TemporaryDirectory() as directory:
             stats_file = Path(directory) / "Stats.xml"
