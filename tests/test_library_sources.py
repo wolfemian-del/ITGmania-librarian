@@ -694,6 +694,147 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(entry["plays"], "8")
         self.assertEqual(entry["last_played"], "2026-02-01")
 
+    def test_stats_index_prefers_a_real_zero_over_an_empty_percentdp_in_one_list(self):
+        # Issue #331: in one HighScoreList an empty PercentDP record
+        # ties with a real 0.0 under number(), so max() kept whichever
+        # came first. A record with a PercentDP wins the tie.
+        with tempfile.TemporaryDirectory() as directory:
+            stats_file = Path(directory) / "Stats.xml"
+            stats_file.write_text(
+                "<Stats><SongScores><Song Dir='Songs/Pack/Song'>"
+                "<Steps StepsType='dance-single' Difficulty='Hard'>"
+                "<HighScoreList><NumTimesPlayed>8</NumTimesPlayed>"
+                "<LastPlayed>2026-02-01</LastPlayed>"
+                "<HighScore><Grade>Tier01</Grade><Score>111000</Score></HighScore>"
+                "<HighScore><PercentDP>0.0</PercentDP><Score>222000</Score></HighScore>"
+                "</HighScoreList></Steps></Song>"
+                "</SongScores></Stats>",
+                encoding="utf-8",
+            )
+            scores = data.stats_index(stats_file)
+
+        entry = scores[("pack/song", "dance-single", "hard")]
+        self.assertEqual(entry["PercentDP"], "0.0")
+        self.assertEqual(entry["Score"], "222000")
+
+    def test_stats_index_real_zero_beats_empty_record_across_duplicates(self):
+        # Issue #331: the same tie across duplicate Song entries
+        # normalizing to one key — the first entry's empty record
+        # kept the later real 0.0 out. A record with a PercentDP
+        # wins the merge.
+        with tempfile.TemporaryDirectory() as directory:
+            stats_file = Path(directory) / "Stats.xml"
+            stats_file.write_text(
+                "<Stats><SongScores>"
+                "<Song Dir='Songs/Pack/Song'>"
+                "<Steps StepsType='dance-single' Difficulty='Hard'>"
+                "<HighScoreList><NumTimesPlayed>8</NumTimesPlayed>"
+                "<LastPlayed>2026-01-01</LastPlayed>"
+                "<HighScore><Grade>Tier01</Grade><Score>111000</Score></HighScore>"
+                "</HighScoreList></Steps></Song>"
+                "<Song Dir='Songs/Pack/Song'>"
+                "<Steps StepsType='dance-single' Difficulty='Hard'>"
+                "<HighScoreList><NumTimesPlayed>5</NumTimesPlayed>"
+                "<LastPlayed>2026-02-01</LastPlayed>"
+                "<HighScore><PercentDP>0.0</PercentDP><Score>222000</Score></HighScore>"
+                "</HighScoreList></Steps></Song>"
+                "</SongScores></Stats>",
+                encoding="utf-8",
+            )
+            scores = data.stats_index(stats_file)
+
+        entry = scores[("pack/song", "dance-single", "hard")]
+        self.assertEqual(entry["PercentDP"], "0.0")
+        self.assertEqual(entry["Score"], "222000")
+
+    def test_stats_index_drops_stale_tap_counts_when_a_real_zero_wins_the_merge(self):
+        # Issue #331, Claude's review: the merge replaces the entry
+        # wholesale, but update() never removes keys, so tap counts
+        # from the old record survived beside the new record's score.
+        # The first entry is Grade-only with a W1 tap count; the
+        # second is a real 0.0 with no TapNoteScores. The merged
+        # entry must carry the real score and no tap counts.
+        with tempfile.TemporaryDirectory() as directory:
+            stats_file = Path(directory) / "Stats.xml"
+            stats_file.write_text(
+                "<Stats><SongScores>"
+                "<Song Dir='Songs/Pack/Song'>"
+                "<Steps StepsType='dance-single' Difficulty='Hard'>"
+                "<HighScoreList><NumTimesPlayed>8</NumTimesPlayed>"
+                "<LastPlayed>2026-01-01</LastPlayed>"
+                "<HighScore><Grade>Tier01</Grade><Score>111000</Score>"
+                "<TapNoteScores><W1>1</W1></TapNoteScores></HighScore>"
+                "</HighScoreList></Steps></Song>"
+                "<Song Dir='Songs/Pack/Song'>"
+                "<Steps StepsType='dance-single' Difficulty='Hard'>"
+                "<HighScoreList><NumTimesPlayed>5</NumTimesPlayed>"
+                "<LastPlayed>2026-02-01</LastPlayed>"
+                "<HighScore><PercentDP>0.0</PercentDP><Score>222000</Score></HighScore>"
+                "</HighScoreList></Steps></Song>"
+                "</SongScores></Stats>",
+                encoding="utf-8",
+            )
+            cache_file = Path(directory) / "song.cache"
+            cache_file.write_text(
+                "#TITLE:Song;\n"
+                "#SONGFILENAME:Songs/Pack/Song/audio.ogg;\n"
+                "#NOTEDATA:;\n"
+                "#STEPSTYPE:dance-single;\n"
+                "#DIFFICULTY:Hard;\n"
+                "#METER:10;\n",
+                encoding="utf-8",
+            )
+            scores = data.stats_index(stats_file)
+            rows, _ = data.parse_cache_file(cache_file, scores)
+        self.assertEqual(rows[0]["Best %"], 0.0)
+        self.assertEqual(rows[0]["Score"], 222000)
+        self.assertEqual(rows[0]["W1"], 0)
+
+    def test_stats_index_losing_record_keeps_the_winners_tap_counts(self):
+        # Issue #331, Claude's Rev 2 review: the tap clearing must
+        # run only when the incoming record wins the merge. A later
+        # record with a lower score loses, so the winner's tap counts
+        # stay. (Moving the clear above the merge condition would
+        # wipe them, and the suite would still pass without this test.)
+        # The winner carries TapNoteScores here, so this also covers
+        # the winner-with-taps case.
+        with tempfile.TemporaryDirectory() as directory:
+            stats_file = Path(directory) / "Stats.xml"
+            stats_file.write_text(
+                "<Stats><SongScores>"
+                "<Song Dir='Songs/Pack/Song'>"
+                "<Steps StepsType='dance-single' Difficulty='Hard'>"
+                "<HighScoreList><NumTimesPlayed>8</NumTimesPlayed>"
+                "<LastPlayed>2026-01-01</LastPlayed>"
+                "<HighScore><PercentDP>0.9</PercentDP><Score>900000</Score>"
+                "<TapNoteScores><W1>3</W1><W2>2</W2></TapNoteScores></HighScore>"
+                "</HighScoreList></Steps></Song>"
+                "<Song Dir='Songs/Pack/Song'>"
+                "<Steps StepsType='dance-single' Difficulty='Hard'>"
+                "<HighScoreList><NumTimesPlayed>5</NumTimesPlayed>"
+                "<LastPlayed>2026-02-01</LastPlayed>"
+                "<HighScore><PercentDP>0.5</PercentDP><Score>500000</Score></HighScore>"
+                "</HighScoreList></Steps></Song>"
+                "</SongScores></Stats>",
+                encoding="utf-8",
+            )
+            cache_file = Path(directory) / "song.cache"
+            cache_file.write_text(
+                "#TITLE:Song;\n"
+                "#SONGFILENAME:Songs/Pack/Song/audio.ogg;\n"
+                "#NOTEDATA:;\n"
+                "#STEPSTYPE:dance-single;\n"
+                "#DIFFICULTY:Hard;\n"
+                "#METER:10;\n",
+                encoding="utf-8",
+            )
+            scores = data.stats_index(stats_file)
+            rows, _ = data.parse_cache_file(cache_file, scores)
+        self.assertEqual(rows[0]["Best %"], 90.0)
+        self.assertEqual(rows[0]["Score"], 900000)
+        self.assertEqual(rows[0]["W1"], 3)
+        self.assertEqual(rows[0]["W2"], 2)
+
     def test_stats_index_accepts_profile_with_no_song_scores(self):
         with tempfile.TemporaryDirectory() as directory:
             stats_file = Path(directory) / "Stats.xml"
@@ -1429,6 +1570,45 @@ class MergeScoresTests(unittest.TestCase):
         self.assertEqual(changed, 0)
         self.assertEqual(rows[0]["Score"], 950000)
 
+    def test_merged_edit_fallback_prefers_a_real_zero_over_an_empty_percentdp(self):
+        # Issue #331: in the Edit fallback an empty PercentDP record
+        # listed first ties with a real 0.0 under max(), which keeps
+        # the first — so the empty record could win over a real score.
+        # Only entries with a real score compete now. The two Edits
+        # are described, so they are separate entries that group to
+        # the same base key; the cache chart is undescribed, so it
+        # takes the fallback.
+        with tempfile.TemporaryDirectory() as directory:
+            stats_file = Path(directory) / "Stats.xml"
+            stats_file.write_text(
+                "<Stats><SongScores><Song Dir='Songs/Pack/Song'>"
+                "<Steps StepsType='dance-single' Difficulty='Edit' Description='A'>"
+                "<HighScoreList><NumTimesPlayed>3</NumTimesPlayed>"
+                "<LastPlayed>2026-02-01</LastPlayed>"
+                "<HighScore><Grade>Tier01</Grade><Score>111000</Score></HighScore>"
+                "</HighScoreList></Steps>"
+                "<Steps StepsType='dance-single' Difficulty='Edit' Description='B'>"
+                "<HighScoreList><NumTimesPlayed>5</NumTimesPlayed>"
+                "<LastPlayed>2026-02-02</LastPlayed>"
+                "<HighScore><PercentDP>0.0</PercentDP><Score>222000</Score></HighScore>"
+                "</HighScoreList></Steps>"
+                "</Song></SongScores></Stats>",
+                encoding="utf-8",
+            )
+            cache_file = Path(directory) / "song.cache"
+            cache_file.write_text(
+                "#TITLE:Song;\n"
+                "#SONGFILENAME:Songs/Pack/Song/audio.ogg;\n"
+                "#NOTEDATA:;\n"
+                "#STEPSTYPE:dance-single;\n"
+                "#DIFFICULTY:Edit;\n",
+                encoding="utf-8",
+            )
+            scores = data.stats_index(stats_file)
+            rows, _ = data.parse_cache_file(cache_file, scores)
+            self.assertEqual(rows[0]["Score"], 222000)
+            self.assertEqual(rows[0]["Best %"], 0.0)
+
     def test_merge_scores_with_a_non_string_chart_still_syncs_a_non_edit_row(self):
         # Issue #204: the Chart normalization is not Edit-only — a
         # non-string Chart must not fail the sync for an ordinary chart
@@ -1550,6 +1730,44 @@ class MergeScoresTests(unittest.TestCase):
             scores = data.stats_index(stats_file)
             rows, _ = data.parse_cache_file(cache_file, {})
             self.assertFalse(data.any_scores_match(rows, scores))
+
+    def test_any_scores_match_false_for_a_grade_only_entry(self):
+        # Issue #331: a HighScore with a Grade but no PercentDP tag
+        # still carries the key (stats_index fills a missing tag with
+        # ""), so key presence alone counted it as a score. Only a
+        # non-empty PercentDP record counts.
+        with tempfile.TemporaryDirectory() as directory:
+            stats_file = Path(directory) / "Stats.xml"
+            stats_file.write_text(
+                "<Stats><SongScores><Song Dir='Songs/Pack/Song'>"
+                "<Steps StepsType='dance-single' Difficulty='Hard'>"
+                "<HighScoreList><NumTimesPlayed>7</NumTimesPlayed>"
+                "<LastPlayed>2026-02-01</LastPlayed>"
+                "<HighScore><Grade>Tier01</Grade><Score>900000</Score></HighScore>"
+                "</HighScoreList></Steps>"
+                "</Song></SongScores></Stats>",
+                encoding="utf-8",
+            )
+            cache_file = Path(directory) / "song.cache"
+            cache_file.write_text(
+                "#TITLE:Song;\n"
+                "#SONGFILENAME:Songs/Pack/Song/audio.ogg;\n"
+                "#NOTEDATA:;\n"
+                "#STEPSTYPE:dance-single;\n"
+                "#DIFFICULTY:Hard;\n"
+                "#METER:10;\n",
+                encoding="utf-8",
+            )
+            scores = data.stats_index(stats_file)
+            # The setup pins the #331 shape: the entry carries the
+            # key with an empty value, not no key at all.
+            entry = next(iter(scores.values()))
+            self.assertEqual(entry["PercentDP"], "")
+            rows, _ = data.parse_cache_file(cache_file, scores)
+            self.assertFalse(data.any_scores_match(rows, scores))
+            # And the merge still blanks the row (the #328 behaviour).
+            self.assertEqual(rows[0]["Score"], "")
+            self.assertEqual(rows[0]["Best %"], "")
 
 
 class MachineScoresTests(unittest.TestCase):
@@ -1727,6 +1945,31 @@ class MachineScoresTests(unittest.TestCase):
                 "<Stats><SongScores><Song Dir='Songs/Pack/Song'>"
                 "<Steps StepsType='dance-single' Difficulty='Hard'>"
                 "<HighScoreList><NumTimesPlayed>3</NumTimesPlayed>"
+                "</HighScoreList></Steps></Song></SongScores></Stats>",
+                encoding="utf-8")
+            machine_scores = data.stats_index(machine_file)
+            rows, _ = data.parse_cache_file(cache_file, scores,
+                                            machine_scores=machine_scores)
+        self.assertEqual(rows[0]["Machine Best %"], "")
+        self.assertEqual(rows[0]["Machine Grade"], "")
+
+    def test_parse_blanks_the_machine_fields_for_a_grade_only_high_score(self):
+        # Issue #331: a machine HighScore with a Grade but no
+        # PercentDP tag still carries the key (stats_index fills a
+        # missing tag with ""), so the machine fields must stay
+        # blank, not read as a 0.0 best the song page would show as
+        # "Machine 0%".
+        with tempfile.TemporaryDirectory() as directory:
+            cache_file = self._write_cache(directory)
+            scores = data.stats_index(self._write_stats(
+                directory, "player.xml",
+                [("Hard", "0.95", "Tier02", "")]))
+            machine_file = Path(directory) / "machine.xml"
+            machine_file.write_text(
+                "<Stats><SongScores><Song Dir='Songs/Pack/Song'>"
+                "<Steps StepsType='dance-single' Difficulty='Hard'>"
+                "<HighScoreList><NumTimesPlayed>3</NumTimesPlayed>"
+                "<HighScore><Grade>Tier01</Grade><Score>900000</Score></HighScore>"
                 "</HighScoreList></Steps></Song></SongScores></Stats>",
                 encoding="utf-8")
             machine_scores = data.stats_index(machine_file)
