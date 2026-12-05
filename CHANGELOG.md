@@ -2,6 +2,11 @@
 
 ## 1.5.0 - 2026-12-05
 
+### Upgrading from 1.4.0
+
+- Run `pip install -r requirements.txt` before starting the app: Pillow is now required — the pack/series tree's banner strip and the song page load images through it — and without it the app does not start. Version 1.4.0 did not need Pillow, so an environment set up for it does not have it yet.
+- The saved library rebuilds once on first launch: the snapshot format bumps from version 6 to 7, so a snapshot written by 1.4.0 is discarded and the table starts empty until you choose Load / refresh. Nothing is lost; the rebuild re-reads your cache and scores.
+
 ### Fonts
 
 - The app now uses Barlow Condensed for body and UI text and Wendy for its four title labels, in the Simply Love style: the fonts travel with the app and load into the running process only, so nothing is installed on your machine. If a font fails to load, that text falls back to Segoe UI at the old sizes. (Proposal 0017.)
@@ -21,13 +26,14 @@
 
 ### Pack and series view
 
-- The Data paths dialog has a new Install Songs row: point it at your ITGmania install folder (or a Songs folder, or `Program\ITGmania.exe`) and the song page finds banners and art in install-folder packs. Leave it blank and the app discovers the install folder itself, then remembers what it found. (Proposal 0025, PR #296.)
-- The library now has a Pack/Series view (View menu): packs group under their series, each with its banner, and a banner strip beside the tree. The song page now shows JPEG banners too, not just PNG. (Proposal 0025, PRs #298, #299.)
-- Pack and series banners now resolve the way the game resolves them: an explicit `Banner=` in Pack.ini, a banner file beside the pack folder, and the merged listing across song folders, including a series banner shared across a series' packs. Layouts that used to show the wrong banner, or none, now show the game's banner. (PRs #333, #336, #338, #341, #342.)
-- The tree now keeps your expanded packs, focus and selection when the list rebuilds — a filter change or a score sync no longer collapses everything and loses your place. (PR #320.)
-- Opening the view, or loading a library, no longer freezes the window while pack files are read: the read runs off the UI thread, so a slow or network Songs folder stays responsive. (PR #322.)
-- At the smallest window width the banner strip now shrinks instead of squeezing the tree's columns unreadable. (PR #321.)
-- Switching views now moves the keyboard focus to the view you can see, so Enter opens the song page for the right song instead of the hidden table's row. (PR #329.)
+- The Data paths dialog has a new Install Songs row: point it at your ITGmania install folder (or a Songs folder, or `Program\ITGmania.exe`) and the song page finds banners and art in install-folder packs. Leave it blank and the app discovers the install folder itself, then remembers what it found. The game's `Data/Static.ini` folder overrides are read too. (Proposal 0025, PR #296; PR #318.)
+- New: the library has a Pack/Series view (View menu): packs group under their series, each with its banner, and a banner strip beside the tree. The song page now shows JPEG and BMP art too, not just PNG and GIF. (Proposal 0025, PRs #298, #299.)
+- New: pack and series banners are chosen by the same rules as the game (v1.3.0): an explicit `Banner=` in Pack.ini, a banner file beside the pack folder, and the merged listing across song folders, including a series banner shared across a series' packs. (PRs #333, #336, #338, #341, #342.)
+- The tree keeps your expanded packs, focus and selection when the list rebuilds, so a filter change or a score sync keeps your place. (PR #320.)
+- Opening the view, or loading a library, reads the pack files off the UI thread, so the window stays responsive while a slow or network Songs folder is read. (PR #322.)
+- At the smallest window width the banner strip gives up its width first, so the tree's columns stay readable. (PR #321.)
+- Switching views moves the keyboard focus to the view you can see, so Enter opens the song page for the song in front of you. (PR #329.)
+- Known limit: packs installed as ZIP files appear under "Series unknown" with no banner. (Issue #348.)
 
 ### Machine scores
 
@@ -35,7 +41,7 @@
 
 ### Library table
 
-- The View menu has a Clear sort item that returns the table to load order, with no sort marker on any column. 'Reset column layout' moved into the Columns submenu, out of the way of Clear sort. Choosing Clear sort while the Pack/Series tree is showing no longer rewrites the footer in chart wording. (Proposal 0024, PRs #291, #295, #311.)
+- The View menu has a new Clear sort item that returns the table to load order, with no sort marker on any column. 'Reset column layout' moved into the Columns submenu, out of the way of Clear sort. In the Pack/Series view, Clear sort leaves the tree's footer as it is. (Proposal 0024, PRs #291, #295, #311.)
 
 ### Fixed
 
@@ -44,7 +50,6 @@
 - A chart you played but never scored no longer shows Best % 0.0 and Score 0: the player score fields stay blank until the chart has a real score, the way the machine fields already did. (Issue #328, PR #330.)
 - A scores sync can no longer get stuck "already in progress" after a Load supersedes it: every later sync was refused until restart. (PR #325.)
 - A row clicked while the table was still redrawing no longer keeps its white selected text after it is deselected. (PR #326.)
-- A stray Static.ini next to a bare Songs folder no longer overrides Preferences.ini. (PR #318.)
 
 ## 1.4.0 - 2026-11-20
 
