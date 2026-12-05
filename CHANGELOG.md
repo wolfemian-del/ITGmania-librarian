@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.5.0 - 2026-12-05
 
 ### Fonts
 
@@ -9,10 +9,11 @@
 ### Faster refresh
 
 - Refreshing after changing a few songs now re-reads only the files that changed, instead of the whole library. The reading step of a warm refresh drops from about 29 seconds to about 1 second when little changed. (Proposal 0018, PR #269.)
-- The table no longer throws away every row and puts them all back on each refresh. It now changes only the rows that actually changed. Together with Proposal 0022 below, narrowing to one difficulty takes 0.62 seconds (was 10.01) and widening back takes 12.30 seconds (was 358.55) on a 42,375-row library. (Proposal 0019, PR #271; Proposal 0022, PR #277.)
+- The table no longer throws away every row and puts them all back on each refresh. It now changes only the rows that actually changed. Together with Proposal 0022 below, narrowing to one difficulty takes 0.62 seconds (was 10.01) on a 42,375-row library. (Proposal 0019, PR #271; Proposal 0022, PR #277.)
 - Clicking a column title to re-sort is faster: the table rebuilds the display text only for rows the loader says changed, so a title click now takes about 0.7 seconds end to end. (Proposal 0022, PR #277.)
 - When a lot of files changed and the app has to read them all again, it now spreads the reading across your processor's cores instead of reading one file at a time, so a full re-read is faster on a multi-core machine. (Proposal 0020, PR #281.)
 - Narrowing a filter and widening it back is faster still: the table now hides rows it is not showing instead of deleting them, so widening back takes 2.24 seconds (was 12.30) on a 42,375-row library. (Proposal 0021, PR #283.)
+- Starting the app now builds the chart table in about half the time — about 12 seconds to about 6 on a 42,375-row library. (PR #313.)
 
 ### Main window
 
@@ -21,16 +22,29 @@
 ### Pack and series view
 
 - The Data paths dialog has a new Install Songs row: point it at your ITGmania install folder (or a Songs folder, or `Program\ITGmania.exe`) and the song page finds banners and art in install-folder packs. Leave it blank and the app discovers the install folder itself, then remembers what it found. (Proposal 0025, PR #296.)
+- The library now has a Pack/Series view (View menu): packs group under their series, each with its banner, and a banner strip beside the tree. The song page now shows JPEG banners too, not just PNG. (Proposal 0025, PRs #298, #299.)
+- Pack and series banners now resolve the way the game resolves them: an explicit `Banner=` in Pack.ini, a banner file beside the pack folder, and the merged listing across song folders, including a series banner shared across a series' packs. Layouts that used to show the wrong banner, or none, now show the game's banner. (PRs #333, #336, #338, #341, #342.)
+- The tree now keeps your expanded packs, focus and selection when the list rebuilds — a filter change or a score sync no longer collapses everything and loses your place. (PR #320.)
+- Opening the view, or loading a library, no longer freezes the window while pack files are read: the read runs off the UI thread, so a slow or network Songs folder stays responsive. (PR #322.)
+- At the smallest window width the banner strip now shrinks instead of squeezing the tree's columns unreadable. (PR #321.)
+- Switching views now moves the keyboard focus to the view you can see, so Enter opens the song page for the right song instead of the hidden table's row. (PR #329.)
 
 ### Machine scores
 
 - The table can now show the machine's best for each chart: Machine Grade and Machine Best % are new columns under View → Columns (hidden by default), and the song page shows the machine's Grade and Best % alongside your own, read from Save\MachineProfile\Stats.xml. (Issue #262, PR #327.)
+
+### Library table
+
+- The View menu has a Clear sort item that returns the table to load order, with no sort marker on any column. 'Reset column layout' moved into the Columns submenu, out of the way of Clear sort. Choosing Clear sort while the Pack/Series tree is showing no longer rewrites the footer in chart wording. (Proposal 0024, PRs #291, #295, #311.)
 
 ### Fixed
 
 - A Load that interrupts a score sync and then fails no longer leaves old scores on screen: the app now redraws the table from the current scores when the Load fails, without needing another sync. (PR #277.)
 - A row you selected while the table was still redrawing no longer keeps its white selected text after it is hidden and shown again. (PR #283.)
 - A chart you played but never scored no longer shows Best % 0.0 and Score 0: the player score fields stay blank until the chart has a real score, the way the machine fields already did. (Issue #328, PR #330.)
+- A scores sync can no longer get stuck "already in progress" after a Load supersedes it: every later sync was refused until restart. (PR #325.)
+- A row clicked while the table was still redrawing no longer keeps its white selected text after it is deselected. (PR #326.)
+- A stray Static.ini next to a bare Songs folder no longer overrides Preferences.ini. (PR #318.)
 
 ## 1.4.0 - 2026-11-20
 
