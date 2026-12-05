@@ -378,9 +378,12 @@ def _explicit_banner_leaf(folders, banner_value, roots, listings=None,
     mounted at `/` (StepMania.cpp:686, 837) and the user-data
     subfolders sit at `/Themes`, `/Save`, and so on
     (ArchHooks_Win32Static.cpp:66-103); the viewer lists
-    neither, so a `../../` value naming a file inside an
+    neither, so a `../../` value naming a single file inside an
     archive or a user-data subfolder falls through instead of
-    blocking (issue #343 for the archives). An empty listing (no match, or a value that
+    blocking — a wildcard reaching into a user-data subfolder
+    can instead match the install folder's copy of that
+    subfolder and pick a different name than the game
+    (issue #343 for the archives). An empty listing (no match, or a value that
     still escapes after collapsing) means the explicit step
     yields nothing and the extension search runs, as for a
     missing plain value.

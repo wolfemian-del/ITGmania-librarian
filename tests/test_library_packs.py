@@ -677,8 +677,7 @@ class PackBannerTests(unittest.TestCase):
 
     def test_two_roots_sharing_a_parent_still_find_the_file(self):
         # Revision 2 (CoPilot): two roots under the same parent
-        # still find the file there — the parents are de-duplicated
-        # before listing.
+        # still find the file there.
         self._pack("P", _pack_ini(Banner="../../x.png"),
                    files=["banner.png"])
         other = self.base / "Songs2"
