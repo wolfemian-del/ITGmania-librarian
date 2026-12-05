@@ -14,9 +14,9 @@ pack data through a callable the app supplies (the app re-reads the
 Pack.ini data on a load and on view open, Proposal 0025 D8). It sends
 the filtered chart rows to the distribution panel through the same
 show_rows push the table uses, so the panel stays live in tree mode.
-A song row hands the song page the chart rows for that song, and
-Previous/Next in tree mode moves by song in the tree's order (the
-ordered-songs seam in library_packs).
+A song row hands the song page the chart rows for that song. The
+ordered-songs seam in library_packs gives the tree's song order, which
+song-page Previous/Next will use once it lands (issue #263, theme 3).
 
 The banner detail strip (BannerStrip) shows the selected row's banner
 at its display size, with the pack's DisplayTitle and folder name and

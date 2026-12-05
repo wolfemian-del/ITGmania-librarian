@@ -29,5 +29,11 @@ line in each file's header is the record; this index summarizes it.
 | [0016](0016-window-placement.md) | One placement rule for the dialogs: centered over the main window, remembered once moved | Accepted 2026-11-19 | PRs #243, #245–#248 (merged 2026-11-21) |
 | [0017](0017-fonts-barlow-wendy.md) | Barlow Condensed body text and Wendy titles, bundled and loaded per-process | Accepted 2026-11-22 | PR #266 (merged 2026-11-22) |
 | [0018](0018-manifest-incremental-refresh.md) | P1 — manifest-based incremental refresh | Accepted 2026-11-22 | PR #269 (proposal #268; merged 2026-11-23) |
-| [0024](0024-clear-column-sort.md) | Clear the column sort back to unsorted | Accepted 2026-11-28 | – |
-| [0025](0025-pack-series-view.md) | Pack and series view | Accepted 2026-11-28 | – |
+| [0019](0019-p5-incremental-table-update.md) | P5 — incremental table update (the 14 s insert) | Accepted 2026-11-23 | PR #271 (merged 2026-11-23) |
+| [0020](0020-p2-process-pool-parsing.md) | P2 — process-pool parsing of the changed-files list | Accepted 2026-11-23 | PR #281 (merged 2026-11-25) |
+| [0021](0021-detach-filter-rows.md) | Detach instead of delete for filter-hidden rows | Accepted 2026-11-27 | PR #283 (merged 2026-11-27) |
+| [0022](0022-changed-rows-tuple-rebuild.md) | Rebuild display tuples only for rows the loader says changed | Accepted 2026-11-23 | PR #277 (merged 2026-11-24) |
+| [0023](0023-main-window-geometry.md) | Remember the main window's place and maximized state, and open it inside the work area | Accepted 2026-11-27 | PR #288 (merged 2026-11-28) |
+| [0024](0024-clear-column-sort.md) | Clear the column sort back to unsorted | Accepted 2026-11-28 | PRs #291, #295, #311 (merged 2026-11-29/30) |
+| [0025](0025-pack-series-view.md) | Pack and series view | Accepted 2026-11-28 | PRs #296, #298, #299, #320, #321, #322, #329, #333, #336, #338, #341, #342 (merged 2026-11-29–2026-12-04) |
+| [0026](0026-static-ini-root.md) | Read Static.ini only from a known install root | Accepted 2026-12-01 | PR #318 (merged 2026-12-01) |
