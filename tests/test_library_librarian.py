@@ -5327,9 +5327,13 @@ class LiveSongPageDirectTests(unittest.TestCase):
         self._assert_buttons_visible(page)
 
     def test_the_mousewheel_scrolls_an_overflowing_list(self):
+        # Two hundred charts (issue #344): rows can be as short as
+        # 17 px, so fifty charts leave only 119 px of overflow and
+        # the two wheel events already reach the bottom before the
+        # Button-5 event runs.
         root = self.make_root()
         page = self._page(root)
-        page.show(self._song(charts=self._many_charts(50)), self._media())
+        page.show(self._song(charts=self._many_charts(200)), self._media())
         root.update()
         self.assertNotEqual(page._charts_canvas.bind("<MouseWheel>"), "")
         page._charts_canvas.event_generate("<MouseWheel>", delta=-120,
@@ -5368,8 +5372,10 @@ class LiveSongPageDirectTests(unittest.TestCase):
     def test_a_resize_in_the_session_is_remembered_for_the_next_open(self):
         # Once the owner resizes the window, the saved geometry wins for
         # later opens (Proposal 0013, the refinement), and the scrollbar
-        # covers a taller song. Thirty charts need more height than the
-        # resized window even without images, so the list must scroll.
+        # covers a taller song. Sixty charts need more height than the
+        # resized window even without images, so the list must scroll:
+        # rows can be as short as 17 px (issue #344), where thirty
+        # charts fit inside the window and no scrollbar appears.
         root = self.make_root()
         page = self._page(root)
         page.show(self._song(charts=self._many_charts(1)), self._media())
@@ -5382,7 +5388,7 @@ class LiveSongPageDirectTests(unittest.TestCase):
         # asserts the reopen matches that, not the requested 800.
         resized = page.window.winfo_height()
         page.close()
-        page.show(self._song(charts=self._many_charts(30)), self._media())
+        page.show(self._song(charts=self._many_charts(60)), self._media())
         root.update()
         # A saved height taller than the usable screen is capped at the work
         # area less the window frame (Proposal 0016, rule 1), so on a small
@@ -5393,7 +5399,7 @@ class LiveSongPageDirectTests(unittest.TestCase):
         cap = (work[3] - work[1]) - geometry.scale_pixels(geometry.WINDOW_FRAME[1], 1.0)
         self.assertEqual(page.window.winfo_height(), min(resized, cap))
         self.assertTrue(page._charts_scrollbar.winfo_ismapped())
-        self.assertEqual(len(page._charts_frame.winfo_children()), 30)
+        self.assertEqual(len(page._charts_frame.winfo_children()), 60)
 
     def test_buttons_stay_visible_after_a_short_resize(self):
         # Issue #220: after a manual resize to a short height, a song
