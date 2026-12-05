@@ -27,7 +27,7 @@
 ### Pack and series view
 
 - The Data paths dialog has a new Install Songs row: point it at your ITGmania install folder (or a Songs folder, or `Program\ITGmania.exe`) and the song page finds banners and art in install-folder packs. Leave it blank and the app discovers the install folder itself, then remembers what it found. The game's `Data/Static.ini` folder overrides are read too. (Proposal 0025, PR #296; PR #318.)
-- New: the library has a Pack/Series view (View menu): packs group under their series, each with its banner, and a banner strip beside the tree. The song page now shows JPEG and BMP art too, not just PNG and GIF. (Proposal 0025, PRs #298, #299.)
+- New: the library has a Pack/Series view (View menu): packs group under their series, each with its banner, and a banner strip beside the tree. The song page now shows JPEG, BMP and GIF art too, not just PNG. (Proposal 0025, PRs #298, #299.)
 - New: pack and series banners are chosen by the same rules as the game (v1.3.0): an explicit `Banner=` in Pack.ini, a banner file beside the pack folder, and the merged listing across song folders, including a series banner shared across a series' packs. (PRs #333, #336, #338, #341, #342.)
 - The tree keeps your expanded packs, focus and selection when the list rebuilds, so a filter change or a score sync keeps your place. (PR #320.)
 - Opening the view, or loading a library, reads the pack files off the UI thread, so the window stays responsive while a slow or network Songs folder is read. (PR #322.)
