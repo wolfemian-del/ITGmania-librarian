@@ -111,7 +111,13 @@ def _pack_data_roots(cache_dir, install_songs_dir):
     pack's Pack.ini, stays on the worker in `library_packs`. The
     mount dirs are the engine's `/` mounts (install root plus
     AdditionalFolders parents, library_media.root_mount_dirs), so a
-    `../../` Banner= value lists exactly what the game lists.
+    `../../` Banner= value lists the install folder and the
+    AdditionalFolders entries. Not quite everything the game lists
+    at `/`: ZIP packages in the Packages folder and the user-data
+    subfolders (Themes, Save, ...) are mounted there too and are
+    not modeled (issue #343 for the archives), and with a bare
+    Songs folder the install root is unknown, so the install
+    folder is not listed.
     """
     cache_path = (Path(cache_dir) if cache_dir
                   else first_existing_directory(cache_dir_candidates()))

@@ -675,7 +675,7 @@ class PackBannerTests(unittest.TestCase):
         self.assertEqual(self._info("P").banner_path,
                          self.root / "P" / "banner.png")
 
-    def test_two_roots_sharing_a_parent_list_it_once(self):
+    def test_two_roots_sharing_a_parent_still_find_the_file(self):
         # Revision 2 (CoPilot): two roots under the same parent
         # still find the file there — the parents are de-duplicated
         # before listing.
@@ -686,6 +686,19 @@ class PackBannerTests(unittest.TestCase):
         (self.base / "x.png").write_bytes(b"x")
         info = packs.read_pack_data(["P"], [self.root, other])["P"]
         self.assertIsNone(info.banner_path)
+
+    def test_empty_root_dirs_does_not_fall_back_to_parents(self):
+        # Revision 3 (CoPilot): an explicit empty mount list is
+        # not the same as no mount data — the root listing is
+        # empty, so the explicit step yields nothing and the
+        # extension search runs.
+        self._pack("P", _pack_ini(Banner="../../x.png"),
+                   files=["banner.png"])
+        (self.base / "x.png").write_bytes(b"x")
+        info = packs.read_pack_data(["P"], [self.root],
+                                    root_dirs=[])["P"]
+        self.assertEqual(info.banner_path,
+                         self.root / "P" / "banner.png")
 
     def test_the_virtual_root_excludes_the_user_data_folder(self):
         # Revision 2 (Claude, Option A): the user-data folder is

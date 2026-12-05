@@ -729,6 +729,22 @@ class StaticIniTests(unittest.TestCase):
         self.assertEqual(roots[0], static_extra)
         self.assertNotIn(prefs_extra, roots)
 
+    def test_static_ini_overrides_preferences_ini_for_root_mount_dirs(self):
+        # Revision 3 (ChatGPT-6): the Static.ini override applies
+        # to the mount dirs too, not only to the song roots.
+        prefs_extra = self.base / "prefs-extra"
+        static_extra = self.base / "static-extra"
+        self._write_prefs(
+            f"AdditionalFoldersWritable={prefs_extra}\n")
+        self._write_static(
+            "[Options]\n"
+            f"AdditionalFoldersWritable={static_extra}\n")
+        mounts = media.root_mount_dirs(self.cache_dir,
+                                       install_root=self.install)
+        self.assertEqual(mounts[0], static_extra)
+        self.assertNotIn(prefs_extra, mounts)
+        self.assertEqual(mounts[-1], self.install)
+
     def test_static_ini_only_reads_the_options_section(self):
         prefs_extra = self.base / "prefs-extra"
         static_extra = self.base / "static-extra"

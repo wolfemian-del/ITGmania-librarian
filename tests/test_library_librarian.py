@@ -4301,6 +4301,31 @@ class PackDataWorkerTests(unittest.TestCase):
         self.assertEqual(instance._pack_data, {"P": "data"})
         instance._tree.refresh_tree.assert_called_once()
 
+    def test_the_worker_passes_the_mount_dirs_to_the_read(self):
+        # Revision 3 (Claude): the worker must hand the mount dirs
+        # to the read — dropping the keyword leaves the packs,
+        # media and librarian tests green, so only this test pins it.
+        instance = self._bare_instance([{"Pack": "P", "Title": "One"}])
+        expected_roots = [Path("r")]
+        expected_mounts = [Path("m")]
+        calls = []
+
+        def recording_read(pack_names, roots, root_dirs=None):
+            calls.append((pack_names, roots, root_dirs))
+            return {"P": "data"}
+
+        with patch.object(library_packs, "read_pack_data",
+                          side_effect=recording_read), \
+             patch.object(app, "_pack_data_roots",
+                          return_value=(expected_roots,
+                                        expected_mounts)):
+            instance._refresh_pack_data()
+            self._wait_for_result(instance)
+            instance._poll_pack_data()
+        self.assertEqual(calls, [({"P"}, expected_roots,
+                                  expected_mounts)])
+        self.assertEqual(instance._pack_data, {"P": "data"})
+
     def test_apply_discards_a_stale_generation(self):
         # The focused guard: a result for an older generation — a load
         # or view switch has since asked for a newer read — must not
