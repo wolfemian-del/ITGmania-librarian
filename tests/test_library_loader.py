@@ -3353,6 +3353,31 @@ class SwitchManifestTests(_SwitchFixture, unittest.TestCase):
         # sentence carries none of its own (Claude's re-review).
         self.assertFalse(instance.status.get().endswith(".."))
 
+    def test_manifest_and_settings_failures_together_are_separated_by_a_period(self):
+        # Claude's re-review of Revision 2: when a manifest failure and
+        # a settings failure happen in the same switch, the two appended
+        # sentences must not run together — the join puts a period
+        # between them.
+        instance, rows = self._loaded_library()
+        instance.rows = rows
+        instance.save_settings = lambda: "disk full"
+        with patch.object(instance.manifest_store, "write",
+                          side_effect=OSError("disk full")):
+            items = self._run_switch(instance)
+        self.assertEqual(items[0][0], "switch_synced")
+        self.assertIn("library_cache_manifest.json",
+                      items[0][2]["manifest_error"])
+        self._deliver(instance)
+        self.assertIn(
+            "Switched, but the next Load / refresh will re-read the whole cache. "
+            "Could not save settings: disk full.",
+            instance.status.get())
+        self.assertIn("The next start will need a Load / refresh, "
+                      "and will use the previous profile.",
+                      instance.status.get())
+        self.assertTrue(instance.status.get().endswith("previous profile."))
+        self.assertFalse(instance.status.get().endswith(".."))
+
     def test_manifest_only_failure_restores_from_the_snapshot_but_the_next_load_reparses(self):
         instance, rows = self._loaded_library()
         instance.rows = rows
@@ -3596,6 +3621,31 @@ class SwitchSnapshotFailureTests(_SwitchFixture, unittest.TestCase):
         self.assertEqual(
             snapshot.read(self.cache_dir, self.stats_b).reason, "paths_mismatch")
         self.assertTrue(snapshot.read(self.cache_dir, self.stats_a).loaded)
+
+    def test_snapshot_and_settings_failures_together_are_separated_by_a_period(self):
+        # Claude's re-review of Revision 2: when a snapshot failure and
+        # a settings failure happen in the same switch, the two appended
+        # sentences must not run together — the join puts a period
+        # between them.
+        instance, rows = SwitchManifestTests._loaded_library(self)
+        instance.rows = rows
+        instance.save_settings = lambda: "disk full"
+        with patch.object(instance.snapshot_store, "write",
+                          side_effect=OSError("disk full")):
+            items = self._run_switch(instance)
+        self.assertEqual(items[0][0], "switch_synced")
+        self.assertNotEqual(items[0][2]["cache_error"], "")
+        self.assertEqual(items[0][2]["manifest_error"], "")
+        self._deliver(instance)
+        self.assertIn(
+            "Sync again, or the next start will need a full Load. "
+            "Could not save settings: disk full.",
+            instance.status.get())
+        self.assertIn("The next start will need a Load / refresh, "
+                      "and will use the previous profile.",
+                      instance.status.get())
+        self.assertTrue(instance.status.get().endswith("previous profile."))
+        self.assertFalse(instance.status.get().endswith(".."))
 
     def test_sync_after_a_failed_scoreless_switch_repairs_the_snapshot(self):
         # The guard condition lets the Sync proceed on a scoreless

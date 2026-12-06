@@ -1381,16 +1381,23 @@ class LibraryLoader:
             message = "Scores are already up to date"
         if refreshed_at:
             message += f" · last refreshed {format_refresh_time(refreshed_at)}"
+        # The appended sentences are joined with ". " and carry no
+        # trailing period of their own: the single "." below
+        # terminates the whole line, so none of them doubles up —
+        # and two failures in one switch stay separated (Claude's
+        # re-review of PR #358, Revision 2).
+        appended = []
         if cache_error:
             # The snapshot was skipped or failed (case (a)): the switch
             # completed, but the next start needs a full Load.
-            message += " Sync again, or the next start will need a full Load"
+            appended.append(
+                "Sync again, or the next start will need a full Load")
         elif manifest_error:
             # The snapshot saved but the manifest rewrite failed
             # (case (b)): the next start restores fine, only the next
             # Load re-parses.
-            message += (" Switched, but the next Load / refresh will "
-                        "re-read the whole cache")
+            appended.append("Switched, but the next Load / refresh will "
+                            "re-read the whole cache")
         if isinstance(settings_error, str) and settings_error:
             # A failed settings save (case (c)): the snapshot records
             # the new profile while settings.json still points at the
@@ -1402,9 +1409,12 @@ class LibraryLoader:
             # overwritten by it below. Only a real error string trips
             # this branch: a bare-Mock test double returns a Mock,
             # not a string.
-            message += (f" Could not save settings: {settings_error}. "
-                        "The next start will need a Load / refresh, "
-                        "and will use the previous profile")
+            appended.append(
+                f"Could not save settings: {settings_error}. "
+                "The next start will need a Load / refresh, "
+                "and will use the previous profile")
+        if appended:
+            message += " " + ". ".join(appended)
         self.on_library_changed(rows, preserve_selection=True,
                                 changed_keys=None)
         # The appended sentences carry no trailing period: this
