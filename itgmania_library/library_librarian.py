@@ -462,6 +462,10 @@ class LibraryApp:
         self.song_page = None
         self._preview_player = None
         self._song_media = None
+        # The song the page is showing, by "Course path" (issue #263):
+        # the anchor Previous/Next walks from. None while no page
+        # has been opened.
+        self._song_page_course_path = None
 
     def _init_dialog(self):
         """Build the Data paths dialog, before the loader that drives it.
@@ -706,7 +710,8 @@ class LibraryApp:
             dpi_scale=self._dpi_scale, button_factory=self._button,
             saved_geometry=self.song_page_geometry,
             report_geometry=self._song_page_geometry_changed,
-            image_cache=self._image_cache)
+            image_cache=self._image_cache,
+            on_navigate=self._song_page_navigate)
         # The table (proposal 0009 Step 6): constructed after the filter
         # and the Distribution Panel, taking the filter and the panel's
         # show_rows; it subscribes its refresh to the filter's change
@@ -1047,9 +1052,10 @@ class LibraryApp:
 
         The song is every row sharing the row's "Course path", read from
         the filter's rows rather than the visible rows, so a filtered
-        table still shows every chart; the opened chart goes first. The
-        roots are derived from the selected cache dir every time the page
-        opens, so the record is built from the rows as they are now.
+        table still shows every chart; the opened chart sits in its
+        sorted place (issue #259), bold in the grid. The roots are
+        derived from the selected cache dir every time the page opens,
+        so the record is built from the rows as they are now.
         """
         course_path = row.get("Course path")
         if not course_path:
@@ -1057,8 +1063,7 @@ class LibraryApp:
         rows = charts_for_song(self._filter.library_rows(), course_path)
         if not rows:
             return
-        # The opened chart first; the rest keep the page's type-then-difficulty order.
-        rows = [row] + [other for other in rows if other is not row]
+        self._song_page_course_path = course_path
         cache_dir = self.cache_var.get().strip()
         cache_path = (Path(cache_dir) if cache_dir
                       else first_existing_directory(cache_dir_candidates()))
@@ -1080,15 +1085,73 @@ class LibraryApp:
             course_path,
             song_roots(cache_path, install_root=install_root,
                        install_songs_dir=songs_dir),
-            rows)
+            # The media record reads its music from the opened chart
+            # (build_song_media takes the opened chart first), while
+            # the page lists the charts in their sorted order.
+            [row] + [other for other in rows if other is not row])
         song = {
             "title": row.get("Title") or "",
             "artist": row.get("Artist") or "",
             "pack": row.get("Pack") or "",
             "charts": rows,
+            "opened": row,
         }
         self._song_media = media
         self.song_page.show(song, media)
+
+    def _song_page_neighbours(self):
+        """The songs around the open song page, in table order (issue #263).
+
+        The visible rows, deduped by "Course path", in the table's
+        display order — the same order refresh_table renders. Returns
+        (previous, current, next) course paths, with None at the ends;
+        all three None when the page's song is no longer in the visible
+        rows (the filter changed while the page was open), so the
+        buttons have no anchor and do nothing. A bare instance has no
+        table; that is no anchor either, not an error.
+        """
+        course_path = getattr(self, "_song_page_course_path", None)
+        table = getattr(self, "_table", None)
+        if course_path is None or table is None:
+            return None, None, None
+        songs = []
+        for visible_row in table.display_rows():
+            path = visible_row.get("Course path")
+            if path and (not songs or songs[-1] != path):
+                songs.append(path)
+        if course_path not in songs:
+            return None, None, None
+        index = songs.index(course_path)
+        previous = songs[index - 1] if index > 0 else None
+        following = songs[index + 1] if index + 1 < len(songs) else None
+        return previous, course_path, following
+
+    def _song_page_navigate(self, action):
+        """The song page's Previous/Next callback (issue #263).
+
+        "state" answers whether each button is enabled; "previous" and
+        "next" open the neighbouring song through the existing open
+        path, so a filtered table still shows every chart of the song
+        it lands on. Anything else, and a song with no anchor, does
+        nothing.
+        """
+        previous, _current, following = self._song_page_neighbours()
+        if action == "state":
+            return (previous is not None, following is not None)
+        target = None
+        if action == "previous":
+            target = previous
+        elif action == "next":
+            target = following
+        if target is None:
+            return
+        table = getattr(self, "_table", None)
+        if table is None:
+            return
+        for visible_row in table.display_rows():
+            if visible_row.get("Course path") == target:
+                self._open_song_page(visible_row)
+                return
 
     def _open_song_page_for_rows(self, rows):
         """Open the song page for a tree song row's chart rows.
@@ -1096,7 +1159,8 @@ class LibraryApp:
         The tree hands over the chart rows for one song; the page is
         opened for the first of them, which re-derives every chart for
         that song from the filter's rows (so a filtered view still
-        shows every chart) and puts the opened chart first.
+        shows every chart) and leaves the opened chart in its sorted
+        place.
         """
         if not rows:
             return

@@ -28,7 +28,7 @@ except ImportError:
     ttk = None
 
 from itgmania_library import theme
-from itgmania_library.library_format import format_duration
+from itgmania_library.library_format import chart_type_display, format_duration
 from itgmania_library.library_geometry import parse_window_size, scale_geometry, scale_pixels
 from itgmania_library.window_placement import WindowPlacement
 
@@ -69,6 +69,11 @@ class SongPage:
     on_open_folder: opens the song's folder — on_open_folder(path) -> bool;
         None where the folder cannot be opened (off Windows, where
         os.startfile does not exist)
+    on_navigate: the Previous/Next callback (issue #263) — on_navigate(action)
+        where action is "previous", "next", or "state"; "state" answers
+        (has_previous, has_next) for the buttons, the other two open the
+        neighbouring song. None where there is no table to walk (a bare
+        test instance), which leaves both buttons disabled.
     dpi_scale: the display scale factor
     button_factory: makes a themed button (LibraryApp._button)
     saved_geometry: the place remembered last time, in canonical 100% units:
@@ -79,11 +84,12 @@ class SongPage:
 
     def __init__(self, parent, on_play, on_stop, on_open_folder, dpi_scale,
                  button_factory, saved_geometry=None, report_geometry=None,
-                 image_cache=None):
+                 image_cache=None, on_navigate=None):
         self.parent = parent
         self.on_play = on_play
         self.on_stop = on_stop
         self.on_open_folder = on_open_folder
+        self.on_navigate = on_navigate
         self.dpi_scale = dpi_scale
         self.button_factory = button_factory
         # The shared image layer (Proposal 0025, stage 3): the same
@@ -117,6 +123,8 @@ class SongPage:
         self._play_button = None
         self._stop_button = None
         self._folder_button = None
+        self._previous_button = None
+        self._next_button = None
         # The pending stop timer's after id, or None when nothing plays:
         # the page stops the preview after the effective length, since
         # the player takes no length of its own. _playing is the
@@ -129,9 +137,11 @@ class SongPage:
     def show(self, song, media):
         """Show the song page for one song, raising it if it is already open.
 
-        song: the song — a dict with "title", "artist", "pack", and
-            "charts" (every row sharing the song's "Course path", the
-            opened chart first). media: the SongMedia record for the song.
+        song: the song — a dict with "title", "artist", "pack",
+            "charts" (every row sharing the song's "Course path", in
+            the page's type-then-difficulty order), and "opened" (the
+            opened chart's row, or None — the grid bolds its row).
+        media: the SongMedia record for the song.
         """
         # Showing another song ends the one playing: the preview is one
         # at a time, and a stale timer must never cut the next one short.
@@ -184,6 +194,12 @@ class SongPage:
         self._folder_button = self.button_factory(btn_row, "Open song folder",
                                                   self._open_folder)
         self._folder_button.pack(side="left", padx=(scale_pixels(8, self.dpi_scale), 0))
+        self._previous_button = self.button_factory(
+            btn_row, "Previous", lambda: self._navigate("previous"))
+        self._previous_button.pack(side="left", padx=(scale_pixels(8, self.dpi_scale), 0))
+        self._next_button = self.button_factory(
+            btn_row, "Next", lambda: self._navigate("next"))
+        self._next_button.pack(side="left", padx=(scale_pixels(8, self.dpi_scale), 0))
         self.button_factory(btn_row, "Close", self.close).pack(side="right")
         self._banner_label = tk.Label(window, bg=theme.BG_WINDOW, fg=theme.TEXT_MUTED,
                                       font=theme.FONT_BODY)
@@ -294,12 +310,18 @@ class SongPage:
             self._folder_label.configure(text=str(media.folder))
         for child in self._charts_frame.winfo_children():
             child.destroy()
-        for row in song.get("charts") or []:
-            label = tk.Label(self._charts_frame, text=self._chart_line(row),
-                             bg=theme.BG_WINDOW, fg=theme.TEXT_PRIMARY,
-                             font=theme.FONT_BODY, anchor="w")
-            label.pack(fill="x")
-            self._bind_wheel(label)
+        self._build_chart_grid(song.get("charts") or [], song.get("opened"))
+        # Previous/Next (issue #263): the buttons ask the table where
+        # this song sits, so they disable at the ends of the list — and
+        # where there is no table to ask, they stay disabled.
+        if self.on_navigate is not None:
+            has_previous, has_next = self.on_navigate("state")
+        else:
+            has_previous, has_next = False, False
+        self._previous_button.configure(
+            state="normal" if has_previous else "disabled")
+        self._next_button.configure(
+            state="normal" if has_next else "disabled")
         play_state = ("normal" if self.on_play is not None
                       and media.music is not None else "disabled")
         self._play_button.configure(state=play_state)
@@ -409,34 +431,71 @@ class SongPage:
         return (f"Music: {name} · {format_duration(media.music_length)} · "
                 f"preview {start}–{end}")
 
+    # The chart grid's columns, in order (issue #259): the chart's
+    # type and difficulty, its meter and BPM, then the profile's Grade
+    # and Best % and the machine's. The numbers among them right-align.
+    _CHART_COLUMNS = ("Type", "Difficulty", "Meter", "BPM", "Profile Grade",
+                      "Profile Best %", "Machine Grade", "Machine Best %")
+    _CHART_NUMBER_COLUMNS = frozenset((2, 3, 5, 7))
+
+    def _build_chart_grid(self, charts, opened):
+        """The chart grid: a header row for the Profile/Machine groups,
+        a header row for the columns, and one row per chart (issue #259).
+
+        Numbers right-align, so Meter, BPM and the Best % columns line
+        up down the list; the opened chart's row is bold, so it is easy
+        to find in its sorted place.
+        """
+        for column, text in ((4, "Profile"), (6, "Machine")):
+            self._grid_cell(text, 0, column, theme.FONT_BODY_BOLD,
+                            theme.TEXT_FIELD_LABEL, columnspan=2)
+        for column, text in enumerate(self._CHART_COLUMNS):
+            self._grid_cell(text, 1, column, theme.FONT_BODY_BOLD,
+                            theme.TEXT_FIELD_LABEL)
+        for index, row in enumerate(charts, start=2):
+            font = theme.FONT_BODY_BOLD if row is opened else theme.FONT_BODY
+            for column, text in enumerate(self._chart_cells(row)):
+                self._grid_cell(text, index, column, font,
+                                theme.TEXT_PRIMARY)
+
+    def _grid_cell(self, text, row, column, font, fg, columnspan=1):
+        """One chart-grid cell: numbers right-align, the rest left,
+        with a gap after every column but the last (issue #259)."""
+        numeric = column in self._CHART_NUMBER_COLUMNS
+        label = tk.Label(self._charts_frame, text=text, bg=theme.BG_WINDOW,
+                         fg=fg, font=font, anchor="e" if numeric else "w")
+        label.grid(row=row, column=column, columnspan=columnspan,
+                   sticky="e" if numeric else "w",
+                   padx=(0, scale_pixels(12, self.dpi_scale))
+                   if column + columnspan < len(self._CHART_COLUMNS)
+                   else (0, 0))
+        self._bind_wheel(label)
+        return label
+
     @staticmethod
-    def _chart_line(row):
-        """One chart's line: game type, difficulty, meter, BPM, and score —
-        the same values the table shows for the row. A missing game type is
-        simply omitted, the way a missing meter is. The machine's Grade and
-        Best % follow the player's score (issue #262), shown only when the
-        machine has a best for the chart — the song-page overhaul (issue
-        #259) will lead each line with Grade and Best % for both."""
-        parts = [str(row.get("Type") or ""), str(row.get("Difficulty") or "")]
-        meter = row.get("Meter")
-        if meter not in (None, ""):
-            parts.append(f"Meter {_cell(meter)}")
-        bpm = row.get("BPM")
-        if bpm not in (None, ""):
-            parts.append(str(bpm))
-        score = row.get("Score")
-        if score not in (None, ""):
-            parts.append(f"Score {_cell(score)}")
-        else:
-            parts.append("No score")
-        machine_grade = row.get("Machine Grade")
+    def _chart_cells(row):
+        """One chart's grid row (issue #259): type, difficulty, meter,
+        BPM, and the profile and machine Grade and Best %. The raw
+        Score is gone — no one is aware of that number — and a missing
+        value leaves its cell blank. A real 0.00% Best % still shows
+        as 0%, the way a real 0.00% score counts as scored."""
+        best = row.get("Best %")
         machine_best = row.get("Machine Best %")
-        if machine_best not in (None, ""):
-            if machine_grade not in (None, ""):
-                parts.append(f"Machine {machine_grade} {_cell(machine_best)}%")
-            else:
-                parts.append(f"Machine {_cell(machine_best)}%")
-        return " · ".join(part for part in parts if part)
+        return (
+            chart_type_display(row.get("Type", "")),
+            str(row.get("Difficulty") or ""),
+            _cell(row.get("Meter")) if row.get("Meter") not in (None, "") else "",
+            str(row.get("BPM") or ""),
+            str(row.get("Grade") or ""),
+            f"{_cell(best)}%" if best not in (None, "") else "",
+            str(row.get("Machine Grade") or ""),
+            f"{_cell(machine_best)}%" if machine_best not in (None, "") else "",
+        )
+
+    def _navigate(self, direction):
+        """Move to the neighbouring song (issue #263)."""
+        if self.on_navigate is not None:
+            self.on_navigate(direction)
 
     def _load_image(self, path, max_width):
         """A Tk image for a file at the display size, or None.
@@ -580,4 +639,6 @@ class SongPage:
         self._play_button = None
         self._stop_button = None
         self._folder_button = None
+        self._previous_button = None
+        self._next_button = None
         self._stop_after_id = None

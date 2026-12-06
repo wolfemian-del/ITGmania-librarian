@@ -1020,8 +1020,46 @@ class ChartsForSongTests(unittest.TestCase):
         got = media.charts_for_song(rows, SONG_DIR)
         self.assertEqual(
             [(row["Type"], row["Difficulty"]) for row in got],
-            [("dance-double", "Hard"), ("dance-single", "Beginner"),
-             ("dance-single", "Challenge"), ("pump-single", "Easy")])
+            [("dance-single", "Beginner"), ("dance-single", "Challenge"),
+             ("dance-double", "Hard"), ("pump-single", "Easy")])
+
+    def test_routine_sorts_after_three_panel(self):
+        rows = [
+            _row(Type="dance-routine", Difficulty="Beginner"),
+            _row(Type="dance-threepanel", Difficulty="Beginner"),
+            _row(Type="dance-single", Difficulty="Beginner"),
+        ]
+        got = media.charts_for_song(rows, SONG_DIR)
+        self.assertEqual(
+            [row["Type"] for row in got],
+            ["dance-single", "dance-threepanel", "dance-routine"])
+
+    def test_non_dance_types_sort_after_dance_alphabetically(self):
+        rows = [
+            _row(Type="techno-single8", Difficulty="Beginner"),
+            _row(Type="dance-single", Difficulty="Beginner"),
+            _row(Type="pump-double", Difficulty="Beginner"),
+            _row(Type="dance-routine", Difficulty="Beginner"),
+        ]
+        got = media.charts_for_song(rows, SONG_DIR)
+        self.assertEqual(
+            [row["Type"] for row in got],
+            ["dance-single", "dance-routine", "pump-double",
+             "techno-single8"])
+
+    def test_edits_tiebreak_by_meter_then_description(self):
+        rows = [
+            _row(Type="dance-single", Difficulty="Edit", Meter=13.0,
+                 Chart="Alpha"),
+            _row(Type="dance-single", Difficulty="Edit", Meter=10.0,
+                 Chart="Zulu"),
+            _row(Type="dance-single", Difficulty="Edit", Meter=10.0,
+                 Chart="Alpha"),
+        ]
+        got = media.charts_for_song(rows, SONG_DIR)
+        self.assertEqual(
+            [(row["Meter"], row["Chart"]) for row in got],
+            [(10.0, "Alpha"), (10.0, "Zulu"), (13.0, "Alpha")])
 
     def test_unknown_difficulty_sorts_last(self):
         rows = [_row(Difficulty="Impossible"), _row(Difficulty="Beginner")]

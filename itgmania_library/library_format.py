@@ -6,7 +6,14 @@ import math
 import re
 from datetime import datetime
 
-from itgmania_library.library_constants import DIFFICULTY_ORDER, DIFFICULTY_RANK, GRADE_RANK
+from itgmania_library.library_constants import (
+    CHART_TYPE_DISPLAY,
+    CHART_TYPE_ORDER,
+    CHART_TYPE_RANK,
+    DIFFICULTY_ORDER,
+    DIFFICULTY_RANK,
+    GRADE_RANK,
+)
 
 
 def number(value: str | None, default: float = 0) -> float:
@@ -45,6 +52,30 @@ def format_duration(seconds) -> str:
 def difficulty_sort_key(value):
     difficulty = str(value or "")
     return DIFFICULTY_RANK.get(difficulty.casefold(), len(DIFFICULTY_ORDER)), difficulty.casefold()
+
+
+def chart_type_sort_key(value):
+    """Sort chart types by dance rank, then non-dance alphabetically.
+
+    The dance types come first in the song-page order (issue #259);
+    every other StepsType follows, alphabetically by its raw value.
+    An unknown or missing type sorts with the non-dance values.
+    """
+    raw = str(value or "")
+    folded = raw.casefold()
+    if folded in CHART_TYPE_RANK:
+        return (0, CHART_TYPE_RANK[folded], "")
+    return (1, len(CHART_TYPE_ORDER), folded)
+
+
+def chart_type_display(value):
+    """The chart type the way the song page shows it (issue #259).
+
+    The engine's StepsType values render by the display mapping; an
+    unknown value shows as itself.
+    """
+    raw = str(value or "")
+    return CHART_TYPE_DISPLAY.get(raw.casefold(), raw)
 
 
 def grade_sort_key(value):

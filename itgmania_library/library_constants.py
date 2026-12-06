@@ -17,6 +17,38 @@ TECH_FIELDS = ("Crossovers", "HalfCrossovers", "FullCrossovers", "Footswitches",
                "Brackets", "Doublesteps")
 DIFFICULTY_ORDER = ("Beginner", "Easy", "Medium", "Hard", "Challenge", "Edit")
 DIFFICULTY_RANK = {difficulty.casefold(): index for index, difficulty in enumerate(DIFFICULTY_ORDER)}
+# The chart types in song-page order (issue #259): the dance types
+# first, Routine last among them; every other StepsType follows,
+# alphabetically by its raw value. The engine's values (v1.3.0,
+# GameManager.cpp g_StepsTypeInfos): six dance, five pump, six
+# techno, one lights.
+CHART_TYPE_ORDER = ("dance-single", "dance-double", "dance-couple",
+                    "dance-solo", "dance-threepanel", "dance-routine")
+CHART_TYPE_RANK = {name: index for index, name in enumerate(CHART_TYPE_ORDER)}
+# Display names for the engine's StepsType values: the engine
+# localizes them from the theme, so the app names them itself. An
+# unknown value displays as itself, the way an unknown difficulty
+# sorts last but still shows.
+CHART_TYPE_DISPLAY = {
+    "dance-single": "Single",
+    "dance-double": "Double",
+    "dance-couple": "Couple",
+    "dance-solo": "Solo",
+    "dance-threepanel": "Three-panel",
+    "dance-routine": "Routine",
+    "pump-single": "Pump Single",
+    "pump-halfdouble": "Pump Half-Double",
+    "pump-double": "Pump Double",
+    "pump-couple": "Pump Couple",
+    "pump-routine": "Pump Routine",
+    "techno-single4": "Techno Single 4",
+    "techno-single5": "Techno Single 5",
+    "techno-single8": "Techno Single 8",
+    "techno-double4": "Techno Double 4",
+    "techno-double5": "Techno Double 5",
+    "techno-double8": "Techno Double 8",
+    "lights-cabinet": "Lights",
+}
 RADAR_FIELDS = ("Stream", "Voltage", "Air", "Freeze", "Chaos", "Notes",
                 "TapsAndHolds", "Jumps", "Holds", "Mines", "Hands", "Rolls",
                 "Lifts", "Fakes")
@@ -71,6 +103,8 @@ GRADE_RANK.update({tier.casefold(): index for index, tier in enumerate(GRADE_NAM
 # GRADE_RANK and DIFFICULTY_RANK are intentionally omitted here:
 # they are consumed only by library_format.
 __all__ = [
+    "CHART_TYPE_DISPLAY",
+    "CHART_TYPE_ORDER",
     "COLUMN_GROUPS",
     "DEFAULT_VISIBLE_COLUMNS",
     "DEFAULT_VISIBLE_GROUPS",
