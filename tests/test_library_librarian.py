@@ -5700,8 +5700,62 @@ class LiveProfileSelectorTests(unittest.TestCase):
             self.assertIn("Scores synced", application.status.get())
             self.assertIn("Could not save settings: disk full",
                           application.status.get())
-            self.assertIn("The next start will restore the previous profile.",
+            self.assertIn("The next start will need a Load / refresh, "
+                          "and will use the previous profile.",
                           application.status.get())
+            # The final line ends with exactly one period: the appended
+            # sentences carry none of their own, and the delivery adds
+            # the one that terminates the line (Claude's re-review).
+            self.assertTrue(application.status.get().endswith(
+                "previous profile."))
+            self.assertFalse(application.status.get().endswith(".."))
+
+    def test_a_failed_settings_save_leaves_a_snapshot_the_next_start_will_not_restore(self):
+        # The failed save's consequence, end to end: the snapshot
+        # names the new profile while settings.json still points at
+        # the old one, so a fresh start cannot restore it — the
+        # snapshot read returns paths_mismatch, the table stays
+        # empty, and only a Load / refresh loads the previous
+        # profile (GPT-6's re-review of PR #358).
+        root = self.make_root()
+        with tempfile.TemporaryDirectory() as directory:
+            application = self.make_app(root, directory)
+            self.load_library(root, application)
+            with patch.object(application._settings_store, "save",
+                              side_effect=OSError("disk full")):
+                application.profile_var.set("Bob")
+                application._profile_combo.event_generate("<<ComboboxSelected>>")
+                self.pump_until(
+                    root, lambda: "Could not save settings" in application.status.get())
+            # settings.json on disk still points at the old profile ...
+            saved = json.loads(self.settings_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["stats_file"], str(self.stats_a))
+            # ... while the snapshot names the new one.
+            result = application._snapshot_store.read(
+                str(self.cache_dir), str(self.stats_a))
+            self.assertFalse(result.loaded)
+            self.assertEqual(result.reason, "paths_mismatch")
+            # A fresh start on the same directory cannot restore it:
+            # the deferred startup restore leaves the table empty and
+            # asks for a Load / refresh. Build the fresh app directly
+            # — make_app would rebuild the fixture (and fail on the
+            # existing profile folders), and must not rewrite
+            # settings.json, since the on-disk file is the point: the
+            # first make_app's _settings_file_path patch is still
+            # active, so this reads the same settings file.
+            root2 = self.make_root()
+            fresh = app.LibraryApp(root2)
+            self.pump_until(
+                root2, lambda: "different data paths" in fresh.status.get())
+            self.assertEqual(len(fresh._table.tree.get_children()), 0)
+            self.assertIn("Click Load / refresh to rebuild it",
+                          fresh.status.get())
+            # ... and a Load / refresh loads the previous profile.
+            fresh.load_data()
+            self.pump_until(
+                root2, lambda: len(fresh._table.tree.get_children()) >= 1)
+            self.assertEqual(fresh._loader.rows[0]["Best %"], 95.0)
+            self.assertEqual(fresh.profile_var.get(), "Alice (Alice)")
 
     def test_mouse_wheel_over_the_selector_does_not_start_a_switch(self):
         root = self.make_root()

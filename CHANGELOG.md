@@ -4,7 +4,7 @@
 
 ### Profile switching
 
-- A Profile dropdown sits in the top row, between the title and the status messages: picking another profile switches the scores to that profile without a full reload. Profiles are listed by the name in their `Editable.ini`, with the folder name alongside when two profiles share a name. Switching to a profile with no scores shows blank scores. If a switch cannot save — the snapshot, the refresh manifest, or the settings — the status line says which part failed and what happens next. (Proposal 0027.)
+- A Profile dropdown sits in the top row, between the title and the status messages: picking another profile switches the scores to that profile without a full reload. Profiles are listed by the name in their `Editable.ini`, with the folder name alongside when two profiles share a name. Switching to a profile with no scores shows blank scores. If a switch cannot save — the snapshot, the refresh manifest, or the settings — the status line says which part failed and what happens next: a failed settings save means the saved snapshot will not restore on the next start, so a Load / refresh is needed, which loads the previous profile. (Proposal 0027.)
 
 ## 1.5.0 - 2026-12-05
 

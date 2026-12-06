@@ -1384,26 +1384,32 @@ class LibraryLoader:
         if cache_error:
             # The snapshot was skipped or failed (case (a)): the switch
             # completed, but the next start needs a full Load.
-            message += " Sync again, or the next start will need a full Load."
+            message += " Sync again, or the next start will need a full Load"
         elif manifest_error:
             # The snapshot saved but the manifest rewrite failed
             # (case (b)): the next start restores fine, only the next
             # Load re-parses.
             message += (" Switched, but the next Load / refresh will "
-                        "re-read the whole cache.")
+                        "re-read the whole cache")
         if isinstance(settings_error, str) and settings_error:
             # A failed settings save (case (c)): the snapshot records
             # the new profile while settings.json still points at the
-            # old one, so the next start would discard the snapshot
-            # and restore the previous profile. The error must stay
-            # visible in the final message — the status _save_settings
-            # set is overwritten by it below. Only a real error string
-            # trips this branch: a bare-Mock test double returns a
-            # Mock, not a string.
+            # old one, so the next start discards the snapshot as for
+            # different data paths and leaves the table empty — a
+            # Load / refresh then loads the previous profile, since
+            # settings still point at it. The error must stay visible
+            # in the final message — the status _save_settings set is
+            # overwritten by it below. Only a real error string trips
+            # this branch: a bare-Mock test double returns a Mock,
+            # not a string.
             message += (f" Could not save settings: {settings_error}. "
-                        "The next start will restore the previous profile.")
+                        "The next start will need a Load / refresh, "
+                        "and will use the previous profile")
         self.on_library_changed(rows, preserve_selection=True,
                                 changed_keys=None)
+        # The appended sentences carry no trailing period: this
+        # single "." terminates the whole line, so none of them
+        # doubles up (Claude's re-review of PR #358).
         self.status.set(message + ".")
 
     def _switch_failed(self, message, generation=None, partial=False, target=""):

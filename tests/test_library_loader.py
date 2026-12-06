@@ -3349,6 +3349,9 @@ class SwitchManifestTests(_SwitchFixture, unittest.TestCase):
                       instance.status.get())
         self.assertNotIn("Sync again, or the next start will need a full Load.",
                          instance.status.get())
+        # ... and the line ends with exactly one period: the appended
+        # sentence carries none of its own (Claude's re-review).
+        self.assertFalse(instance.status.get().endswith(".."))
 
     def test_manifest_only_failure_restores_from_the_snapshot_but_the_next_load_reparses(self):
         instance, rows = self._loaded_library()
@@ -3424,6 +3427,9 @@ class SwitchManifestTests(_SwitchFixture, unittest.TestCase):
         self._deliver(instance)
         self.assertIn("Sync again, or the next start will need a full Load.",
                       instance.status.get())
+        # The line ends with exactly one period: the appended
+        # sentence carries none of its own (Claude's re-review).
+        self.assertFalse(instance.status.get().endswith(".."))
         snapshot = stores.SnapshotStore(
             self.snapshot_path, app.HEADERS,
             stores.LIBRARY_CACHE_SCHEMA_VERSION)
@@ -3581,6 +3587,9 @@ class SwitchSnapshotFailureTests(_SwitchFixture, unittest.TestCase):
                       instance.status.get())
         self.assertNotIn("Switched, but the next Load / refresh will re-read the whole cache.",
                          instance.status.get())
+        # The line ends with exactly one period: the appended
+        # sentence carries none of its own (Claude's re-review).
+        self.assertFalse(instance.status.get().endswith(".."))
         snapshot = stores.SnapshotStore(
             self.snapshot_path, app.HEADERS,
             stores.LIBRARY_CACHE_SCHEMA_VERSION)
@@ -4005,6 +4014,55 @@ class SwitchRollbackTests(_SwitchFixture, unittest.TestCase):
             started = instance.switch_scores(self.stats_b)
         self.assertTrue(started)
         mock_thread.assert_called_once()
+
+    def test_unexpected_machine_scores_error_is_a_clean_refusal(self):
+        # The backstop, before the merge: an unexpected exception
+        # from the machine scores read must still deliver a failure —
+        # and since the merge never ran, it is a clean refusal, not
+        # the partial (incomplete) state (Claude's re-review of
+        # PR #358, run by hand there and pinned here).
+        rows = self._rows_for(self.stats_a)
+        instance = self._make_loader(rows)
+        # The real entry point sets both flags before the thread
+        # starts; the synchronous run sets the switch flag the same
+        # way, so set the sync flag here too.
+        instance._sync_in_flight = True
+        with patch.object(loader, "machine_stats_index",
+                          side_effect=RuntimeError("boom")):
+            items = self._run_switch(instance)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0][0], "switch_failed")
+        _kind, _args, kwargs = items[0]
+        self.assertFalse(kwargs["partial"])
+        self.assertEqual(kwargs["target"], str(self.stats_b))
+        with patch.object(loader, "messagebox"):
+            self._deliver(instance)
+        self.assertFalse(instance._switch_in_flight)
+        self.assertFalse(instance._sync_in_flight)
+        instance.load_button.configure.assert_any_call(state="normal")
+        instance.on_switch_failed.assert_called_once_with(str(self.stats_b))
+        self.assertEqual(instance.status.get(), "Could not sync scores.")
+
+    def test_unexpected_snapshot_error_during_an_ordinary_sync_still_delivers_a_failure(self):
+        # The backstop, for an ordinary sync: a snapshot write raising
+        # something other than OSError/TypeError/ValueError must still
+        # deliver a failure instead of stranding the sync flag
+        # (Claude's re-review of PR #358, run by hand there and pinned
+        # here). The merge already ran, but an ordinary sync is never
+        # partial — only a switch is.
+        rows = self._rows_for(self.stats_a)
+        instance = self._make_loader(rows)
+        instance._sync_in_flight = True
+        with patch.object(instance.snapshot_store, "write",
+                          side_effect=RuntimeError("boom")):
+            items = self._run_sync(instance)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0][0], "scores_sync_failed")
+        with patch.object(loader, "messagebox"):
+            self._deliver(instance)
+        self.assertFalse(instance._sync_in_flight)
+        self.assertFalse(instance._switch_in_flight)
+        self.assertEqual(instance.status.get(), "Could not sync scores.")
 
     def test_unexpected_snapshot_error_still_delivers_a_failure(self):
         # The backstop: a snapshot write raising something other than
