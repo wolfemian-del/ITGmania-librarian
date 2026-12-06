@@ -113,10 +113,10 @@ def machine_stats_path(stats_file: Path) -> Path | None:
     file, so a player Stats.xml kept elsewhere simply has no machine
     file to read.
     """
-    for parent in Path(stats_file).parents:
-        if parent.name.casefold() == "save":
-            return parent / "MachineProfile" / "Stats.xml"
-    return None
+    save = _save_folder(stats_file)
+    if save is None:
+        return None
+    return save / "MachineProfile" / "Stats.xml"
 
 
 def machine_stats_index(stats_file: Path) -> dict[tuple, dict]:
@@ -140,6 +140,160 @@ def machine_stats_index(stats_file: Path) -> dict[tuple, dict]:
         # against for the player file, and it must not fail a load or
         # kill a sync whose player scores are fine.
         return {}
+
+
+def _save_folder(stats_file):
+    """The ancestor folder named "Save" above a stats file, or None.
+
+    The walk machine_stats_path does, shared by profile discovery
+    and the profile-path resolver (proposal 0027, D2): by folder name
+    (case-insensitive), not by a fixed number of levels, since the
+    profile folder may be LocalProfiles or LocalProfile.
+    """
+    for parent in Path(stats_file).parents:
+        if parent.name.casefold() == "save":
+            return parent
+    return None
+
+
+def _profile_display_name(profile_dir):
+    """The display name for a profile folder, from its Editable.ini.
+
+    Proposal 0027, D2: [Editable] DisplayName, falling back to the
+    folder name when absent or empty. Read with the settings store's
+    tolerant idiom (library_media.py _read_preferences): utf-8-sig, a
+    missing, unreadable, or badly encoded file means no name, never a
+    crash; values split on the first "=" with no interpolation, so a
+    "%" in a name is literal. Returns "" when there is no name.
+    """
+    try:
+        text = (Path(profile_dir) / "Editable.ini").read_text(
+            encoding="utf-8-sig")
+    except (OSError, UnicodeError):
+        return ""
+    in_editable = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith((";", "#", "//", "--")):
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_editable = stripped[1:-1] == "Editable"
+            continue
+        if not in_editable or "=" not in stripped:
+            continue
+        key, value = stripped.split("=", 1)
+        if key.strip() == "DisplayName":
+            return value.strip()
+    return ""
+
+
+def discover_profiles(stats_file):
+    """(folder, display name) pairs for the profiles beside a Stats.xml.
+
+    Proposal 0027, D2: walk up from the stats file to the ancestor
+    folder named "Save" (case-insensitive), then list
+    Save/LocalProfiles/*/Stats.xml, sorted by folder name. A profile
+    folder with no Stats.xml is skipped; no Save folder above the
+    file, or no LocalProfiles folder, returns an empty list. The
+    display name is read from each profile folder's Editable.ini
+    ([Editable] DisplayName), falling back to the folder name when
+    absent or empty; the path is rebuilt from the folder name, which
+    is the profile ID.
+    """
+    save = _save_folder(stats_file)
+    if save is None:
+        return []
+    local = save / "LocalProfiles"
+    if not local.is_dir():
+        return []
+    try:
+        entries = list(local.iterdir())
+    except OSError:
+        return []
+    profiles = []
+    for folder in sorted(entries, key=lambda entry: entry.name.casefold()):
+        if not folder.is_dir() or not (folder / "Stats.xml").is_file():
+            continue
+        profiles.append(
+            (folder.name, _profile_display_name(folder) or folder.name))
+    return profiles
+
+
+def profile_display_values(profiles):
+    """Shown values for (folder, display name) pairs, disambiguating shared names.
+
+    Proposal 0027, D2: a display name shared by two profiles shows the
+    folder name alongside ("Ian (Ian_Pad)"), so the selector can tell
+    them apart; a unique name shows as itself. Returns a list of
+    (shown value, folder) pairs in the same order.
+
+    The final labels are unique across the whole list: a generated
+    label can still collide with another profile's literal display
+    name (two profiles named "Sam" plus a profile literally named
+    "Sam (A)" would otherwise produce two "Sam (A)" choices, and the
+    selector's label-to-folder dict would map both to the same
+    profile). A later collision takes a numeric suffix ("Sam (A) (2)"),
+    so every shown value maps to exactly one folder.
+    """
+    counts = {}
+    for _folder, display in profiles:
+        counts[display] = counts.get(display, 0) + 1
+    first_pass = [(f"{display} ({folder})" if counts[display] > 1 else display,
+                   folder)
+                  for folder, display in profiles]
+    used = set()
+    unique = []
+    for shown, folder in first_pass:
+        label = shown
+        suffix = 2
+        while label in used:
+            label = f"{shown} ({suffix})"
+            suffix += 1
+        used.add(label)
+        unique.append((label, folder))
+    return unique
+
+
+def profile_stats_path(stats_file, folder):
+    """The Stats.xml path for a profile folder under the same Save tree.
+
+    Proposal 0027, D2: builds Save/LocalProfiles/<folder>/Stats.xml
+    from the stats file's Save ancestor (the same walk discovery
+    uses), so a chosen folder resolves under the loaded profile's
+    Save tree. None when no Save folder is above the file.
+    """
+    save = _save_folder(stats_file)
+    if save is None:
+        return None
+    return save / "LocalProfiles" / folder / "Stats.xml"
+
+
+def profile_display_for(stats_file):
+    """(folder, display name) for one Stats.xml path.
+
+    Proposal 0027, D2/Q4: the folder is the profile ID (its parent
+    folder's name, or the file's stem when it has no parent folder
+    name); the display name is read from the profile folder's
+    Editable.ini, falling back to the folder name. Used for the
+    selector's value when the loaded profile sits outside a Save tree
+    and is not among the discovered choices.
+    """
+    stats_file = Path(stats_file)
+    folder = stats_file.parent.name or stats_file.stem
+    return folder, _profile_display_name(stats_file.parent) or folder
+
+
+def rows_hold_player_scores(rows):
+    """Whether any loaded row carries a player score (proposal 0027, Q2).
+
+    "At least one player score" means some row has Best % not equal
+    to "": Best % is a number when a score exists and "" when it does
+    not, so a real 0.00% score is 0.0 and a truthiness test would miss
+    it. Plays / Last played do not count — they are written whenever
+    the entry exists even without a score. A row without a Best %
+    field counts as unscored.
+    """
+    return any(row.get("Best %") not in ("", None) for row in rows)
 
 
 def edit_fallback_index(scores: dict) -> dict[tuple, list[dict]]:
@@ -696,6 +850,7 @@ __all__ = [
     "PoolParseError",
     "any_scores_match",
     "cache_dir_candidates",
+    "discover_profiles",
     "first_existing_directory",
     "invalid_paths_note",
     "looks_like_song_tree",
@@ -705,5 +860,9 @@ __all__ = [
     "merge_scores",
     "parse_cache_file",
     "parse_cache_file_task",
+    "profile_display_for",
+    "profile_display_values",
+    "profile_stats_path",
+    "rows_hold_player_scores",
     "stats_index",
 ]

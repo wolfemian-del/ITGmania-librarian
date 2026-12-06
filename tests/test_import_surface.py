@@ -81,6 +81,7 @@ class ImportSurfaceTests(unittest.TestCase):
             "_normalized_source_path",
             "any_scores_match",
             "cache_dir_candidates",
+            "discover_profiles",
             "edit_fallback_index",
             "first_existing_directory",
             "invalid_paths_note",
@@ -90,6 +91,10 @@ class ImportSurfaceTests(unittest.TestCase):
             "merge_machine_scores",
             "merge_scores",
             "parse_cache_file",
+            "profile_display_for",
+            "profile_display_values",
+            "profile_stats_path",
+            "rows_hold_player_scores",
             "stats_index",
         ), module=library_sources)
 
