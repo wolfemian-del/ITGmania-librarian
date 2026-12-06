@@ -123,7 +123,11 @@ class LibraryLoader:
                             shell reports (the settings store stays in the
                             shell, so _report_discarded_settings stays app-side
                             and the loader calls it through this callback).
-      save_settings:        callable.
+      save_settings:        callable, saving the shell's settings;
+                            returns "" when the settings saved (or there
+                            was nothing to save), or the save error text
+                            when the write failed — the switch delivery
+                            appends a failure to its final message.
     The dialog it talks to:
       dialog:               the DataPathsDialog component, for open(),
                             set_note(), and maybe_show_first_run().
@@ -976,19 +980,19 @@ class LibraryLoader:
         """
         if getattr(self, "_scan_in_flight", False):
             self.status.set("A library load is in progress. "
-                            "Wait for it to finish, then sync scores.")
+                            "Wait for it to finish, then switch profiles.")
             return False
         if getattr(self, "_sync_in_flight", False):
             self.status.set("A scores sync is already in progress. "
-                            "Wait for it to finish, then sync again.")
+                            "Wait for it to finish, then switch profiles.")
             return False
         if not self.rows:
-            self.status.set("No library loaded. Load / refresh first, then sync scores.")
+            self.status.set("No library loaded. Load / refresh first, then switch profiles.")
             return False
         if not self._cache_matches_loaded():
             self.status.set(
                 "The selected data paths differ from the loaded library."
-                " Load / refresh first, then sync scores.")
+                " Load / refresh first, then switch profiles.")
             return False
         target = Path(target_stats)
         if not target.is_file():
@@ -1093,118 +1097,136 @@ class LibraryLoader:
             # reach the main thread, or the progress bar spins forever.
             _fail(f"Could not sync scores from Stats.xml.\n\n{exc}")
             return
-        # The two score guards (proposal 0027, Q2): each refuses only
-        # when the loaded rows currently hold at least one player score
-        # — some row has Best % not equal to "". A scoreless profile
-        # has nothing to lose, so an ordinary Sync on it proceeds and
-        # either finds scores or confirms empty. A switch skips both
-        # guards outright (enforce_score_guards=False): switching from
-        # a scored profile to a scoreless one has scores in the
-        # current rows, so the condition alone would refuse it.
-        rows_hold_scores = rows_hold_player_scores(rows)
-        if enforce_score_guards and rows_hold_scores:
-            if not any(_has_best(entry) for entry in scores.values()):
-                # A Stats.xml with no actual scores (a fresh profile, the
-                # wrong file, HighScoreLists with no HighScore entries, or
-                # HighScore entries with no PercentDP record, issue #331)
-                # would blank every score and report success. Refuse the
-                # sync instead, so nothing is changed.
-                _fail("The selected Stats.xml contains no scores.\n\n"
-                      "Check that you picked the right file — "
-                      "no scores were changed.")
-                return
-        # The Edit fallback index is built once for this sync and shared
-        # by the match check and the merge, so the fallback never rescans
-        # the scores dict per undescribed Edit row (issue #203). It sits
-        # between the two guards and stays outside the flag: the flag
-        # skips only the guards, not the index computation.
-        edit_index = edit_fallback_index(scores)
-        if enforce_score_guards and rows_hold_scores:
-            if not any_scores_match(rows, scores, edit_index):
-                # The Stats.xml has scores, but none for the songs in this
-                # library (for example a profile from another install).
-                # Merging it would blank every score and report success.
-                # Refuse the sync instead, so nothing is changed.
-                _fail("The selected Stats.xml has no scores "
-                      "for the songs in this library.\n\n"
-                      "Check that you picked the right file — "
-                      "no scores were changed.")
-                return
-        # The machine scores (issue #262) re-read alongside the player
-        # scores, so a new machine best shows up after a sync; a
-        # missing machine file reads as no machine scores, not a
-        # refusal — the sync is about the player file, and the machine
-        # merge blanks the machine fields the same way a player file
-        # with no scores for a chart blanks that chart's.
-        machine_scores = machine_stats_index(stats_file)
-        machine_edit_index = edit_fallback_index(machine_scores)
+        # The backstop (proposal 0027, D1): every step after the read
+        # must deliver a result, or the progress bar spins forever and
+        # the switch flags stay set. The steps above fail through
+        # _fail with their own messages; anything else — the machine
+        # scores read, the snapshot write raising something other than
+        # OSError/TypeError/ValueError — lands here instead.
+        merged = False
         try:
-            changed, changed_keys = merge_scores(rows, scores, edit_index,
-                                                 machine_scores, machine_edit_index)
-        except Exception as exc:
-            # A row with a non-text Course path / Type / Difficulty
-            # would otherwise end the thread silently; deliver the
-            # failure. (Chart and Score description are normalized in
-            # _score_for_row, so they cannot raise here.) For a switch
-            # the failure is partial: the merge rewrites the rows in
-            # place, so some rows may already hold the new profile's
-            # scores (proposal 0027, Q7).
-            _fail(f"Could not sync scores from Stats.xml.\n\n{exc}",
-                  partial=is_switch)
-            return
-        # The generation check and the snapshot write happen under one lock,
-        # exactly like the scan worker's: without it, a sync that passed the
-        # check could still be writing after a newer scan had written its
-        # own snapshot, leaving the older data on disk.
-        cache_error = ""
-        manifest_error = ""
-        refreshed_at = ""
-        with self._snapshot_lock:
-            if self._load_is_stale(generation):
-                # A Load superseded this sync: the sync is over, but the
-                # flag is only cleared where a sync result is delivered,
-                # so queue the delivery and let the stale branch of
-                # _scores_synced clear it. Returning silently here used
-                # to leave _sync_in_flight set, so every later sync was
-                # refused until the app restarted (issue #279). The merge
-                # already rewrote the rows in place, and the stale branch
-                # refreshes the table from the current rows, so the
-                # payload is ignored there; no snapshot is written.
-                _succeed(changed, changed_keys, "", "", "")
-                return
+            # The two score guards (proposal 0027, Q2): each refuses only
+            # when the loaded rows currently hold at least one player score
+            # — some row has Best % not equal to "". A scoreless profile
+            # has nothing to lose, so an ordinary Sync on it proceeds and
+            # either finds scores or confirms empty. A switch skips both
+            # guards outright (enforce_score_guards=False): switching from
+            # a scored profile to a scoreless one has scores in the
+            # current rows, so the condition alone would refuse it.
+            rows_hold_scores = rows_hold_player_scores(rows)
+            if enforce_score_guards and rows_hold_scores:
+                if not any(_has_best(entry) for entry in scores.values()):
+                    # A Stats.xml with no actual scores (a fresh profile, the
+                    # wrong file, HighScoreLists with no HighScore entries, or
+                    # HighScore entries with no PercentDP record, issue #331)
+                    # would blank every score and report success. Refuse the
+                    # sync instead, so nothing is changed.
+                    _fail("The selected Stats.xml contains no scores.\n\n"
+                          "Check that you picked the right file — "
+                          "no scores were changed.")
+                    return
+            # The Edit fallback index is built once for this sync and shared
+            # by the match check and the merge, so the fallback never rescans
+            # the scores dict per undescribed Edit row (issue #203). It sits
+            # between the two guards and stays outside the flag: the flag
+            # skips only the guards, not the index computation.
+            edit_index = edit_fallback_index(scores)
+            if enforce_score_guards and rows_hold_scores:
+                if not any_scores_match(rows, scores, edit_index):
+                    # The Stats.xml has scores, but none for the songs in this
+                    # library (for example a profile from another install).
+                    # Merging it would blank every score and report success.
+                    # Refuse the sync instead, so nothing is changed.
+                    _fail("The selected Stats.xml has no scores "
+                          "for the songs in this library.\n\n"
+                          "Check that you picked the right file — "
+                          "no scores were changed.")
+                    return
+            # The machine scores (issue #262) re-read alongside the player
+            # scores, so a new machine best shows up after a sync; a
+            # missing machine file reads as no machine scores, not a
+            # refusal — the sync is about the player file, and the machine
+            # merge blanks the machine fields the same way a player file
+            # with no scores for a chart blanks that chart's.
+            machine_scores = machine_stats_index(stats_file)
+            machine_edit_index = edit_fallback_index(machine_scores)
             try:
-                current_mtime = Path(stats_file).stat().st_mtime
-            except OSError:
-                current_mtime = None
-            if current_mtime != stats_mtime:
-                # Stats.xml changed between the read and the snapshot
-                # write: the merged scores are stale. Do not persist them;
-                # the snapshot's stamp stays put, so the startup hint fires
-                # and the user re-syncs for the latest scores.
-                cache_error = ("Stats.xml changed during the sync. "
-                               "Sync again for current scores.")
-            else:
+                changed, changed_keys = merge_scores(rows, scores, edit_index,
+                                                     machine_scores, machine_edit_index)
+            except Exception as exc:
+                # A row with a non-text Course path / Type / Difficulty
+                # would otherwise end the thread silently; deliver the
+                # failure. (Chart and Score description are normalized in
+                # _score_for_row, so they cannot raise here.) For a switch
+                # the failure is partial: the merge rewrites the rows in
+                # place, so some rows may already hold the new profile's
+                # scores (proposal 0027, Q7).
+                _fail(f"Could not sync scores from Stats.xml.\n\n{exc}",
+                      partial=is_switch)
+                return
+            # From here the rows already hold the new profile's scores:
+            # an unexpected failure below is the partial state for a
+            # switch, not a clean refusal.
+            merged = True
+            # The generation check and the snapshot write happen under one lock,
+            # exactly like the scan worker's: without it, a sync that passed the
+            # check could still be writing after a newer scan had written its
+            # own snapshot, leaving the older data on disk.
+            cache_error = ""
+            manifest_error = ""
+            refreshed_at = ""
+            with self._snapshot_lock:
+                if self._load_is_stale(generation):
+                    # A Load superseded this sync: the sync is over, but the
+                    # flag is only cleared where a sync result is delivered,
+                    # so queue the delivery and let the stale branch of
+                    # _scores_synced clear it. Returning silently here used
+                    # to leave _sync_in_flight set, so every later sync was
+                    # refused until the app restarted (issue #279). The merge
+                    # already rewrote the rows in place, and the stale branch
+                    # refreshes the table from the current rows, so the
+                    # payload is ignored there; no snapshot is written.
+                    _succeed(changed, changed_keys, "", "", "")
+                    return
                 try:
-                    refreshed_at = self.snapshot_store.write(
-                        cache, stats_file, rows,
-                        getattr(self, "_snapshot_files", 0),
-                        getattr(self, "_snapshot_skipped_files", 0),
-                        getattr(self, "_snapshot_files_without_charts", 0),
-                        getattr(self, "_snapshot_nested_song_tree", False),
-                        getattr(self, "_snapshot_skipped_blocks", 0))
-                except (OSError, TypeError, ValueError) as exc:
-                    refreshed_at = ""
-                    cache_error = str(exc)
+                    current_mtime = Path(stats_file).stat().st_mtime
+                except OSError:
+                    current_mtime = None
+                if current_mtime != stats_mtime:
+                    # Stats.xml changed between the read and the snapshot
+                    # write: the merged scores are stale. Do not persist them;
+                    # the snapshot's stamp stays put, so the startup hint fires
+                    # and the user re-syncs for the latest scores.
+                    cache_error = ("Stats.xml changed during the sync. "
+                                   "Sync again for current scores.")
                 else:
-                    # A switch rewrites the manifest's stats fields
-                    # alongside the snapshot (proposal 0027, D1): only
-                    # when the snapshot write succeeded, so the two
-                    # stay consistent on the same profile.
-                    if is_switch and old_stats_file is not None:
-                        manifest_error = self._rewrite_manifest_for_switch(
-                            cache, stats_file, old_stats_file, stats_stat)
-        _succeed(changed, changed_keys, refreshed_at, cache_error,
-                 manifest_error)
+                    try:
+                        refreshed_at = self.snapshot_store.write(
+                            cache, stats_file, rows,
+                            getattr(self, "_snapshot_files", 0),
+                            getattr(self, "_snapshot_skipped_files", 0),
+                            getattr(self, "_snapshot_files_without_charts", 0),
+                            getattr(self, "_snapshot_nested_song_tree", False),
+                            getattr(self, "_snapshot_skipped_blocks", 0))
+                    except (OSError, TypeError, ValueError) as exc:
+                        refreshed_at = ""
+                        cache_error = str(exc)
+                    else:
+                        # A switch rewrites the manifest's stats fields
+                        # alongside the snapshot (proposal 0027, D1): only
+                        # when the snapshot write succeeded, so the two
+                        # stay consistent on the same profile.
+                        if is_switch and old_stats_file is not None:
+                            manifest_error = self._rewrite_manifest_for_switch(
+                                cache, stats_file, old_stats_file, stats_stat)
+            _succeed(changed, changed_keys, refreshed_at, cache_error,
+                     manifest_error)
+        except Exception as exc:
+            # A failure after the merge means the rows already hold the
+            # new profile's scores, so for a switch this is the partial
+            # (incomplete) state, not a clean refusal.
+            _fail(f"Could not sync scores from Stats.xml.\n\n{exc}",
+                  partial=is_switch and merged)
 
     def _rewrite_manifest_for_switch(self, cache, new_stats_file,
                                      old_stats_file, new_stats_stat):
@@ -1311,7 +1333,9 @@ class LibraryLoader:
         trace, which would report "different data paths" if the loaded
         paths still said the old profile — then _save_settings, then
         the selector (through on_switch_succeeded), then the Load
-        button, and the status line last. A switch always rebuilds
+        button, and the status line last. A failed settings save is
+        appended to the final message, since the status _save_settings
+        sets would otherwise be overwritten by it. A switch always rebuilds
         every tuple (changed_keys=None), since a favorite-only change
         is not in the set the merge reports.
         """
@@ -1340,7 +1364,7 @@ class LibraryLoader:
             self.loaded_source_paths = source_paths
         if stats_file is not None:
             self.stats_var.set(stats_file)
-        self.save_settings()
+        settings_error = self.save_settings()
         callback = getattr(self, "on_switch_succeeded", None)
         if callback is not None:
             callback(stats_file)
@@ -1367,6 +1391,17 @@ class LibraryLoader:
             # Load re-parses.
             message += (" Switched, but the next Load / refresh will "
                         "re-read the whole cache.")
+        if isinstance(settings_error, str) and settings_error:
+            # A failed settings save (case (c)): the snapshot records
+            # the new profile while settings.json still points at the
+            # old one, so the next start would discard the snapshot
+            # and restore the previous profile. The error must stay
+            # visible in the final message — the status _save_settings
+            # set is overwritten by it below. Only a real error string
+            # trips this branch: a bare-Mock test double returns a
+            # Mock, not a string.
+            message += (f" Could not save settings: {settings_error}. "
+                        "The next start will restore the previous profile.")
         self.on_library_changed(rows, preserve_selection=True,
                                 changed_keys=None)
         self.status.set(message + ".")

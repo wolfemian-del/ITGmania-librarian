@@ -3174,7 +3174,7 @@ class SwitchGateTests(_SwitchFixture, unittest.TestCase):
         self.assertEqual(
             instance.status.get(),
             "The selected data paths differ from the loaded library."
-            " Load / refresh first, then sync scores.")
+            " Load / refresh first, then switch profiles.")
 
     def test_switch_during_a_scan_or_a_sync_is_refused(self):
         rows = self._rows_for(self.stats_a)
@@ -3196,7 +3196,7 @@ class SwitchGateTests(_SwitchFixture, unittest.TestCase):
         mock_thread.assert_not_called()
         self.assertEqual(
             instance.status.get(),
-            "No library loaded. Load / refresh first, then sync scores.")
+            "No library loaded. Load / refresh first, then switch profiles.")
 
     def test_switch_to_a_deleted_target_opens_the_dialog(self):
         rows = self._rows_for(self.stats_a)
@@ -4005,3 +4005,36 @@ class SwitchRollbackTests(_SwitchFixture, unittest.TestCase):
             started = instance.switch_scores(self.stats_b)
         self.assertTrue(started)
         mock_thread.assert_called_once()
+
+    def test_unexpected_snapshot_error_still_delivers_a_failure(self):
+        # The backstop: a snapshot write raising something other than
+        # OSError/TypeError/ValueError must still deliver a failure —
+        # otherwise the switch flags stay set, the Load button stays
+        # disabled, and Load stays refused until restart (Claude's
+        # review of PR #358). The merge already ran, so the rows hold
+        # the new profile's scores: the failure is the partial
+        # (incomplete) state.
+        rows = self._rows_for(self.stats_a)
+        instance = self._make_loader(rows)
+        # The real entry point sets both flags before the thread
+        # starts; the synchronous run sets the switch flag the same
+        # way, so set the sync flag here too.
+        instance._sync_in_flight = True
+        with patch.object(instance.snapshot_store, "write",
+                          side_effect=RuntimeError("boom")):
+            items = self._run_switch(instance)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0][0], "switch_failed")
+        _kind, _args, kwargs = items[0]
+        self.assertTrue(kwargs["partial"])
+        self.assertEqual(kwargs["target"], str(self.stats_b))
+        with patch.object(loader, "messagebox"):
+            self._deliver(instance)
+        self.assertFalse(instance._switch_in_flight)
+        self.assertFalse(instance._sync_in_flight)
+        instance.load_button.configure.assert_any_call(state="normal")
+        instance.on_switch_failed.assert_called_once_with(str(self.stats_b))
+        self.assertEqual(
+            instance.status.get(),
+            "Profile switch incomplete — scores may be mixed. "
+            "Load / refresh to repair.")

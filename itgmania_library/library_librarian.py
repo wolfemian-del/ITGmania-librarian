@@ -973,8 +973,16 @@ class LibraryApp:
         return self.install_songs_var.get()
 
     def _save_settings(self, _event=None):
+        """Save the settings file; return "" or the save error text.
+
+        Returns "" when the settings saved (or there was nothing to
+        save), or the error text when the write failed — the switch
+        delivery appends a failure to its final message, since the
+        status set here would otherwise be overwritten by it. Other
+        callers read the failure from the status line, as before.
+        """
         if self._table is None:
-            return
+            return ""
         # The column order, widths, and sort keys come from the table's
         # layout_state(): the table owns that state (sort_by and
         # reset_column_layout rebind it), and the widths are read back
@@ -1027,6 +1035,8 @@ class LibraryApp:
             self._settings_store.save(settings)
         except OSError as exc:
             self.status.set(f"Could not save settings: {exc}")
+            return str(exc)
+        return ""
 
     def _selected_rows_for_course(self):
         """The chart rows currently selected in the main table (for the course builder)."""

@@ -22,6 +22,7 @@ from itgmania_library.library_fonts import FontLoadResult
 from itgmania_library import library_media
 from itgmania_library import library_packs
 from itgmania_library import library_packs as packs
+from itgmania_library import library_sources as sources
 from itgmania_library import library_stores as stores
 from itgmania_library import library_table
 from itgmania_library import library_librarian as app
@@ -5676,6 +5677,32 @@ class LiveProfileSelectorTests(unittest.TestCase):
             saved = json.loads(self.settings_path.read_text(encoding="utf-8"))
             self.assertEqual(saved["stats_file"], str(self.stats_b))
 
+    def test_a_failed_settings_save_stays_visible_after_a_switch(self):
+        # The real failing settings callback (not the mocked one the
+        # loader tests use): the settings store cannot write, so the
+        # switch completes but settings.json still points at the old
+        # profile — the next start would discard the new snapshot.
+        # The final status must still carry the settings error, since
+        # the delivery's success message would otherwise overwrite it.
+        root = self.make_root()
+        with tempfile.TemporaryDirectory() as directory:
+            application = self.make_app(root, directory)
+            self.load_library(root, application)
+            with patch.object(application._settings_store, "save",
+                              side_effect=OSError("disk full")):
+                application.profile_var.set("Bob")
+                application._profile_combo.event_generate("<<ComboboxSelected>>")
+                self.pump_until(
+                    root, lambda: "Could not save settings" in application.status.get())
+            self.assertEqual(application.profile_var.get(), "Bob")
+            self.assertEqual(application.stats_var.get(), str(self.stats_b))
+            self.assertEqual(application._loader.rows[0]["Best %"], 97.5)
+            self.assertIn("Scores synced", application.status.get())
+            self.assertIn("Could not save settings: disk full",
+                          application.status.get())
+            self.assertIn("The next start will restore the previous profile.",
+                          application.status.get())
+
     def test_mouse_wheel_over_the_selector_does_not_start_a_switch(self):
         root = self.make_root()
         with tempfile.TemporaryDirectory() as directory:
@@ -5721,6 +5748,35 @@ class LiveProfileSelectorTests(unittest.TestCase):
             self.assertEqual(application.profile_var.get(), "Alice (Alice)")
             self.assertEqual(list(application._profile_combo.cget("values")),
                              ["Alice (Alice)", "Alice (Alicia)", "Bob"])
+
+    def test_data_paths_at_a_second_save_tree_leaves_the_selector_on_the_loaded_profile(self):
+        # §6's A-loaded/B-browsed case: A is loaded under Save tree A,
+        # Data paths are pointed at a Stats.xml under a second Save
+        # tree B without Load, and the selector still lists only A's
+        # profiles — discovering from the browsed path would list B's
+        # instead. This lives here, not in test_library_sources.py:
+        # pure sources cannot see loaded_source_paths, so only a live
+        # selector can pin the anchor.
+        root = self.make_root()
+        with tempfile.TemporaryDirectory() as directory:
+            application = self.make_app(root, directory)
+            self.load_library(root, application)
+            # A second install's Save tree, with its own profile.
+            other_save = Path(directory) / "OtherInstall" / "Save"
+            zed = other_save / "LocalProfiles" / "Zed"
+            zed.mkdir(parents=True)
+            (zed / "Stats.xml").write_text(self.STATS_B, encoding="utf-8")
+            (zed / "Editable.ini").write_text(
+                "[Editable]\nDisplayName=Zed\n", encoding="utf-8")
+            application.stats_var.set(str(zed / "Stats.xml"))
+            application._refresh_profile_selector()
+            self.assertEqual(application.profile_var.get(), "Alice (Alice)")
+            self.assertEqual(list(application._profile_combo.cget("values")),
+                             ["Alice (Alice)", "Alice (Alicia)", "Bob"])
+            # Resolving a chosen folder still builds under A's Save.
+            self.assertEqual(
+                sources.profile_stats_path(application._profile_anchor(), "Bob"),
+                self.stats_b)
 
     def test_selector_follows_the_loaded_profile_after_an_ordinary_load(self):
         root = self.make_root()

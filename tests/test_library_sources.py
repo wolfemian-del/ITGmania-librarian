@@ -2196,6 +2196,22 @@ class ProfileDiscoveryTests(unittest.TestCase):
             [("Ian (Ian_Pad)", "Ian_Pad"), ("Ian (Ian_Pad_2)", "Ian_Pad_2"),
              ("Amy", "Amy")])
 
+    def test_a_generated_label_clashing_with_a_literal_name_stays_unique(self):
+        # Two profiles named "Sam" plus a profile literally named
+        # "Sam (A)": the first pass generates "Sam (A)" for the first
+        # Sam, which is also the third profile's literal name. The
+        # final labels must still be distinct, and the label-to-folder
+        # dict the selector builds from them must map each label to
+        # its own profile — picking the first Sam must not switch to
+        # the profile literally named "Sam (A)".
+        pairs = data.profile_display_values(
+            [("A", "Sam"), ("B", "Sam"), ("C", "Sam (A)")])
+        shown = [label for label, _folder in pairs]
+        self.assertEqual(len(set(shown)), 3)
+        self.assertEqual(dict(pairs),
+                         {"Sam (A)": "A", "Sam (B)": "B",
+                          "Sam (A) (2)": "C"})
+
     def test_no_save_folder_above_the_file_returns_an_empty_list(self):
         self.assertEqual(
             data.discover_profiles(Path("/tmp/Stats.xml")), [])

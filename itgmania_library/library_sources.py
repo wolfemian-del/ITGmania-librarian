@@ -226,13 +226,32 @@ def profile_display_values(profiles):
     folder name alongside ("Ian (Ian_Pad)"), so the selector can tell
     them apart; a unique name shows as itself. Returns a list of
     (shown value, folder) pairs in the same order.
+
+    The final labels are unique across the whole list: a generated
+    label can still collide with another profile's literal display
+    name (two profiles named "Sam" plus a profile literally named
+    "Sam (A)" would otherwise produce two "Sam (A)" choices, and the
+    selector's label-to-folder dict would map both to the same
+    profile). A later collision takes a numeric suffix ("Sam (A) (2)"),
+    so every shown value maps to exactly one folder.
     """
     counts = {}
     for _folder, display in profiles:
         counts[display] = counts.get(display, 0) + 1
-    return [(f"{display} ({folder})" if counts[display] > 1 else display,
-             folder)
-            for folder, display in profiles]
+    first_pass = [(f"{display} ({folder})" if counts[display] > 1 else display,
+                   folder)
+                  for folder, display in profiles]
+    used = set()
+    unique = []
+    for shown, folder in first_pass:
+        label = shown
+        suffix = 2
+        while label in used:
+            label = f"{shown} ({suffix})"
+            suffix += 1
+        used.add(label)
+        unique.append((label, folder))
+    return unique
 
 
 def profile_stats_path(stats_file, folder):
