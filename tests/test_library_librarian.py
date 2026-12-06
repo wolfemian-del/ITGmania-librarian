@@ -5485,3 +5485,284 @@ class LiveSongPageDirectTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LiveProfileSelectorTests(unittest.TestCase):
+    """The profile selector, live (proposal 0027, D3 and §6): a real
+    window, a real two-profile library, real loads and switches."""
+
+    STATS_A = (
+        "<Stats><SongScores><Song Dir='Songs/Pack/Song'>"
+        "<Steps StepsType='dance-single' Difficulty='Hard'>"
+        "<HighScoreList><NumTimesPlayed>7</NumTimesPlayed><LastPlayed>2026-02-01</LastPlayed>"
+        "<HighScore><PercentDP>0.95</PercentDP><Score>900000</Score>"
+        "<Grade>Tier01</Grade></HighScore>"
+        "</HighScoreList></Steps>"
+        "</Song></SongScores></Stats>")
+    STATS_B = (
+        "<Stats><SongScores><Song Dir='Songs/Pack/Song'>"
+        "<Steps StepsType='dance-single' Difficulty='Hard'>"
+        "<HighScoreList><NumTimesPlayed>8</NumTimesPlayed><LastPlayed>2026-02-02</LastPlayed>"
+        "<HighScore><PercentDP>0.975</PercentDP><Score>975000</Score>"
+        "<Grade>Tier02</Grade></HighScore>"
+        "</HighScoreList></Steps>"
+        "</Song></SongScores></Stats>")
+
+    def make_root(self):
+        if app.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError:
+            self.skipTest("No display available for Tk")
+        self.addCleanup(root.destroy)
+        return root
+
+    def make_library(self, directory):
+        """A Cache with one song and three profiles under one Save tree:
+        Alice and Alicia share a DisplayName (so the selector must
+        disambiguate), Bob is the switch target."""
+        root = Path(directory)
+        save = root / "Save"
+        self.profile_a = save / "LocalProfiles" / "Alice"
+        self.profile_b = save / "LocalProfiles" / "Bob"
+        self.profile_c = save / "LocalProfiles" / "Alicia"
+        for profile in (self.profile_a, self.profile_b, self.profile_c):
+            profile.mkdir(parents=True)
+        self.stats_a = self.profile_a / "Stats.xml"
+        self.stats_b = self.profile_b / "Stats.xml"
+        self.stats_c = self.profile_c / "Stats.xml"
+        self.stats_a.write_text(self.STATS_A, encoding="utf-8")
+        self.stats_b.write_text(self.STATS_B, encoding="utf-8")
+        self.stats_c.write_text(self.STATS_A, encoding="utf-8")
+        (self.profile_a / "Editable.ini").write_text(
+            "[Editable]\nDisplayName=Alice\n", encoding="utf-8")
+        (self.profile_b / "Editable.ini").write_text(
+            "[Editable]\nDisplayName=Bob\n", encoding="utf-8")
+        (self.profile_c / "Editable.ini").write_text(
+            "[Editable]\nDisplayName=Alice\n", encoding="utf-8")
+        (self.profile_a / "favorites.txt").write_text("Pack/Song\n", encoding="utf-8")
+        (self.profile_b / "favorites.txt").write_text("Pack/Song\n", encoding="utf-8")
+        self.cache_dir = root / "Cache"
+        self.cache_dir.mkdir()
+        (self.cache_dir / "song.cache").write_text(
+            "#TITLE:Song;\n"
+            "#SONGFILENAME:Songs/Pack/Song/audio.ogg;\n"
+            "#NOTEDATA:;\n"
+            "#STEPSTYPE:dance-single;\n"
+            "#DIFFICULTY:Hard;\n"
+            "#METER:10;\n",
+            encoding="utf-8")
+        return self.cache_dir, self.stats_a
+
+    def make_app(self, root, directory, stats_file=None):
+        cache_dir, default_stats = self.make_library(directory)
+        settings_path = Path(directory) / "settings.json"
+        settings_path.write_text(json.dumps({
+            "cache_dir": str(cache_dir),
+            "stats_file": str(stats_file or default_stats)}), encoding="utf-8")
+        patcher = patch.object(
+            app.LibraryApp, "_settings_file_path", staticmethod(lambda: settings_path))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.settings_path = settings_path
+        return app.LibraryApp(root)
+
+    def pump_until(self, root, predicate, timeout=10):
+        deadline = time.monotonic() + timeout
+        while not predicate() and time.monotonic() < deadline:
+            root.update()
+            time.sleep(0.02)
+        self.assertTrue(predicate(), "timed out waiting for the app to settle")
+
+    def load_library(self, root, application):
+        application.load_data()
+        self.pump_until(
+            root, lambda: len(application._table.tree.get_children()) >= 1)
+
+    def test_selector_is_in_the_top_row_not_the_filter_bar(self):
+        root = self.make_root()
+        with tempfile.TemporaryDirectory() as directory:
+            application = self.make_app(root, directory)
+            combo = application._profile_combo
+            # Not one of the filter dropdowns, and not in their frame.
+            self.assertIsNot(combo, application.pack_filter)
+            self.assertIsNot(combo, application.type_filter)
+            self.assertIsNot(combo, application.diff_filter)
+            self.assertNotEqual(combo.master, application.pack_filter.master)
+            # Pack order in the top row: title, then the selector, then
+            # the status label.
+            kids = list(combo.master.winfo_children())
+            title = next(kid for kid in kids
+                         if kid.winfo_class() == "Label"
+                         and kid.cget("text") == app.APP_NAME)
+            status = next(kid for kid in kids
+                          if kid.winfo_class() == "Label"
+                          and str(kid.cget("textvariable")) == str(application.status))
+            self.assertLess(kids.index(title), kids.index(combo))
+            self.assertLess(kids.index(combo), kids.index(status))
+
+    def test_selector_shows_the_loaded_profile_after_a_load(self):
+        root = self.make_root()
+        with tempfile.TemporaryDirectory() as directory:
+            application = self.make_app(root, directory)
+            self.load_library(root, application)
+            # Alicia shares Alice's DisplayName, so the selector
+            # disambiguates the two by folder.
+            self.assertEqual(list(application._profile_combo.cget("values")),
+                             ["Alice (Alice)", "Alice (Alicia)", "Bob"])
+            self.assertEqual(application.profile_var.get(), "Alice (Alice)")
+            self.assertEqual(application._loader.rows[0]["Best %"], 95.0)
+
+    def test_set_choices_does_not_reset_the_selector_on_a_load(self):
+        root = self.make_root()
+        with tempfile.TemporaryDirectory() as directory:
+            application = self.make_app(root, directory)
+            self.load_library(root, application)
+            self.assertEqual(application.profile_var.get(), "Alice (Alice)")
+            # A second load (fresh rows, fresh choices) still shows Alice.
+            application.load_data()
+            self.pump_until(
+                root, lambda: "Snapshot refreshed" in application.status.get())
+            self.assertEqual(application.profile_var.get(), "Alice (Alice)")
+
+    def test_open_time_refresh_shows_a_profile_created_after_startup(self):
+        root = self.make_root()
+        with tempfile.TemporaryDirectory() as directory:
+            application = self.make_app(root, directory)
+            self.load_library(root, application)
+            dave = Path(directory) / "Save" / "LocalProfiles" / "Dave"
+            dave.mkdir(parents=True)
+            (dave / "Stats.xml").write_text(self.STATS_B, encoding="utf-8")
+            (dave / "Editable.ini").write_text(
+                "[Editable]\nDisplayName=Dave\n", encoding="utf-8")
+            # The postcommand runs when the dropdown opens: invoke it
+            # the way Tk does, through its registered command.
+            postcommand = application._profile_combo.cget("postcommand")
+            self.assertTrue(postcommand)
+            root.tk.call(postcommand)
+            self.assertIn("Dave", application._profile_combo.cget("values"))
+            # ...and the active selection is preserved, not reset.
+            self.assertEqual(application.profile_var.get(), "Alice (Alice)")
+
+    def test_outside_save_case_keeps_the_current_stats_file_displayed(self):
+        root = self.make_root()
+        with tempfile.TemporaryDirectory() as directory:
+            outside = Path(directory) / "Elsewhere" / "Stats.xml"
+            outside.parent.mkdir()
+            outside.write_text(self.STATS_A, encoding="utf-8")
+            application = self.make_app(root, directory, stats_file=outside)
+            self.load_library(root, application)
+            # The stats file sits outside Save: its own display (the
+            # parent folder's name) is shown, though it is not a choice,
+            # and discovery manufactures no selectable path for it.
+            self.assertEqual(application.profile_var.get(), "Elsewhere")
+            self.assertEqual(list(application._profile_combo.cget("values")), [])
+            self.assertNotIn(
+                "Elsewhere", application._profile_combo.cget("values"))
+
+    def test_selecting_a_profile_starts_a_switch_not_a_settings_save(self):
+        root = self.make_root()
+        with tempfile.TemporaryDirectory() as directory:
+            application = self.make_app(root, directory)
+            self.load_library(root, application)
+            application.profile_var.set("Bob")
+            application._profile_combo.event_generate("<<ComboboxSelected>>")
+            self.pump_until(
+                root, lambda: application.stats_var.get() == str(self.stats_b))
+            self.assertEqual(application._loader.rows[0]["Best %"], 97.5)
+            self.assertEqual(application.profile_var.get(), "Bob")
+            self.assertIn("Scores synced", application.status.get())
+            saved = json.loads(self.settings_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["stats_file"], str(self.stats_b))
+
+    def test_mouse_wheel_over_the_selector_does_not_start_a_switch(self):
+        root = self.make_root()
+        with tempfile.TemporaryDirectory() as directory:
+            application = self.make_app(root, directory)
+            self.load_library(root, application)
+            application._profile_combo.focus_set()
+            root.update()
+            for delta in (120, -120):
+                application._profile_combo.event_generate(
+                    "<MouseWheel>", delta=delta)
+                root.update()
+            self.assertEqual(application.profile_var.get(), "Alice (Alice)")
+            self.assertEqual(application.stats_var.get(), str(self.stats_a))
+            self.assertFalse(application._loader._switch_in_flight)
+            self.assertNotIn("Scores synced", application.status.get())
+
+    def test_reselecting_the_loaded_profile_is_a_no_op(self):
+        root = self.make_root()
+        with tempfile.TemporaryDirectory() as directory:
+            application = self.make_app(root, directory)
+            self.load_library(root, application)
+            status_before = application.status.get()
+            application.profile_var.set("Alice (Alice)")
+            application._profile_combo.event_generate("<<ComboboxSelected>>")
+            root.update()
+            time.sleep(0.2)
+            root.update()
+            self.assertEqual(application.stats_var.get(), str(self.stats_a))
+            self.assertFalse(application._loader._switch_in_flight)
+            self.assertEqual(application.status.get(), status_before)
+            self.assertEqual(application.profile_var.get(), "Alice (Alice)")
+
+    def test_data_paths_edited_without_load_leaves_the_selector_on_the_loaded_profile(self):
+        root = self.make_root()
+        with tempfile.TemporaryDirectory() as directory:
+            application = self.make_app(root, directory)
+            self.load_library(root, application)
+            # The Data paths dialog changed the selected file, but no
+            # Load followed: the selector is anchored to the loaded
+            # profile, not the selected path.
+            application.stats_var.set(str(self.stats_b))
+            application._refresh_profile_selector()
+            self.assertEqual(application.profile_var.get(), "Alice (Alice)")
+            self.assertEqual(list(application._profile_combo.cget("values")),
+                             ["Alice (Alice)", "Alice (Alicia)", "Bob"])
+
+    def test_selector_follows_the_loaded_profile_after_an_ordinary_load(self):
+        root = self.make_root()
+        with tempfile.TemporaryDirectory() as directory:
+            application = self.make_app(root, directory)
+            self.load_library(root, application)
+            application.stats_var.set(str(self.stats_b))
+            application.load_data()
+            self.pump_until(
+                root, lambda: application.profile_var.get() == "Bob")
+            self.assertEqual(application._loader.rows[0]["Best %"], 97.5)
+
+    def test_worker_failure_reverts_the_selector_to_the_loaded_profile(self):
+        root = self.make_root()
+        with tempfile.TemporaryDirectory() as directory:
+            application = self.make_app(root, directory)
+            self.load_library(root, application)
+            # Bob's file is malformed: the switch fails in the worker,
+            # and the delivery reverts the selector to the loaded profile.
+            self.stats_b.write_text("<Stats><SongScores>", encoding="utf-8")
+            with patch("itgmania_library.library_loader.messagebox"):
+                application.profile_var.set("Bob")
+                application._profile_combo.event_generate("<<ComboboxSelected>>")
+                self.pump_until(
+                    root, lambda: "Could not sync scores." in application.status.get())
+            self.assertEqual(application.profile_var.get(), "Alice (Alice)")
+            self.assertEqual(application.stats_var.get(), str(self.stats_a))
+            self.assertEqual(application._loader.rows[0]["Best %"], 95.0)
+
+    def test_deleted_target_opens_the_dialog_and_the_selector_is_unchanged(self):
+        root = self.make_root()
+        with tempfile.TemporaryDirectory() as directory:
+            application = self.make_app(root, directory)
+            self.load_library(root, application)
+            self.stats_b.unlink()
+            with patch.object(application._data_paths_dialog, "open") as mock_open:
+                application.profile_var.set("Bob")
+                application._profile_combo.event_generate("<<ComboboxSelected>>")
+                root.update()
+            mock_open.assert_called_once()
+            self.assertEqual(application.profile_var.get(), "Alice (Alice)")
+            self.assertEqual(application.stats_var.get(), str(self.stats_a))
+            self.assertFalse(application._loader._switch_in_flight)
+            saved = json.loads(self.settings_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["stats_file"], str(self.stats_a))

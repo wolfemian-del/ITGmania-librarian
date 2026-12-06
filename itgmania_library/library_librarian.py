@@ -87,7 +87,15 @@ from itgmania_library.library_geometry import (
 )
 from itgmania_library.library_fonts import load_fonts
 from itgmania_library.window_placement import WindowPlacement
-from itgmania_library.library_sources import cache_dir_candidates, first_existing_directory
+from itgmania_library.library_sources import (
+    _normalized_source_path,
+    cache_dir_candidates,
+    discover_profiles,
+    first_existing_directory,
+    profile_display_for,
+    profile_display_values,
+    profile_stats_path,
+)
 from itgmania_library.library_stores import (
     LIBRARY_CACHE_SCHEMA_VERSION,
     ManifestStore,
@@ -418,6 +426,13 @@ class LibraryApp:
         self.diff_filter = None
         self.dist_button = None
         self.content_frame = None
+        # The profile selector (proposal 0027, D3), built in _build:
+        # its variable, the dropdown, and the shown-value ↔ folder maps
+        # rebuilt on each refresh.
+        self.profile_var = None
+        self._profile_combo = None
+        self._profile_folder_by_shown = {}
+        self._profile_shown_by_folder = {}
         self.table_frame = None
         # The pack/series tree's frame, built in _build beside the table frame.
         self.tree_frame = None
@@ -494,6 +509,8 @@ class LibraryApp:
             set_sync_menu_state=self._set_sync_menu_state,
             on_library_changed=self._on_library_changed,
             on_nothing_loaded=self._on_nothing_loaded,
+            on_switch_succeeded=self._on_switch_succeeded,
+            on_switch_failed=self._on_switch_failed,
             report_discarded_settings=self._report_discarded_settings,
             save_settings=self._save_settings,
             dialog=self._data_paths_dialog,
@@ -559,6 +576,26 @@ class LibraryApp:
         top.pack(fill="x")
         tk.Label(top, text=APP_NAME, fg=theme.TEXT_TITLE, bg=theme.BG_WINDOW,
                  font=theme.FONT_APP_TITLE).pack(side="left")
+        # The profile selector (proposal 0027, D3): a readonly dropdown
+        # in the top row between the title and the status messages, so
+        # picking a profile switches the scores without a Load.
+        tk.Label(top, text="Profile", fg=theme.TEXT_MUTED, bg=theme.BG_WINDOW,
+                 font=theme.FONT_BODY).pack(
+                     side="left",
+                     padx=(scale_pixels(8, self._dpi_scale),
+                           scale_pixels(4, self._dpi_scale)))
+        self.profile_var = tk.StringVar()
+        self._profile_combo = self._combo(top, self.profile_var, [])
+        self._profile_combo.pack(side="left",
+                                 padx=scale_pixels(4, self._dpi_scale))
+        self._profile_combo.bind("<<ComboboxSelected>>",
+                                 self._on_profile_selected)
+        # A wheel over the focused combobox would otherwise change the
+        # value and fire <<ComboboxSelected>> — a switch the user never
+        # asked for. Returning "break" swallows the scroll.
+        self._profile_combo.bind("<MouseWheel>", lambda _event: "break")
+        self._profile_combo.configure(postcommand=self._refresh_profile_values)
+        self._refresh_profile_selector()
         self.status = tk.StringVar(value="No saved library yet. Choose File → Data paths…, then Load / refresh.")
         tk.Label(top, textvariable=self.status, fg=theme.TEXT_MUTED, bg=theme.BG_WINDOW,
                  font=theme.FONT_BODY).pack(side="right", padx=scale_pixels(8, self._dpi_scale))
@@ -1363,6 +1400,98 @@ class LibraryApp:
         """Start a scores-only sync (thin delegation to the loader)."""
         self._loader.sync_scores()
 
+    def _profile_anchor(self):
+        """The stats path discovery is anchored to (proposal 0027, D2).
+
+        The loaded profile's stats file whenever a library is loaded,
+        falling back to the selected stats path only when nothing is
+        loaded — so Data paths edited without a Load never move the
+        selector off the loaded profile.
+        """
+        loader = getattr(self, "_loader", None)
+        loaded = getattr(loader, "loaded_source_paths", None) if loader is not None else None
+        if loaded:
+            return loaded[1]
+        return self.stats_var.get()
+
+    def _refresh_profile_values(self):
+        """Re-derive the selector's choices from the anchor, keeping the shown value.
+
+        The dropdown's postcommand: opening it mid-switch must not reset
+        the shown value to the old profile, so this touches the values
+        only — the displayed value is set by _refresh_profile_selector.
+        """
+        if getattr(self, "_profile_combo", None) is None:
+            return
+        profiles = discover_profiles(self._profile_anchor())
+        pairs = profile_display_values(profiles)
+        self._profile_folder_by_shown = dict(pairs)
+        self._profile_shown_by_folder = dict(
+            (folder, shown) for shown, folder in pairs)
+        self._profile_combo.configure(values=[shown for shown, _folder in pairs])
+
+    def _refresh_profile_selector(self):
+        """Re-derive the selector's choices and show the loaded profile.
+
+        Called at startup, after a load, and after a switch delivery:
+        the displayed value is always the loaded profile's shown value —
+        or its own display when the stats file sits outside Save, in
+        which case it is shown though it is not a choice.
+        """
+        if getattr(self, "_profile_combo", None) is None:
+            return
+        self._refresh_profile_values()
+        folder, display = profile_display_for(self._profile_anchor())
+        shown = self._profile_shown_by_folder.get(folder)
+        if shown is None:
+            shown = display
+        self.profile_var.set(shown)
+
+    def _on_profile_selected(self, _event=None):
+        """A pick in the profile selector: switch to that profile (proposal 0027, D3)."""
+        shown = self.profile_var.get()
+        folder = self._profile_folder_by_shown.get(shown)
+        if folder is None:
+            # An unknown value (the current profile shown though outside
+            # Save, or a stale value): put the loaded profile back.
+            self._refresh_profile_selector()
+            return
+        self.switch_profile(folder)
+
+    def switch_profile(self, folder):
+        """Switch the scores to the profile in `folder`; revert on refusal.
+
+        Returns True when the switch started. A synchronous refusal
+        (scan or sync in flight, no library, cache mismatch, deleted
+        target) changes neither stats_var nor the saved settings, and
+        the selector goes back to the loaded profile.
+        """
+        loader = getattr(self, "_loader", None)
+        if loader is None:
+            self._refresh_profile_selector()
+            return False
+        target = profile_stats_path(self._profile_anchor(), folder)
+        if target is None:
+            self._refresh_profile_selector()
+            return False
+        loaded = getattr(loader, "loaded_source_paths", None)
+        if loaded and _normalized_source_path(target) == _normalized_source_path(loaded[1]):
+            # Reselecting the loaded profile is a no-op.
+            self._refresh_profile_selector()
+            return False
+        if not loader.switch_scores(target):
+            self._refresh_profile_selector()
+            return False
+        return True
+
+    def _on_switch_succeeded(self, _stats_file):
+        """A switch delivery succeeded: show the new profile (proposal 0027, D1)."""
+        self._refresh_profile_selector()
+
+    def _on_switch_failed(self, _target):
+        """A switch delivery failed: show the loaded profile again."""
+        self._refresh_profile_selector()
+
     def _on_library_changed(self, rows, preserve_selection, changed_keys=None):
         """The app-side part of a finished load or sync (Q2).
 
@@ -1415,6 +1544,12 @@ class LibraryApp:
             # A fresh library may no longer match a course queue built from the old
             # one; the builder asks the user what to do with it (issue #82).
             self.course_builder.on_library_reloaded()
+        # A load may have changed the profile (through Data paths, or a
+        # restore after a switch): the selector shows the loaded profile.
+        # A bare instance built for a loader test has no selector; that
+        # is "no selector to refresh", not an error.
+        if getattr(self, "_profile_combo", None) is not None:
+            self._refresh_profile_selector()
 
     def _on_nothing_loaded(self):
         """Repaint the empty active view when no snapshot was restored."""

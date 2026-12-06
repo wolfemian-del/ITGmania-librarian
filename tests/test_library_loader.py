@@ -385,7 +385,8 @@ def make_loader(app=None, **overrides):
         cache_var=Mock(), stats_var=Mock(),
         status=Mock(), progress=Mock(), load_button=Mock(),
         set_sync_menu_state=Mock(), on_library_changed=Mock(),
-        on_nothing_loaded=Mock(), report_discarded_settings=Mock(),
+        on_nothing_loaded=Mock(), on_switch_succeeded=Mock(),
+        on_switch_failed=Mock(), report_discarded_settings=Mock(),
         save_settings=Mock(), dialog=Mock(), had_saved_paths=False,
         root=Mock())
     if app is not None:
@@ -405,7 +406,8 @@ class LoaderConstructionTests(unittest.TestCase):
 
     INPUTS = ("snapshot_store", "manifest_store", "cache_var", "stats_var", "status", "progress",
               "load_button", "set_sync_menu_state", "on_library_changed",
-              "on_nothing_loaded", "report_discarded_settings", "save_settings",
+              "on_nothing_loaded", "on_switch_succeeded", "on_switch_failed",
+              "report_discarded_settings", "save_settings",
               "dialog", "had_saved_paths", "root")
 
     def test_every_input_is_kept_under_its_own_name(self):
@@ -1078,7 +1080,8 @@ class ScoresSyncTests(unittest.TestCase):
             "<Stats><SongScores><Song Dir='Songs/Pack/Song'>"
             "<Steps StepsType='dance-single' Difficulty='Hard'>"
             "<HighScoreList><NumTimesPlayed>7</NumTimesPlayed><LastPlayed>2026-02-01</LastPlayed>"
-            "<HighScore><PercentDP>0.95</PercentDP><Score>900000</Score><Grade>Tier01</Grade></HighScore>"
+            "<HighScore><PercentDP>0.95</PercentDP><Score>900000</Score>"
+        "<Grade>Tier01</Grade></HighScore>"
             "</HighScoreList></Steps>"
             "</Song></SongScores></Stats>",
             encoding="utf-8")
@@ -1089,7 +1092,8 @@ class ScoresSyncTests(unittest.TestCase):
             "<Stats><SongScores><Song Dir='Songs/Pack/Song'>"
             "<Steps StepsType='dance-single' Difficulty='Hard'>"
             "<HighScoreList><NumTimesPlayed>8</NumTimesPlayed><LastPlayed>2026-02-02</LastPlayed>"
-            "<HighScore><PercentDP>0.975</PercentDP><Score>975000</Score><Grade>Tier02</Grade></HighScore>"
+            "<HighScore><PercentDP>0.975</PercentDP><Score>975000</Score>"
+        "<Grade>Tier02</Grade></HighScore>"
             "</HighScoreList></Steps>"
             "</Song></SongScores></Stats>",
             encoding="utf-8")
@@ -2960,3 +2964,1044 @@ class PoolParsingTests(unittest.TestCase):
         # one future per file, so the 32-file chunks §4.2 sketches have
         # no role (see the constants' comment in library_loader.py).
         self.assertFalse(hasattr(loader, "POOL_CHUNK_SIZE"))
+
+
+class _SwitchFixture:
+    """A two-profile library for the switch tests (proposal 0027, §6).
+
+    One song in the cache, two profiles under one Save tree: A (the
+    loaded profile, Alice) and B (the switch target, Bob), each with
+    its own Stats.xml, favorites.txt and Playlists folder.
+    """
+
+    STATS_A = (
+        "<Stats><SongScores><Song Dir='Songs/Pack/Song'>"
+        "<Steps StepsType='dance-single' Difficulty='Hard'>"
+        "<HighScoreList><NumTimesPlayed>7</NumTimesPlayed><LastPlayed>2026-02-01</LastPlayed>"
+        "<HighScore><PercentDP>0.95</PercentDP><Score>900000</Score>"
+        "<Grade>Tier01</Grade></HighScore>"
+        "</HighScoreList></Steps>"
+        "</Song></SongScores></Stats>")
+    STATS_B = (
+        "<Stats><SongScores><Song Dir='Songs/Pack/Song'>"
+        "<Steps StepsType='dance-single' Difficulty='Hard'>"
+        "<HighScoreList><NumTimesPlayed>8</NumTimesPlayed><LastPlayed>2026-02-02</LastPlayed>"
+        "<HighScore><PercentDP>0.975</PercentDP><Score>975000</Score>"
+        "<Grade>Tier02</Grade></HighScore>"
+        "</HighScoreList></Steps>"
+        "</Song></SongScores></Stats>")
+    STATS_EMPTY = "<Stats/>"
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        root = Path(self._tmp.name)
+        self.root = root
+        save = root / "Save"
+        self.profile_a = save / "LocalProfiles" / "Alice"
+        self.profile_b = save / "LocalProfiles" / "Bob"
+        self.profile_a.mkdir(parents=True)
+        self.profile_b.mkdir(parents=True)
+        self.stats_a = self.profile_a / "Stats.xml"
+        self.stats_b = self.profile_b / "Stats.xml"
+        self.stats_a.write_text(self.STATS_A, encoding="utf-8")
+        self.stats_b.write_text(self.STATS_B, encoding="utf-8")
+        (self.profile_a / "Editable.ini").write_text(
+            "[Editable]\nDisplayName=Alice\n", encoding="utf-8")
+        (self.profile_b / "Editable.ini").write_text(
+            "[Editable]\nDisplayName=Bob\n", encoding="utf-8")
+        (self.profile_a / "favorites.txt").write_text(
+            "Pack/Song\n--- Headers ---\n\nPack/Other\n", encoding="utf-8")
+        (self.profile_b / "favorites.txt").write_text(
+            "Pack/Song\n", encoding="utf-8")
+        for profile, names in ((self.profile_a, ("Warmup", "Stamina")),
+                               (self.profile_b, ("Cool down",))):
+            playlists = profile / "Playlists"
+            playlists.mkdir()
+            for name in names:
+                (playlists / f"{name}.txt").write_text(
+                    "Pack/Song\n", encoding="utf-8")
+        self.cache_dir = root / "Cache"
+        self.cache_dir.mkdir()
+        (self.cache_dir / "song.cache").write_text(
+            "#TITLE:Song;\n"
+            "#SONGFILENAME:Songs/Pack/Song/audio.ogg;\n"
+            "#NOTEDATA:;\n"
+            "#STEPSTYPE:dance-single;\n"
+            "#DIFFICULTY:Hard;\n"
+            "#METER:10;\n",
+            encoding="utf-8")
+        self.snapshot_path = root / "library_cache.json"
+        self.manifest_path = root / "library_cache_manifest.json"
+
+    def _rows_for(self, stats_file):
+        rows, _ = sources.parse_cache_file(
+            self.cache_dir / "song.cache", sources.stats_index(stats_file))
+        return rows
+
+    def _make_loader(self, rows, stats_file=None, status=None):
+        """A real loader wired like the shell's, with real stores."""
+        instance = make_loader(
+            snapshot_store=stores.SnapshotStore(
+                self.snapshot_path, app.HEADERS,
+                stores.LIBRARY_CACHE_SCHEMA_VERSION),
+            manifest_store=stores.ManifestStore(self.manifest_path),
+            cache_var=_ValueVar(str(self.cache_dir)),
+            stats_var=_ValueVar(str(stats_file or self.stats_a)),
+            status=status or _StubStatus(),
+            progress=Mock(),
+            load_button=Mock(),
+            set_sync_menu_state=Mock(),
+            on_library_changed=Mock(),
+            on_nothing_loaded=Mock(),
+            on_switch_succeeded=Mock(),
+            on_switch_failed=Mock(),
+            save_settings=Mock(),
+            dialog=Mock(),
+            had_saved_paths=False,
+            root=Mock())
+        instance._load_generation = 1
+        instance.rows = rows
+        instance.loaded_source_paths = (str(self.cache_dir), str(self.stats_a))
+        instance.last_refreshed_at = ""
+        # The status trace the shell's start() adds: setting stats_var
+        # reports the paths against the loaded library.
+        instance.stats_var.trace_add(
+            "write", lambda *_: instance._source_paths_changed())
+        return instance
+
+    def _run_switch(self, instance, target=None, **worker_kwargs):
+        """Run the switch worker synchronously; return the queued items."""
+        target = target or self.stats_b
+        kwargs = {"enforce_score_guards": False, "is_switch": True,
+                  "old_stats_file": self.stats_a}
+        kwargs.update(worker_kwargs)
+        # The entry point sets the flag before the thread starts; the
+        # worker never touches it, so the synchronous run sets it too —
+        # otherwise a delivery test could not tell a cleared flag from
+        # one that was never set.
+        instance._switch_in_flight = True
+        instance._sync_scores_worker(
+            self.cache_dir, target, instance.rows, generation=1, **kwargs)
+        items = []
+        while not instance._load_results.empty():
+            items.append(instance._load_results.get_nowait())
+        # Put them back: the test inspects the item, then delivers it
+        # through the real poller.
+        for item in items:
+            instance._load_results.put(item)
+        return items
+
+    def _run_sync(self, instance, stats_file=None, **worker_kwargs):
+        """Run the ordinary sync worker synchronously; return the queued items."""
+        stats_file = stats_file or self.stats_a
+        instance._sync_scores_worker(
+            self.cache_dir, stats_file, instance.rows, generation=1,
+            **worker_kwargs)
+        items = []
+        while not instance._load_results.empty():
+            items.append(instance._load_results.get_nowait())
+        for item in items:
+            instance._load_results.put(item)
+        return items
+
+    def _deliver(self, instance):
+        """Deliver whatever the worker queued, through the real poller."""
+        instance._poll_load_results()
+
+    def _run_load(self, instance, stats_file, parse_calls):
+        """Run the load worker once, counting real parses; return the delivery."""
+        def counting_parse(path, scores, edit_index=None, machine_scores=None,
+                           machine_edit_index=None):
+            parse_calls.append(path.name)
+            return sources.parse_cache_file(path, scores, edit_index,
+                                            machine_scores, machine_edit_index)
+
+        with patch.object(loader, "parse_cache_file", counting_parse):
+            instance._load_worker(self.cache_dir, stats_file, generation=1)
+        items = []
+        while not instance._load_results.empty():
+            items.append(instance._load_results.get_nowait())
+        loaded = [item for item in items if item[0] == "loaded"]
+        self.assertEqual(len(loaded), 1)
+        _kind, args, kwargs = loaded[0]
+        return args, kwargs
+
+
+class SwitchGateTests(_SwitchFixture, unittest.TestCase):
+    """The switch's gate (proposal 0027, §6): cache-only, not the shared gate."""
+
+    def test_switch_with_differing_stats_path_but_matching_cache_proceeds(self):
+        rows = self._rows_for(self.stats_a)
+        instance = self._make_loader(rows)
+        with patch.object(loader.threading, "Thread") as mock_thread:
+            started = instance.switch_scores(self.stats_b)
+        self.assertTrue(started)
+        self.assertTrue(instance._switch_in_flight)
+        instance.load_button.configure.assert_called_once_with(state="disabled")
+        mock_thread.assert_called_once()
+        target = mock_thread.call_args.kwargs["target"]
+        self.assertIs(target.__func__, loader.LibraryLoader._sync_scores_worker)
+        self.assertEqual(mock_thread.call_args.kwargs["args"],
+                         (self.cache_dir, self.stats_b, rows, 1))
+        self.assertEqual(mock_thread.call_args.kwargs["kwargs"],
+                         {"enforce_score_guards": False, "is_switch": True,
+                          "old_stats_file": self.stats_a})
+
+    def test_switch_proceeds_when_the_selected_stats_path_already_names_the_target(self):
+        # The relaxation is about the SELECTED paths, not just the
+        # target: Data paths may already name the target (edited without
+        # a Load) while the loaded library still says A. The cache-only
+        # gate lets the switch proceed; the shared gate would refuse it.
+        rows = self._rows_for(self.stats_a)
+        instance = self._make_loader(rows)
+        instance.stats_var.set(str(self.stats_b))
+        with patch.object(loader.threading, "Thread") as mock_thread:
+            started = instance.switch_scores(self.stats_b)
+        self.assertTrue(started)
+        self.assertTrue(instance._switch_in_flight)
+        mock_thread.assert_called_once()
+
+    def test_switch_with_differing_cache_is_refused_with_the_paths_message(self):
+        rows = self._rows_for(self.stats_a)
+        instance = self._make_loader(rows)
+        instance.cache_var.set(str(self.root / "OtherCache"))
+        with patch.object(loader.threading, "Thread") as mock_thread:
+            started = instance.switch_scores(self.stats_b)
+        self.assertFalse(started)
+        self.assertFalse(instance._switch_in_flight)
+        mock_thread.assert_not_called()
+        self.assertEqual(
+            instance.status.get(),
+            "The selected data paths differ from the loaded library."
+            " Load / refresh first, then sync scores.")
+
+    def test_switch_during_a_scan_or_a_sync_is_refused(self):
+        rows = self._rows_for(self.stats_a)
+        for flag in ("_scan_in_flight", "_sync_in_flight"):
+            instance = self._make_loader(rows)
+            setattr(instance, flag, True)
+            with patch.object(loader.threading, "Thread") as mock_thread:
+                started = instance.switch_scores(self.stats_b)
+            self.assertFalse(started, flag)
+            self.assertFalse(instance._switch_in_flight)
+            mock_thread.assert_not_called()
+
+    def test_switch_with_no_library_loaded_is_refused(self):
+        instance = self._make_loader([])
+        instance.rows = []
+        with patch.object(loader.threading, "Thread") as mock_thread:
+            started = instance.switch_scores(self.stats_b)
+        self.assertFalse(started)
+        mock_thread.assert_not_called()
+        self.assertEqual(
+            instance.status.get(),
+            "No library loaded. Load / refresh first, then sync scores.")
+
+    def test_switch_to_a_deleted_target_opens_the_dialog(self):
+        rows = self._rows_for(self.stats_a)
+        instance = self._make_loader(rows)
+        self.stats_b.unlink()
+        with patch.object(loader.threading, "Thread") as mock_thread:
+            started = instance.switch_scores(self.stats_b)
+        self.assertFalse(started)
+        mock_thread.assert_not_called()
+        instance.dialog.open.assert_called_once()
+        self.assertFalse(instance._switch_in_flight)
+
+    def test_ordinary_sync_with_differing_stats_path_is_still_refused(self):
+        # The relaxation is the switch's, not the gate's: an ordinary
+        # sync against a different Stats.xml still refuses.
+        rows = self._rows_for(self.stats_a)
+        instance = self._make_loader(rows)
+        instance.stats_var.set(str(self.stats_b))
+        with patch.object(loader.threading, "Thread") as mock_thread:
+            instance.sync_scores()
+        mock_thread.assert_not_called()
+        self.assertEqual(
+            instance.status.get(),
+            "The selected data paths differ from the loaded library."
+            " Load / refresh first, then sync scores.")
+
+
+class SwitchDeliveryTests(_SwitchFixture, unittest.TestCase):
+    """The switch delivery (proposal 0027, §6): paths, snapshot, status order."""
+
+    def test_switch_delivery_updates_paths_settings_snapshot_and_status(self):
+        rows = self._rows_for(self.stats_a)
+        status = Mock()
+        status.get.return_value = ""
+        instance = self._make_loader(rows, status=status)
+        items = self._run_switch(instance)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0][0], "switch_synced")
+        self._deliver(instance)
+
+        self.assertEqual(instance.loaded_source_paths,
+                         (str(self.cache_dir), str(self.stats_b)))
+        self.assertEqual(instance.stats_var.get(), str(self.stats_b))
+        instance.save_settings.assert_called_once()
+        instance.on_switch_succeeded.assert_called_once_with(str(self.stats_b))
+        instance.on_switch_failed.assert_not_called()
+        # The snapshot on disk records the new profile: a fresh read
+        # against the new paths loads, against the old reports mismatch.
+        snapshot = stores.SnapshotStore(
+            self.snapshot_path, app.HEADERS,
+            stores.LIBRARY_CACHE_SCHEMA_VERSION)
+        self.assertTrue(snapshot.read(self.cache_dir, self.stats_b).loaded)
+        self.assertEqual(
+            snapshot.read(self.cache_dir, self.stats_a).reason, "paths_mismatch")
+        # The status line after delivery is the "Scores synced" line,
+        # not the snapshot line the trace wrote and not the paths
+        # message: the delivery writes it last, after stats_var.set
+        # fired the trace. And the paths message never appears at all:
+        # the trace only fires once the loaded paths already say B, so
+        # a swapped delivery order (stats_var before loaded paths)
+        # would show it here.
+        sets = [call.args[0] for call in status.set.call_args_list]
+        self.assertFalse([line for line in sets if "different data paths" in line],
+                         f"the delivery order is wrong: {sets!r}")
+        self.assertIn("Scores synced · 1 chart updated", sets[-1])
+        self.assertNotIn("different data paths", sets[-1])
+        self.assertNotIn("Showing saved library snapshot", sets[-1])
+        instance.on_library_changed.assert_called_once_with(
+            rows, preserve_selection=True, changed_keys=None)
+        self.assertEqual(
+            instance.load_button.configure.call_args.args,
+            (), "the button is re-enabled by keyword")
+        self.assertEqual(
+            instance.load_button.configure.call_args.kwargs,
+            {"state": "normal"})
+        self.assertEqual(rows[0]["Best %"], 97.5)
+
+    def test_switch_with_no_manifest_proceeds_and_writes_none(self):
+        rows = self._rows_for(self.stats_a)
+        instance = self._make_loader(rows)
+        items = self._run_switch(instance)
+        self.assertEqual(items[0][0], "switch_synced")
+        self.assertEqual(items[0][2]["manifest_error"], "")
+        self._deliver(instance)
+        self.assertFalse(self.manifest_path.exists())
+        self.assertIn("Scores synced", instance.status.get())
+
+
+class SwitchManifestTests(_SwitchFixture, unittest.TestCase):
+    """The manifest rewrite (proposal 0027, §6): the next Load stays incremental."""
+
+    def _loaded_library(self):
+        """A library loaded from a full parse: snapshot + manifest for A."""
+        rows = self._rows_for(self.stats_a)
+        instance = self._make_loader(rows)
+        calls = []
+        args, kwargs = self._run_load(instance, self.stats_a, calls)
+        self.assertEqual(calls, ["song.cache"])
+        return instance, args[0]
+
+    def test_switch_rewrites_the_manifest_and_the_next_load_parses_nothing(self):
+        instance, rows = self._loaded_library()
+        instance.rows = rows
+        self._run_switch(instance)
+        self._deliver(instance)
+        manifest = stores.ManifestStore(self.manifest_path)
+        result = manifest.read(self.cache_dir, self.stats_b)
+        self.assertTrue(result.loaded)
+        self.assertEqual(sorted(result.entries), ["song.cache"])
+        self.assertEqual(result.entries["song.cache"]["rows"], 1)
+        # The next Load reuses every file: zero parses.
+        calls = []
+        _args, kwargs = self._run_load(instance, self.stats_b, calls)
+        self.assertEqual(calls, [])
+        self.assertEqual(kwargs["reparsed_files"], 0)
+
+    def test_switch_with_no_manifest_proceeds_and_the_next_load_parses(self):
+        rows = self._rows_for(self.stats_a)
+        instance = self._make_loader(rows)
+        # A snapshot for A, but no manifest on disk.
+        instance.snapshot_store.write(
+            self.cache_dir, self.stats_a, rows, 1, 0, 0, False, 0)
+        self._run_switch(instance)
+        self._deliver(instance)
+        self.assertFalse(self.manifest_path.exists())
+        self.assertIn("Scores synced", instance.status.get())
+        calls = []
+        self._run_load(instance, self.stats_b, calls)
+        self.assertEqual(calls, ["song.cache"])
+
+    def test_failed_manifest_rewrite_leaves_the_old_manifest_and_the_switch_completes(self):
+        instance, rows = self._loaded_library()
+        instance.rows = rows
+        before = self.manifest_path.read_bytes()
+        with patch.object(instance.manifest_store, "write",
+                          side_effect=OSError("disk full")):
+            items = self._run_switch(instance)
+        self.assertEqual(items[0][0], "switch_synced")
+        self.assertIn("library_cache_manifest.json",
+                      items[0][2]["manifest_error"])
+        self._deliver(instance)
+        self.assertEqual(self.manifest_path.read_bytes(), before)
+        manifest = stores.ManifestStore(self.manifest_path)
+        self.assertTrue(manifest.read(self.cache_dir, self.stats_a).loaded)
+        self.assertEqual(
+            manifest.read(self.cache_dir, self.stats_b).reason,
+            "paths_mismatch")
+        # The manifest message, not the snapshot one.
+        self.assertIn("Switched, but the next Load / refresh will re-read the whole cache.",
+                      instance.status.get())
+        self.assertNotIn("Sync again, or the next start will need a full Load.",
+                         instance.status.get())
+
+    def test_manifest_only_failure_restores_from_the_snapshot_but_the_next_load_reparses(self):
+        instance, rows = self._loaded_library()
+        instance.rows = rows
+        with patch.object(instance.manifest_store, "write",
+                          side_effect=OSError("disk full")):
+            self._run_switch(instance)
+        self._deliver(instance)
+        # The next start restores the new profile's scores from the
+        # snapshot, even though the manifest still says A.
+        snapshot = stores.SnapshotStore(
+            self.snapshot_path, app.HEADERS,
+            stores.LIBRARY_CACHE_SCHEMA_VERSION)
+        restored = snapshot.read(self.cache_dir, self.stats_b)
+        self.assertTrue(restored.loaded)
+        self.assertEqual(restored.rows[0]["Best %"], 97.5)
+        # But the next Load re-parses once: the manifest was not rewritten.
+        calls = []
+        _args, kwargs = self._run_load(instance, self.stats_b, calls)
+        self.assertEqual(calls, ["song.cache"])
+        self.assertNotIn("reparsed_files", kwargs)
+
+    def test_unreadable_invalid_or_mismatched_manifest_is_left_alone(self):
+        instance, rows = self._loaded_library()
+        instance.rows = rows
+        cases = {
+            "unreadable": b"not json at all",
+            "invalid": json.dumps({"format_version": 99, "files": []}).encode(),
+            "mismatched": json.dumps({
+                "format_version": 1, "cache_dir": "/elsewhere",
+                "stats_file": str(self.stats_a), "stats_mtime_ns": 0,
+                "stats_size": 0, "files": []}).encode(),
+        }
+        for name, payload in cases.items():
+            with self.subTest(case=name):
+                self.manifest_path.write_bytes(payload)
+                before = self.manifest_path.read_bytes()
+                items = self._run_switch(instance)
+                self.assertEqual(items[0][0], "switch_synced")
+                self.assertEqual(items[0][2]["manifest_error"], "")
+                self._deliver(instance)
+                # The manifest is not turned valid by a stats-fields rewrite.
+                self.assertEqual(self.manifest_path.read_bytes(), before)
+                calls = []
+                self._run_load(instance, self.stats_b, calls)
+                self.assertEqual(calls, ["song.cache"])
+                # Reset for the next case: the switch above saved the
+                # snapshot under B, so switch back to A first.
+                instance.loaded_source_paths = (str(self.cache_dir), str(self.stats_b))
+                instance.stats_var.set(str(self.stats_b))
+                self._run_switch(instance, target=self.stats_a,
+                                 old_stats_file=self.stats_b)
+                self._deliver(instance)
+
+    def test_snapshot_write_skipped_leaves_the_manifest_on_the_old_profile(self):
+        instance, rows = self._loaded_library()
+        instance.rows = rows
+        # The Stats.xml changes mid-switch: touch it from inside the
+        # merge, so the mtime check skips the snapshot write.
+        real_merge = loader.merge_scores
+
+        def touching_merge(rows_arg, scores, edit_index=None,
+                           machine_scores=None, machine_edit_index=None):
+            result = real_merge(rows_arg, scores, edit_index,
+                                machine_scores, machine_edit_index)
+            os.utime(self.stats_b, (time.time() + 2, time.time() + 2))
+            return result
+
+        with patch.object(loader, "merge_scores", touching_merge):
+            items = self._run_switch(instance)
+        self.assertEqual(items[0][0], "switch_synced")
+        self.assertNotEqual(items[0][2]["cache_error"], "")
+        self._deliver(instance)
+        self.assertIn("Sync again, or the next start will need a full Load.",
+                      instance.status.get())
+        snapshot = stores.SnapshotStore(
+            self.snapshot_path, app.HEADERS,
+            stores.LIBRARY_CACHE_SCHEMA_VERSION)
+        self.assertEqual(
+            snapshot.read(self.cache_dir, self.stats_b).reason, "paths_mismatch")
+        self.assertTrue(snapshot.read(self.cache_dir, self.stats_a).loaded)
+        manifest = stores.ManifestStore(self.manifest_path)
+        self.assertTrue(manifest.read(self.cache_dir, self.stats_a).loaded)
+        self.assertEqual(
+            manifest.read(self.cache_dir, self.stats_b).reason, "paths_mismatch")
+
+
+class SwitchGuardTests(_SwitchFixture, unittest.TestCase):
+    """The guard condition (proposal 0027, Revision 2): the two score
+    guards apply only when the loaded rows hold at least one player score."""
+
+    NO_SCORES = ("The selected Stats.xml contains no scores.\n\n"
+                 "Check that you picked the right file — "
+                 "no scores were changed.")
+    NO_MATCH = ("The selected Stats.xml has no scores "
+                "for the songs in this library.\n\n"
+                "Check that you picked the right file — "
+                "no scores were changed.")
+
+    def test_switch_to_a_scoreless_profile_succeeds_and_blanks_the_scores(self):
+        # Q2: a scoreless profile CAN be switched to — blank scores are
+        # the truth, and the switch passes enforce_score_guards=False.
+        self.stats_b.write_text(self.STATS_EMPTY, encoding="utf-8")
+        rows = self._rows_for(self.stats_a)
+        instance = self._make_loader(rows)
+        items = self._run_switch(instance)
+        self.assertEqual(items[0][0], "switch_synced")
+        self._deliver(instance)
+        self.assertEqual(rows[0]["Best %"], "")
+        self.assertEqual(rows[0]["Score"], "")
+        self.assertIn("Scores synced", instance.status.get())
+
+    def test_switch_to_a_profile_with_no_matching_scores_succeeds(self):
+        self.stats_b.write_text(
+            "<Stats><SongScores><Song Dir='Songs/Other/Song'>"
+            "<Steps StepsType='dance-single' Difficulty='Hard'>"
+            "<HighScoreList><NumTimesPlayed>1</NumTimesPlayed>"
+            "<HighScore><PercentDP>0.9</PercentDP><Score>800000</Score>"
+            "<Grade>Tier01</Grade></HighScore></HighScoreList></Steps>"
+            "</Song></SongScores></Stats>", encoding="utf-8")
+        rows = self._rows_for(self.stats_a)
+        instance = self._make_loader(rows)
+        items = self._run_switch(instance)
+        self.assertEqual(items[0][0], "switch_synced")
+        self._deliver(instance)
+        self.assertEqual(rows[0]["Best %"], "")
+        # The rows did change: the merge blanked A's scores, since B has
+        # none for this song.
+        self.assertIn("Scores synced · 1 chart updated", instance.status.get())
+
+    def test_ordinary_sync_against_a_scoreless_file_is_refused_while_rows_hold_scores(self):
+        scoreless = self.root / "empty.xml"
+        scoreless.write_text(self.STATS_EMPTY, encoding="utf-8")
+        rows = self._rows_for(self.stats_a)
+        instance = self._make_loader(rows)
+        items = self._run_sync(instance, stats_file=scoreless)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0][0], "scores_sync_failed")
+        self.assertEqual(items[0][1], self.NO_SCORES)
+        self.assertEqual(rows[0]["Best %"], 95.0)
+
+    def test_ordinary_sync_against_a_scoreless_file_proceeds_when_rows_hold_none(self):
+        scoreless = self.root / "empty.xml"
+        scoreless.write_text(self.STATS_EMPTY, encoding="utf-8")
+        rows = self._rows_for(scoreless)
+        self.assertEqual(rows[0]["Best %"], "")
+        instance = self._make_loader(rows, stats_file=scoreless)
+        instance.loaded_source_paths = (str(self.cache_dir), str(scoreless))
+        items = self._run_sync(instance, stats_file=scoreless)
+        self.assertEqual(items[0][0], "scores_synced")
+        self._deliver(instance)
+        self.assertIn("Scores are already up to date", instance.status.get())
+
+    def test_ordinary_sync_against_a_no_match_file_is_refused_while_rows_hold_scores(self):
+        other = self.root / "other.xml"
+        other.write_text(
+            "<Stats><SongScores><Song Dir='Songs/Other/Song'>"
+            "<Steps StepsType='dance-single' Difficulty='Hard'>"
+            "<HighScoreList><NumTimesPlayed>1</NumTimesPlayed>"
+            "<HighScore><PercentDP>0.9</PercentDP><Score>800000</Score>"
+            "<Grade>Tier01</Grade></HighScore></HighScoreList></Steps>"
+            "</Song></SongScores></Stats>", encoding="utf-8")
+        rows = self._rows_for(self.stats_a)
+        instance = self._make_loader(rows)
+        items = self._run_sync(instance, stats_file=other)
+        self.assertEqual(items[0][0], "scores_sync_failed")
+        self.assertEqual(items[0][1], self.NO_MATCH)
+        self.assertEqual(rows[0]["Best %"], 95.0)
+
+    def test_a_real_zero_percent_score_counts_as_a_score(self):
+        # A real 0.00% score is 0.0, not "": a truthiness test would miss
+        # it and let the sync blank the row. The guard condition is
+        # Best % != "", not bool(Best %).
+        zero = self.root / "zero.xml"
+        zero.write_text(
+            "<Stats><SongScores><Song Dir='Songs/Pack/Song'>"
+            "<Steps StepsType='dance-single' Difficulty='Hard'>"
+            "<HighScoreList><NumTimesPlayed>1</NumTimesPlayed>"
+            "<HighScore><PercentDP>0.0</PercentDP><Score>0</Score>"
+            "<Grade>Tier17</Grade></HighScore></HighScoreList></Steps>"
+            "</Song></SongScores></Stats>", encoding="utf-8")
+        rows = self._rows_for(zero)
+        self.assertEqual(rows[0]["Best %"], 0.0)
+        scoreless = self.root / "empty.xml"
+        scoreless.write_text(self.STATS_EMPTY, encoding="utf-8")
+        instance = self._make_loader(rows, stats_file=zero)
+        instance.loaded_source_paths = (str(self.cache_dir), str(zero))
+        items = self._run_sync(instance, stats_file=scoreless)
+        self.assertEqual(items[0][0], "scores_sync_failed")
+        self.assertEqual(items[0][1], self.NO_SCORES)
+        self.assertEqual(rows[0]["Best %"], 0.0)
+
+    def test_machine_scores_survive_a_switch_unchanged(self):
+        machine_dir = self.root / "Save" / "MachineProfile"
+        machine_dir.mkdir()
+        (machine_dir / "Stats.xml").write_text(
+            "<Stats><SongScores><Song Dir='Songs/Pack/Song'>"
+            "<Steps StepsType='dance-single' Difficulty='Hard'>"
+            "<HighScoreList><NumTimesPlayed>3</NumTimesPlayed>"
+            "<HighScore><PercentDP>0.99</PercentDP><Score>990000</Score>"
+            "<Grade>Tier01</Grade></HighScore></HighScoreList></Steps>"
+            "</Song></SongScores></Stats>", encoding="utf-8")
+        machine_scores = sources.machine_stats_index(self.stats_a)
+        rows, _ = sources.parse_cache_file(
+            self.cache_dir / "song.cache", sources.stats_index(self.stats_a),
+            machine_scores=machine_scores)
+        self.assertEqual(rows[0]["Machine Best %"], 99.0)
+        instance = self._make_loader(rows)
+        self._run_switch(instance)
+        self._deliver(instance)
+        self.assertEqual(rows[0]["Best %"], 97.5)
+        self.assertEqual(rows[0]["Machine Best %"], 99.0)
+
+
+class SwitchSnapshotFailureTests(_SwitchFixture, unittest.TestCase):
+    """The snapshot-failure split (proposal 0027, §4): case (a), and the
+    Sync that repairs it."""
+
+    def test_snapshot_write_failure_shows_the_snapshot_message_and_keeps_the_old_snapshot(self):
+        instance, rows = SwitchManifestTests._loaded_library(self)
+        instance.rows = rows
+        with patch.object(instance.snapshot_store, "write",
+                          side_effect=OSError("disk full")):
+            items = self._run_switch(instance)
+        self.assertEqual(items[0][0], "switch_synced")
+        self.assertNotEqual(items[0][2]["cache_error"], "")
+        self.assertEqual(items[0][2]["manifest_error"], "")
+        self._deliver(instance)
+        self.assertIn("Sync again, or the next start will need a full Load.",
+                      instance.status.get())
+        self.assertNotIn("Switched, but the next Load / refresh will re-read the whole cache.",
+                         instance.status.get())
+        snapshot = stores.SnapshotStore(
+            self.snapshot_path, app.HEADERS,
+            stores.LIBRARY_CACHE_SCHEMA_VERSION)
+        self.assertEqual(
+            snapshot.read(self.cache_dir, self.stats_b).reason, "paths_mismatch")
+        self.assertTrue(snapshot.read(self.cache_dir, self.stats_a).loaded)
+
+    def test_sync_after_a_failed_scoreless_switch_repairs_the_snapshot(self):
+        # The guard condition lets the Sync proceed on a scoreless
+        # profile: the rows hold no scores, so the guards are skipped
+        # and the sync confirms empty and writes the snapshot.
+        self.stats_a.write_text(self.STATS_EMPTY, encoding="utf-8")
+        self.stats_b.write_text(self.STATS_EMPTY, encoding="utf-8")
+        rows = self._rows_for(self.stats_a)
+        instance = self._make_loader(rows)
+        with patch.object(instance.snapshot_store, "write",
+                          side_effect=OSError("disk full")):
+            items = self._run_switch(instance)
+        self.assertEqual(items[0][0], "switch_synced")
+        self.assertNotEqual(items[0][2]["cache_error"], "")
+        self._deliver(instance)
+        snapshot = stores.SnapshotStore(
+            self.snapshot_path, app.HEADERS,
+            stores.LIBRARY_CACHE_SCHEMA_VERSION)
+        # No snapshot was ever written, so the read is "missing",
+        # not a paths mismatch against an old snapshot.
+        self.assertEqual(
+            snapshot.read(self.cache_dir, self.stats_b).reason, "missing")
+        # The Sync after the failure proceeds (not refused) and repairs it.
+        items = self._run_sync(instance, stats_file=self.stats_b)
+        self.assertEqual(items[0][0], "scores_synced")
+        self._deliver(instance)
+        self.assertTrue(snapshot.read(self.cache_dir, self.stats_b).loaded)
+        # The manifest was never rewritten, so the next Load still re-parses.
+        calls = []
+        self._run_load(instance, self.stats_b, calls)
+        self.assertEqual(calls, ["song.cache"])
+
+    def test_sync_after_a_failed_scored_switch_repairs_the_snapshot(self):
+        self.stats_a.write_text(self.STATS_EMPTY, encoding="utf-8")
+        rows = self._rows_for(self.stats_a)
+        instance = self._make_loader(rows)
+        with patch.object(instance.snapshot_store, "write",
+                          side_effect=OSError("disk full")):
+            items = self._run_switch(instance)
+        self.assertEqual(items[0][0], "switch_synced")
+        self.assertNotEqual(items[0][2]["cache_error"], "")
+        self._deliver(instance)
+        self.assertEqual(rows[0]["Best %"], 97.5)
+        items = self._run_sync(instance, stats_file=self.stats_b)
+        self.assertEqual(items[0][0], "scores_synced")
+        self._deliver(instance)
+        snapshot = stores.SnapshotStore(
+            self.snapshot_path, app.HEADERS,
+            stores.LIBRARY_CACHE_SCHEMA_VERSION)
+        self.assertTrue(snapshot.read(self.cache_dir, self.stats_b).loaded)
+        self.assertEqual(snapshot.read(self.cache_dir, self.stats_b).rows[0]["Best %"], 97.5)
+
+    def test_switch_round_trip_restores_the_new_profile(self):
+        rows = self._rows_for(self.stats_a)
+        instance = self._make_loader(rows)
+        self._run_switch(instance)
+        self._deliver(instance)
+        # A fresh loader on the next start restores B's scores.
+        fresh = make_loader(
+            snapshot_store=stores.SnapshotStore(
+                self.snapshot_path, app.HEADERS,
+                stores.LIBRARY_CACHE_SCHEMA_VERSION),
+            manifest_store=stores.ManifestStore(self.manifest_path),
+            cache_var=_ValueVar(str(self.cache_dir)),
+            stats_var=_ValueVar(str(self.stats_b)),
+            status=_StubStatus(),
+            progress=Mock(),
+            load_button=Mock(),
+            set_sync_menu_state=Mock(),
+            on_library_changed=Mock(),
+            on_nothing_loaded=Mock(),
+            on_switch_succeeded=Mock(),
+            on_switch_failed=Mock(),
+            save_settings=Mock(),
+            dialog=Mock(),
+            had_saved_paths=False,
+            root=Mock())
+        fresh.load_cached_data()
+        self.assertEqual(fresh.rows[0]["Best %"], 97.5)
+        self.assertEqual(fresh.loaded_source_paths,
+                         (str(self.cache_dir), str(self.stats_b)))
+
+
+class LoadDuringSwitchTests(_SwitchFixture, unittest.TestCase):
+    """Load is blocked during a switch (proposal 0027, D1), and the Load
+    button is back to normal after every switch delivery."""
+
+    def test_load_pressed_during_a_switch_is_refused_and_the_switch_completes(self):
+        rows = self._rows_for(self.stats_a)
+        instance = self._make_loader(rows)
+        event = threading.Event()
+        real_merge = loader.merge_scores
+
+        def blocking_merge(rows_arg, scores, edit_index=None,
+                           machine_scores=None, machine_edit_index=None):
+            event.wait(timeout=10)
+            return real_merge(rows_arg, scores, edit_index,
+                              machine_scores, machine_edit_index)
+
+        with (patch.object(loader, "merge_scores", blocking_merge),
+              patch.object(loader.threading, "Thread",
+                           wraps=threading.Thread) as mock_thread):
+            started = instance.switch_scores(self.stats_b)
+            self.assertTrue(started)
+            self.assertTrue(instance._switch_in_flight)
+            instance.load_data()
+            self.assertEqual(
+                instance.status.get(),
+                "A profile switch is in progress. "
+                "Wait for it to finish, then load again.")
+            # The refused Load started no thread: only the switch's.
+            self.assertEqual(mock_thread.call_count, 1)
+            event.set()
+            deadline = time.time() + 10
+            while instance._load_results.empty() and time.time() < deadline:
+                time.sleep(0.05)
+            self.assertFalse(instance._load_results.empty())
+        self._deliver(instance)
+        self.assertEqual(instance.loaded_source_paths,
+                         (str(self.cache_dir), str(self.stats_b)))
+        self.assertFalse(instance._switch_in_flight)
+        # Loads after the switch are accepted again.
+        with patch.object(loader.threading, "Thread") as mock_thread:
+            instance.load_data()
+        mock_thread.assert_called_once()
+
+    def test_loads_after_a_successful_switch_are_accepted_and_the_button_is_normal(self):
+        rows = self._rows_for(self.stats_a)
+        instance = self._make_loader(rows)
+        self._run_switch(instance)
+        self._deliver(instance)
+        self.assertEqual(instance.load_button.configure.call_args.kwargs,
+                         {"state": "normal"})
+        self.assertFalse(instance._switch_in_flight)
+        with patch.object(loader.threading, "Thread") as mock_thread:
+            instance.load_data()
+        mock_thread.assert_called_once()
+
+    def test_loads_after_a_pre_merge_failure_are_accepted_and_the_button_is_normal(self):
+        self.stats_b.write_text("<Stats><SongScores>", encoding="utf-8")
+        rows = self._rows_for(self.stats_a)
+        instance = self._make_loader(rows)
+        items = self._run_switch(instance)
+        self.assertEqual(items[0][0], "switch_failed")
+        self.assertFalse(items[0][2]["partial"])
+        with patch.object(loader, "messagebox"):
+            self._deliver(instance)
+        self.assertEqual(instance.load_button.configure.call_args.kwargs,
+                         {"state": "normal"})
+        self.assertFalse(instance._switch_in_flight)
+        self.assertEqual(instance.stats_var.get(), str(self.stats_a))
+        instance.on_switch_failed.assert_called_once_with(str(self.stats_b))
+        with patch.object(loader.threading, "Thread") as mock_thread:
+            instance.load_data()
+        mock_thread.assert_called_once()
+
+    def test_loads_after_a_partial_merge_failure_are_accepted_and_the_button_is_normal(self):
+        rows = self._rows_for(self.stats_a)
+        instance = self._make_loader(rows)
+        real_merge = loader.merge_scores
+
+        def failing_merge(rows_arg, scores, edit_index=None,
+                          machine_scores=None, machine_edit_index=None):
+            real_merge(rows_arg, scores, edit_index,
+                       machine_scores, machine_edit_index)
+            raise RuntimeError("injected partway through the merge")
+
+        with patch.object(loader, "merge_scores", failing_merge):
+            items = self._run_switch(instance)
+        self.assertEqual(items[0][0], "switch_failed")
+        self.assertTrue(items[0][2]["partial"])
+        with patch.object(loader, "messagebox"):
+            self._deliver(instance)
+        self.assertEqual(instance.load_button.configure.call_args.kwargs,
+                         {"state": "normal"})
+        self.assertFalse(instance._switch_in_flight)
+        self.assertEqual(instance.stats_var.get(), str(self.stats_a))
+        with patch.object(loader.threading, "Thread") as mock_thread:
+            instance.load_data()
+        mock_thread.assert_called_once()
+
+
+class SiblingReadTests(_SwitchFixture, unittest.TestCase):
+    """The sibling re-read (proposal 0027, D4): favorites.txt and the
+    Playlists listing, in memory only — the schema stays 7."""
+
+    def test_favorites_file_yields_exactly_the_song_set(self):
+        rows = self._rows_for(self.stats_a)
+        instance = self._make_loader(rows)
+        # The set goes from the initial empty set to A's set, so the
+        # first read reports a change.
+        changed = instance._read_profile_siblings(str(self.stats_a))
+        self.assertIs(changed, True)
+        self.assertEqual(instance.favorite_songs, {"Pack/Song", "Pack/Other"})
+        self.assertEqual(instance.playlist_names, ["Stamina", "Warmup"])
+
+    def test_missing_favorites_yields_an_empty_set_and_no_playlists(self):
+        (self.profile_a / "favorites.txt").unlink()
+        shutil.rmtree(self.profile_a / "Playlists")
+        rows = self._rows_for(self.stats_a)
+        instance = self._make_loader(rows)
+        instance._read_profile_siblings(str(self.stats_a))
+        self.assertEqual(instance.favorite_songs, set())
+        self.assertEqual(instance.playlist_names, [])
+
+    def test_switching_profiles_replaces_the_set(self):
+        rows = self._rows_for(self.stats_a)
+        instance = self._make_loader(rows)
+        instance._read_profile_siblings(str(self.stats_a))
+        self.assertEqual(instance.favorite_songs, {"Pack/Song", "Pack/Other"})
+        changed = instance._read_profile_siblings(str(self.stats_b))
+        self.assertIs(changed, True)
+        self.assertEqual(instance.favorite_songs, {"Pack/Song"})
+        self.assertEqual(instance.playlist_names, ["Cool down"])
+
+    def test_read_runs_on_restore_load_and_sync_and_is_available_before_the_callback(self):
+        rows = self._rows_for(self.stats_a)
+        # Restore: the snapshot is read at startup, and the set is there
+        # before on_library_changed runs.
+        instance = self._make_loader(rows)
+        instance.snapshot_store.write(
+            self.cache_dir, self.stats_a, rows, 1, 0, 0, False, 0)
+        seen = []
+        instance.on_library_changed = Mock(side_effect=lambda *a, **k: seen.append(
+            (set(instance.favorite_songs), list(instance.playlist_names),
+             k.get("changed_keys"))))
+        instance.load_cached_data()
+        self.assertEqual(seen, [({"Pack/Song", "Pack/Other"},
+                                 ["Stamina", "Warmup"], None)])
+        # Full Load: the same, with the profile changed through Data paths.
+        instance2 = self._make_loader(rows)
+        instance2.stats_var.set(str(self.stats_b))
+        seen2 = []
+        instance2.on_library_changed = Mock(side_effect=lambda *a, **k: seen2.append(
+            (set(instance2.favorite_songs), list(instance2.playlist_names),
+             k.get("changed_keys"))))
+        calls = []
+        args, kwargs = self._run_load(instance2, self.stats_b, calls)
+        instance2._loaded(*args, **kwargs)
+        self.assertEqual(seen2, [({"Pack/Song"}, ["Cool down"], None)])
+        # Ordinary Sync: the set is re-read before the callback too.
+        instance3 = self._make_loader(rows)
+        instance3._read_profile_siblings(str(self.stats_a))
+        seen3 = []
+        instance3.on_library_changed = Mock(side_effect=lambda *a, **k: seen3.append(
+            (set(instance3.favorite_songs), list(instance3.playlist_names),
+             k.get("changed_keys"))))
+        self._run_sync(instance3)
+        self._deliver(instance3)
+        self.assertEqual(len(seen3), 1)
+        self.assertEqual(seen3[0][0], {"Pack/Song", "Pack/Other"})
+        self.assertEqual(seen3[0][1], ["Stamina", "Warmup"])
+
+    def test_switch_delivery_re_reads_the_siblings(self):
+        rows = self._rows_for(self.stats_a)
+        instance = self._make_loader(rows)
+        instance._read_profile_siblings(str(self.stats_a))
+        self.assertEqual(instance.favorite_songs, {"Pack/Song", "Pack/Other"})
+        self.assertEqual(instance.playlist_names, ["Stamina", "Warmup"])
+        self._run_switch(instance)
+        self._deliver(instance)
+        self.assertEqual(instance.favorite_songs, {"Pack/Song"})
+        self.assertEqual(instance.playlist_names, ["Cool down"])
+
+    def test_favorite_only_change_on_sync_passes_changed_keys_none(self):
+        rows = self._rows_for(self.stats_a)
+        instance = self._make_loader(rows)
+        instance._read_profile_siblings(str(self.stats_a))
+        (self.profile_a / "favorites.txt").write_text(
+            "Pack/Song\nPack/Other\nPack/Third\n", encoding="utf-8")
+        self._run_sync(instance)
+        self._deliver(instance)
+        # The merge changed nothing, but the favorite set differs, so the
+        # delivery rebuilds everything instead of passing the empty set.
+        self.assertIsNone(
+            instance.on_library_changed.call_args.kwargs["changed_keys"])
+        self.assertEqual(instance.favorite_songs,
+                         {"Pack/Song", "Pack/Other", "Pack/Third"})
+        # Control: with no favorite change, the merge's empty set passes through.
+        instance.on_library_changed.reset_mock()
+        self._run_sync(instance)
+        self._deliver(instance)
+        self.assertEqual(
+            instance.on_library_changed.call_args.kwargs["changed_keys"], set())
+
+    def test_unreadable_favorites_reads_as_empty_and_the_load_still_shows(self):
+        (self.profile_a / "favorites.txt").write_bytes(b"\xff\xfe bad bytes")
+        rows = self._rows_for(self.stats_a)
+        instance = self._make_loader(rows)
+        seen = []
+        instance.on_library_changed = Mock(side_effect=lambda *a, **k: seen.append(
+            set(instance.favorite_songs)))
+        args, kwargs = self._run_load(instance, self.stats_a, [])
+        instance._loaded(*args, **kwargs)
+        self.assertEqual(seen, [set()])
+        self.assertEqual(len(instance.rows), 1)
+
+    def test_snapshot_schema_is_still_7_and_rows_carry_no_favorite_key(self):
+        self.assertEqual(stores.LIBRARY_CACHE_SCHEMA_VERSION, 7)
+        rows = self._rows_for(self.stats_a)
+        instance = self._make_loader(rows)
+        self._run_switch(instance)
+        self._deliver(instance)
+        snapshot = stores.SnapshotStore(
+            self.snapshot_path, app.HEADERS,
+            stores.LIBRARY_CACHE_SCHEMA_VERSION)
+        saved = snapshot.read(self.cache_dir, self.stats_b)
+        self.assertTrue(saved.loaded)
+        for row in saved.rows:
+            self.assertFalse(
+                [key for key in row if "favorite" in key.lower()],
+                f"a favorite key leaked into the snapshotted rows: {row!r}")
+
+
+class SwitchRollbackTests(_SwitchFixture, unittest.TestCase):
+    """The rollback contract (proposal 0027, §6): synchronous refusals
+    change nothing, and a partial merge leaves the explicit incomplete state."""
+
+    def test_synchronous_refusals_leave_stats_var_and_settings_on_the_old_profile(self):
+        rows = self._rows_for(self.stats_a)
+        cases = {}
+
+        def refusal(flag=None, cache=None, target=None):
+            instance = self._make_loader(rows)
+            if flag is not None:
+                setattr(instance, flag, True)
+            if cache is not None:
+                instance.cache_var.set(cache)
+            if target is not None:
+                target.unlink()
+            with patch.object(loader.threading, "Thread") as mock_thread:
+                started = instance.switch_scores(target or self.stats_b)
+            self.assertFalse(started)
+            mock_thread.assert_not_called()
+            self.assertEqual(instance.stats_var.get(), str(self.stats_a))
+            instance.save_settings.assert_not_called()
+            instance.on_switch_failed.assert_not_called()
+            self.assertFalse(instance._switch_in_flight)
+
+        refusal(flag="_scan_in_flight")
+        refusal(flag="_sync_in_flight")
+        refusal(cache=str(self.root / "OtherCache"))
+        refusal(target=self.stats_b)
+        # No library loaded: empty rows, no loaded paths.
+        instance = self._make_loader([])
+        instance.rows = []
+        instance.loaded_source_paths = None
+        with patch.object(loader.threading, "Thread") as mock_thread:
+            started = instance.switch_scores(self.stats_b)
+        self.assertFalse(started)
+        mock_thread.assert_not_called()
+        self.assertEqual(instance.stats_var.get(), str(self.stats_a))
+        instance.save_settings.assert_not_called()
+
+    def test_fault_injection_partial_merge(self):
+        # A scoreless old profile, a scored target: the merge rewrites
+        # the first row, then raises partway through.
+        self.stats_a.write_text(self.STATS_EMPTY, encoding="utf-8")
+        rows = self._rows_for(self.stats_a)
+        self.assertEqual(rows[0]["Best %"], "")
+        instance = self._make_loader(rows)
+        real_merge = loader.merge_scores
+
+        def failing_merge(rows_arg, scores, edit_index=None,
+                          machine_scores=None, machine_edit_index=None):
+            real_merge(rows_arg, scores, edit_index,
+                       machine_scores, machine_edit_index)
+            raise RuntimeError("injected partway through the merge")
+
+        with patch.object(loader, "merge_scores", failing_merge):
+            items = self._run_switch(instance)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0][0], "switch_failed")
+        _kind, args, kwargs = items[0]
+        self.assertTrue(kwargs["partial"])
+        self.assertEqual(kwargs["target"], str(self.stats_b))
+        with patch.object(loader, "messagebox") as mock_box:
+            self._deliver(instance)
+        # The selector revert hook runs with the attempted target.
+        instance.on_switch_failed.assert_called_once_with(str(self.stats_b))
+        # The explicit incomplete state, with the accepted wording.
+        self.assertEqual(
+            instance.status.get(),
+            "Profile switch incomplete — scores may be mixed. "
+            "Load / refresh to repair.")
+        mock_box.showerror.assert_called_once_with(
+            "Profile switch incomplete",
+            "The switch to Bob failed partway through, so some scores on "
+            "screen may already be from Bob. Load / refresh to re-read "
+            "the scores, or pick Bob again to retry the switch.")
+        # The rows are NOT claimed to be on the old profile: the first
+        # row already holds B's score.
+        self.assertEqual(rows[0]["Best %"], 97.5)
+        self.assertEqual(instance.stats_var.get(), str(self.stats_a))
+        self.assertEqual(instance.loaded_source_paths,
+                         (str(self.cache_dir), str(self.stats_a)))
+        # The asserted repair is NOT an ordinary Sync: syncing the
+        # scoreless old profile is refused by the no-scores guard.
+        items = self._run_sync(instance, stats_file=self.stats_a)
+        self.assertEqual(items[0][0], "scores_sync_failed")
+        self.assertEqual(items[0][1], SwitchGuardTests.NO_SCORES)
+        self.assertEqual(rows[0]["Best %"], 97.5)
+        # A full Load repairs it: the rows go back to the old profile's
+        # blank scores. The queued scores_sync_failed item is delivered
+        # first (its modal patched); the load itself is drained and
+        # delivered directly, since the poller routes progress items
+        # through a subscriptable progress bar.
+        with patch.object(loader, "messagebox"):
+            instance._poll_load_results()
+        args, kwargs = self._run_load(instance, self.stats_a, [])
+        instance._loaded(*args, **kwargs)
+        self.assertEqual(instance.rows[0]["Best %"], "")
+        # Picking the attempted target again retries the switch: the
+        # selector shows the old profile, so this is a fresh switch.
+        with patch.object(loader.threading, "Thread") as mock_thread:
+            started = instance.switch_scores(self.stats_b)
+        self.assertTrue(started)
+        mock_thread.assert_called_once()

@@ -2123,6 +2123,141 @@ class MachineScoresTests(unittest.TestCase):
         self.assertEqual(beginner["Machine Grade"], "★★★★")
 
 
+class ProfileDiscoveryTests(unittest.TestCase):
+    """Profile discovery (proposal 0027, D2): the profiles beside a
+    Stats.xml, derived from the Save folder, with DisplayName labels."""
+
+    @staticmethod
+    def _write_profile(local, folder, display=None, stats=True):
+        """One profile folder under LocalProfiles; returns its Stats.xml path."""
+        profile = local / folder
+        profile.mkdir(parents=True)
+        if stats:
+            (profile / "Stats.xml").write_text("<Stats/>", encoding="utf-8")
+        if display is not None:
+            (profile / "Editable.ini").write_text(
+                f"[Editable]\nDisplayName={display}\n", encoding="utf-8")
+        return profile / "Stats.xml"
+
+    def test_walk_finds_save_several_levels_deep_and_case_insensitively(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            local = root / "Games" / "ITGmania" / "save" / "LocalProfiles"
+            player = self._write_profile(local, "Ian_Pad")
+            self.assertEqual(
+                data.discover_profiles(player), [("Ian_Pad", "Ian_Pad")])
+
+    def test_listing_returns_sorted_pairs_and_skips_a_folder_without_stats(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            local = root / "Save" / "LocalProfiles"
+            self._write_profile(local, "Zed", display="Zed")
+            self._write_profile(local, "Amy", display="Amy")
+            self._write_profile(local, "NoStats", stats=False)
+            player = self._write_profile(local, "Ian_Pad")
+            self.assertEqual(
+                data.discover_profiles(player),
+                [("Amy", "Amy"), ("Ian_Pad", "Ian_Pad"), ("Zed", "Zed")])
+
+    def test_display_name_comes_from_editable_ini_with_folder_fallback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            local = root / "Save" / "LocalProfiles"
+            self._write_profile(local, "Ian_Pad", display="Ian")
+            self._write_profile(local, "Bare")
+            empty = local / "Empty"
+            empty.mkdir(parents=True)
+            (empty / "Stats.xml").write_text("<Stats/>", encoding="utf-8")
+            (empty / "Editable.ini").write_text(
+                "[Editable]\nDisplayName=\n", encoding="utf-8")
+            player = local / "Ian_Pad" / "Stats.xml"
+            self.assertEqual(
+                data.discover_profiles(player),
+                [("Bare", "Bare"), ("Empty", "Empty"), ("Ian_Pad", "Ian")])
+
+    def test_a_bad_editable_ini_falls_back_to_the_folder_name(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            local = root / "Save" / "LocalProfiles"
+            profile = local / "Ian_Pad"
+            profile.mkdir(parents=True)
+            (profile / "Stats.xml").write_text("<Stats/>", encoding="utf-8")
+            (profile / "Editable.ini").write_bytes(
+                b"[Editable]\nDisplayName=\xff\xfe\n")
+            self.assertEqual(
+                data.discover_profiles(profile / "Stats.xml"),
+                [("Ian_Pad", "Ian_Pad")])
+
+    def test_shared_display_names_show_the_folder_name_alongside(self):
+        self.assertEqual(
+            data.profile_display_values(
+                [("Ian_Pad", "Ian"), ("Ian_Pad_2", "Ian"),
+                 ("Amy", "Amy")]),
+            [("Ian (Ian_Pad)", "Ian_Pad"), ("Ian (Ian_Pad_2)", "Ian_Pad_2"),
+             ("Amy", "Amy")])
+
+    def test_no_save_folder_above_the_file_returns_an_empty_list(self):
+        self.assertEqual(
+            data.discover_profiles(Path("/tmp/Stats.xml")), [])
+        self.assertEqual(
+            data.discover_profiles(Path("Stats.xml")), [])
+
+    def test_a_missing_local_profiles_folder_returns_an_empty_list(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            save = root / "Save"
+            save.mkdir()
+            player = save / "Stats.xml"
+            player.write_text("<Stats/>", encoding="utf-8")
+            self.assertEqual(data.discover_profiles(player), [])
+
+    def test_resolving_a_folder_builds_its_path_under_the_same_save_tree(self):
+        player = Path("/Games/ITGmania/Save/LocalProfiles/Ian_Pad/Stats.xml")
+        self.assertEqual(
+            data.profile_stats_path(player, "Amy"),
+            Path("/Games/ITGmania/Save/LocalProfiles/Amy/Stats.xml"))
+        self.assertIsNone(
+            data.profile_stats_path(Path("/tmp/Stats.xml"), "Amy"))
+
+    def test_display_for_a_stats_path_reads_its_own_folder(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            local = root / "Save" / "LocalProfiles"
+            player = self._write_profile(local, "Ian_Pad", display="Ian")
+            self.assertEqual(
+                data.profile_display_for(player), ("Ian_Pad", "Ian"))
+            # Outside a Save tree the label still comes from the
+            # profile's own folder, not from a discovered list.
+            outside = root / "Elsewhere" / "Solo"
+            outside.mkdir(parents=True)
+            stats = outside / "Stats.xml"
+            stats.write_text("<Stats/>", encoding="utf-8")
+            (outside / "Editable.ini").write_text(
+                "[Editable]\nDisplayName=Solo Player\n", encoding="utf-8")
+            self.assertEqual(
+                data.profile_display_for(stats), ("Solo", "Solo Player"))
+            # A bare filename has no parent folder name: the stem is
+            # the folder.
+            self.assertEqual(
+                data.profile_display_for(Path("Stats.xml")),
+                ("Stats", "Stats"))
+
+    def test_rows_hold_player_scores_uses_best_percent_not_truthiness(self):
+        scored = {"Best %": 95.0, "Plays": 7, "Last played": "2026-02-01"}
+        zero = {"Best %": 0.0, "Plays": 1, "Last played": "2026-02-01"}
+        unscored = {"Best %": "", "Plays": 0, "Last played": ""}
+        plays_only = {"Best %": "", "Plays": 7, "Last played": "2026-02-01"}
+        no_field = {"Plays": 7}
+        self.assertTrue(data.rows_hold_player_scores([unscored, scored]))
+        self.assertTrue(data.rows_hold_player_scores([zero]))
+        self.assertFalse(data.rows_hold_player_scores([unscored]))
+        # Plays / Last played are written whenever the entry exists
+        # even without a score, so they do not count as a score.
+        self.assertFalse(data.rows_hold_player_scores([plays_only]))
+        self.assertFalse(data.rows_hold_player_scores([no_field]))
+        self.assertFalse(data.rows_hold_player_scores([]))
+
+
 class BpmTests(unittest.TestCase):
     def test_cache_exposes_bpm_range(self):
         with tempfile.TemporaryDirectory() as directory:

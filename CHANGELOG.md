@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Profile switching
+
+- A Profile dropdown sits in the top row, between the title and the status messages: picking another profile switches the scores to that profile without a full reload. Profiles are listed by the name in their `Editable.ini`, with the folder name alongside when two profiles share a name. Switching to a profile with no scores shows blank scores, and the next Load / refresh still re-reads the whole cache only when the switch could not save. (Proposal 0027.)
+
 ## 1.5.0 - 2026-12-05
 
 ### Upgrading from 1.4.0
