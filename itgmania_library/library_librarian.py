@@ -724,6 +724,7 @@ class LibraryApp:
             self.count_label, self._save_settings,
             self.distribution_panel.show_rows,
             on_open_row=self._open_song_page,
+            on_display_changed=self._refresh_song_page_navigation,
             is_active=lambda: not self._tree_view_active())
         self._filter.subscribe(self._table.refresh_on_filter_change)
         # The pack/series tree (Proposal 0025, stage 2): a separate
@@ -1102,22 +1103,25 @@ class LibraryApp:
     def _song_page_neighbours(self):
         """The songs around the open song page, in table order (issue #263).
 
-        The visible rows, deduped by "Course path", in the table's
-        display order — the same order refresh_table renders. Returns
-        (previous, current, next) course paths, with None at the ends;
-        all three None when the page's song is no longer in the visible
-        rows (the filter changed while the page was open), so the
-        buttons have no anchor and do nothing. A bare instance has no
-        table; that is no anchor either, not an error.
+        The visible rows, deduped by "Course path" at first
+        occurrence, in the table's display order — the same order
+        refresh_table renders. Returns (previous, current, next)
+        course paths, with None at the ends; all three None when the
+        page's song is no longer in the visible rows (the filter
+        changed while the page was open), so the buttons have no
+        anchor and do nothing. A bare instance has no table; that is
+        no anchor either, not an error.
         """
         course_path = getattr(self, "_song_page_course_path", None)
         table = getattr(self, "_table", None)
         if course_path is None or table is None:
             return None, None, None
         songs = []
+        seen = set()
         for visible_row in table.display_rows():
             path = visible_row.get("Course path")
-            if path and (not songs or songs[-1] != path):
+            if path and path not in seen:
+                seen.add(path)
                 songs.append(path)
         if course_path not in songs:
             return None, None, None
@@ -1137,6 +1141,12 @@ class LibraryApp:
         """
         previous, _current, following = self._song_page_neighbours()
         if action == "state":
+            # The tree view shows songs, not the flat table's order,
+            # so navigation would land somewhere unexpected: both
+            # buttons stay disabled while the tree is active. Tree-order
+            # navigation is a follow-up (issue #361).
+            if self._tree_view_active():
+                return False, False
             return (previous is not None, following is not None)
         target = None
         if action == "previous":
@@ -1152,6 +1162,18 @@ class LibraryApp:
             if visible_row.get("Course path") == target:
                 self._open_song_page(visible_row)
                 return
+
+    def _refresh_song_page_navigation(self):
+        """Re-read the open song page's Previous/Next state (issue #263).
+
+        The table calls this after every refresh — a sort, a filter
+        change, a load or a sync — so the page's buttons match the
+        live order instead of the order at fill time. A closed page,
+        or a bare instance, is a no-op.
+        """
+        page = getattr(self, "song_page", None)
+        if page is not None:
+            page.refresh_navigation()
 
     def _open_song_page_for_rows(self, rows):
         """Open the song page for a tree song row's chart rows.
@@ -1384,6 +1406,7 @@ class LibraryApp:
             self.tree_frame.pack_forget()
             self.table_frame.pack(side="left", fill="both", expand=True)
             self._table.refresh_table()
+        self._refresh_song_page_navigation()
         self._focus_active_view()
         self._apply_view_controls()
         self._save_settings()

@@ -1061,6 +1061,31 @@ class ChartsForSongTests(unittest.TestCase):
             [(row["Meter"], row["Chart"]) for row in got],
             [(10.0, "Alpha"), (10.0, "Zulu"), (13.0, "Alpha")])
 
+    def test_oversized_integer_meter_sorts_last(self):
+        # PR #360 review: a damaged snapshot can hold a Meter too big
+        # for float(); the sort key treats it as missing instead of
+        # raising while the song page opens.
+        rows = [
+            _row(Type="dance-single", Difficulty="Edit", Meter=10**400,
+                 Chart="Zulu"),
+            _row(Type="dance-single", Difficulty="Edit", Meter=5.0,
+                 Chart="Alpha"),
+        ]
+        got = media.charts_for_song(rows, SONG_DIR)
+        self.assertEqual([row["Meter"] for row in got], [5.0, 10**400])
+
+    def test_non_finite_meter_sorts_last(self):
+        # PR #360 review: #METER:nan; puts a NaN float in a row; the
+        # guard sorts it last. Removing the guard survives without this.
+        rows = [
+            _row(Type="dance-single", Difficulty="Edit",
+                 Meter=float("nan"), Chart="Zulu"),
+            _row(Type="dance-single", Difficulty="Edit", Meter=5.0,
+                 Chart="Alpha"),
+        ]
+        got = media.charts_for_song(rows, SONG_DIR)
+        self.assertEqual([row["Chart"] for row in got], ["Alpha", "Zulu"])
+
     def test_unknown_difficulty_sorts_last(self):
         rows = [_row(Difficulty="Impossible"), _row(Difficulty="Beginner")]
         got = media.charts_for_song(rows, SONG_DIR)

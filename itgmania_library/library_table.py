@@ -181,7 +181,8 @@ class LibraryTable:
 
     def __init__(self, parent, library_filter, dpi_scale, column_visibility,
                  group_visibility, saved_layout, count_label, save_settings,
-                 show_rows, on_open_row=None, is_active=None):
+                 show_rows, on_open_row=None, is_active=None,
+                 on_display_changed=None):
         self._parent = parent
         self._filter = library_filter
         self._dpi_scale = dpi_scale
@@ -192,6 +193,11 @@ class LibraryTable:
         self._show_rows = show_rows
         self._on_open_row = on_open_row
         self._is_active = is_active
+        # Called after every refresh_table (issue #263): the shell uses
+        # it to re-read the open song page's Previous/Next state, so
+        # the buttons match the live order after a sort or filter
+        # change instead of the order at fill time.
+        self._on_display_changed = on_display_changed
         # The render state refresh_table and _insert_batch keep between
         # batches. The rows themselves live in the filter (option C):
         # the table reads them through filter.library_rows().
@@ -685,6 +691,8 @@ class LibraryTable:
             self._apply_diff(visible, generation, selected_keys, key_cache,
                              changed_keys)
         self._show_rows(visible)
+        if self._on_display_changed is not None:
+            self._on_display_changed()
 
     def refresh_on_filter_change(self):
         """The filter's subscribed refresh (Proposal 0022, §4.4).

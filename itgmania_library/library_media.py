@@ -579,12 +579,18 @@ def _chart_sort_key(row):
 
 
 def _meter_sort_key(value):
-    """A meter as a sort key: a number sorts by itself, a missing or
-    non-numeric meter sorts last."""
+    """A meter as a sort key: a number sorts by itself; a missing,
+    non-numeric, or unrepresentable meter sorts last."""
     if isinstance(value, bool):
         return (1, 0.0)
     if isinstance(value, (int, float)):
-        return (0, value) if math.isfinite(value) else (1, 0.0)
+        try:
+            return (0, value) if math.isfinite(value) else (1, 0.0)
+        except OverflowError:
+            # A damaged snapshot can hold an integer too big for
+            # float() (PR #360 review): it is unrepresentable, so it
+            # sorts last instead of blocking the song page.
+            return (1, 0.0)
     try:
         return (0, float(value))
     except (TypeError, ValueError):

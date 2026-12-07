@@ -311,6 +311,28 @@ class SongPage:
         for child in self._charts_frame.winfo_children():
             child.destroy()
         self._build_chart_grid(song.get("charts") or [], song.get("opened"))
+        self.refresh_navigation()
+        play_state = ("normal" if self.on_play is not None
+                      and media.music is not None else "disabled")
+        self._play_button.configure(state=play_state)
+        # Nothing is playing after a fill (show() stops any preview
+        # first), so Stop stays disabled until Play starts one.
+        self._stop_button.configure(state="disabled")
+        folder_state = ("normal" if self.on_open_folder is not None
+                        and media.folder is not None else "disabled")
+        self._folder_button.configure(state=folder_state)
+
+    def refresh_navigation(self):
+        """Re-read the Previous/Next state and update the buttons
+        (issue #263).
+
+        Called after a fill and whenever the table's order or visible
+        rows change while the page is open, so the buttons match the
+        live order instead of the order at fill time. A closed page
+        is a no-op.
+        """
+        if self.window is None or not self.window.winfo_exists():
+            return
         # Previous/Next (issue #263): the buttons ask the table where
         # this song sits, so they disable at the ends of the list — and
         # where there is no table to ask, they stay disabled.
@@ -322,15 +344,6 @@ class SongPage:
             state="normal" if has_previous else "disabled")
         self._next_button.configure(
             state="normal" if has_next else "disabled")
-        play_state = ("normal" if self.on_play is not None
-                      and media.music is not None else "disabled")
-        self._play_button.configure(state=play_state)
-        # Nothing is playing after a fill (show() stops any preview
-        # first), so Stop stays disabled until Play starts one.
-        self._stop_button.configure(state="disabled")
-        folder_state = ("normal" if self.on_open_folder is not None
-                        and media.folder is not None else "disabled")
-        self._folder_button.configure(state=folder_state)
 
     def _on_charts_frame_configure(self, _event):
         """The chart labels changed size: follow them with the canvas.
