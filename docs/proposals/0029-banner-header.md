@@ -1,0 +1,64 @@
+# Implementation Proposal: Tree-view banner header
+
+| | |
+|---|---|
+| **Status** | Draft — for review |
+| **Author** | Muse (Muse Spark 1.3) |
+| **Date** | 2026-12-07 |
+| **Base** | main `a5fc674` (PR #364 merged) |
+| **Related** | Issue #350 (the banner strip's look, owner's open call); Proposal 0025 (pack and series view — stage 3 built the strip) |
+
+---
+
+The tree view's banner strip becomes a fixed-height header above the tree instead of a variable-width panel beside it. Banners are shown contained at 80 pixels tall — native size for a standard 256×80 banner — with the pack's title, folder name and song count beside the banner, and the header never moves when the selection changes. The tree keeps the full width of the frame at every window size. The one real decision is the header's contract: fixed height, contain-fit, text beside the banner.
+
+## 1. Background and Goal
+
+The strip's look is the owner's open call (issue #350): a white panel whose width swings with each banner, from about 57 pixels at the 900-pixel minimum window with the distribution panel open to the 700-pixel cap, so the tree is squeezed differently on every selection and the panel visibly jumps. The goal is a header that does not move: fixed height, full width, banners normalized to one size, and the tree always full-width. Done means selecting packs with different banners leaves the header and the tree geometry exactly where they were, and the strip's width-protection machinery is gone because there is nothing left to protect.
+
+On modularity: BannerStrip stays a component with the same constructor and the same inputs; only its layout contract changes, from a side panel to a header. It still owns banner display and knows nothing about the tree's rows beyond what `show()` is given, and the tree still knows nothing about how banners are decoded. No new boundary is created and no coupling is added.
+
+## 2. Current State (measured on main `a5fc674`)
+
+BannerStrip lives in `itgmania_library/library_tree.py:81–406`, constructed by `LibraryTree._build_tree` (`library_tree.py:465–510`). The strip's frame packs `side="right", fill="y"` in the tree's parent frame; the tree container packs after it, `side="left", fill="both", expand=True`, and the strip is built first so it gets its requested width before the expanding container takes the remainder (pinned by `test_the_strip_is_packed_before_the_tree_container`).
+
+The sizing is width-driven. The banner's display box is up to 700×700 canonical units (`_STRIP_MAX_WIDTH`, `_STRIP_MAX_HEIGHT`), further capped so the tree keeps its minimum width: `_TREE_MIN_WIDTH` is 500, the column sum (280 + 160 + 60), measured at about 519 pixels with the scrollbar and border at 100% DPI. With the distribution panel open at the 900-pixel minimum window the frame is about 557 pixels, so the strip shrinks to about 57. The placeholder defaults to 256 wide (`_STRIP_DEFAULT_WIDTH`). Banners are scaled by `images.resize_to_fit` (`library_images.py:67`), which contains — aspect preserved, never cropped, never enlarged — and cached by the ImageCache keyed on (path, box), so a resize re-decodes. The title, folder and count labels sit below the image and wrap at the banner's display width (`_set_text_width`); a long title used to widen the strip past the banner and hide the tree entirely. A `<Configure>` binding re-fits the banner when the frame's width changes, with a generation bump that makes a decode in flight for the old box stale. A shrink clears the old photo at once so the strip does not stay wide until the new size decodes.
+
+Coupling inventory: BannerStrip takes `(parent, dpi_scale, image_cache=None)`; LibraryTree calls `show(banner_path, title, folder, count)` from its selection handler, `clear()` on rebuild, and `set_tree_min_width(width)` once the tree and scrollbar exist; the strip reads the parent's width through `_available_width` and binds `<Configure>` on the parent. It touches no settings key and no file format. Tests: `tests/test_library_tree.py` — `BannerStripTests` (line 832), `BannerStripWidthTests` (line 1071) and `TreePackOrderTests` (line 349), about 15 strip or banner tests. The song page's banner display is a separate path with its own 700-pixel cap and is not involved.
+
+## 3. The Decision: the header contract
+
+The recommendation is a fixed-height header, 80 canonical pixels tall, with banners contained to fit, never enlarged and never cropped, the banner left-aligned and the text beside it wrapping at the remaining width, on the strip's existing white panel.
+
+- **Fixed height 80, recommended.** 80 is native size for a standard 256×80 banner, so the common case displays 1:1; a taller banner scales down to it, a shorter one centers in it. A taller header (for example 120) was considered and is not the recommendation: it only adds empty space for the common case, and vertical space is the scarce axis at the 550-pixel minimum window height. The exact value is open question Q1.
+- **Contain-fit, never enlarge, never crop, recommended.** Banners are a pack's identity; cropping would cut wide banners' edges, and the song page already shows banners uncropped, so the two views would disagree about what a banner looks like. Enlarging small banners would blur them, and today's rule never enlarges — there is no complaint about small banners, only about the swinging width.
+- **Text beside the banner, recommended.** The title, folder and count stack in a frame to the banner's right and wrap at that frame's width. Text below the banner was considered and is not the recommendation: it makes the header about 140 pixels tall and eats a quarter of the tree at the minimum window, and the text would still wrap at the full width rather than beside the image.
+- **White panel kept, recommended.** The strip is white today; keeping it separates the header from the tree visually. Whether to keep it is open question Q3.
+
+## 4. Recommended Design in Detail
+
+BannerStrip keeps owning banner display — decode, cache, placeholder, labels — and LibraryTree keeps owning the tree. The constructor contract is unchanged: `(parent, dpi_scale, image_cache=None)`. The one-sentence description a standalone reader needs first: BannerStrip shows the selected row's banner at a fixed height with its title, folder and song count beside it.
+
+Layout: the strip's frame packs `side="top", fill="x"` in the same parent frame it uses today, and the tree container packs after it, `fill="both", expand=True`, so the tree takes the remaining height. The strip is still built first, so the existing pack-order test updates its expectation from `["right", "left"]` to `["top", "left"]`.
+
+Sizing: a new constant `_HEADER_HEIGHT = 80` in canonical 100% units, scaled by DPI as the other constants are. The decode box is (frame width, 80); `resize_to_fit` contains the banner in it, so a standard banner displays at native size, a wider banner scales down to the height, and a shorter banner stays short and centers vertically in the image label, which holds a fixed 80-pixel height — that is what makes the header fixed rather than banner-driven. The text frame sits beside the banner, takes the remaining width, and the three labels wrap at its width. The placeholder "No banner" shows in the same fixed-height label, so the header is 80 pixels tall with no banner too.
+
+What goes away: `_STRIP_MAX_WIDTH`, `_STRIP_MAX_HEIGHT`, `_STRIP_DEFAULT_WIDTH`, `_TREE_MIN_WIDTH`, `_display_box`'s width cap, `set_tree_min_width`, `_tree_min_width`, and the placeholder width cap — the tree always gets the full frame width, so there is no minimum to protect. What stays: the worker decode with its generation guards, the ImageCache keyed by (path, box), the `<Configure>` re-fit, which now fires only when the box changes — in practice only for banners wider than the frame at 80 pixels tall, since a standard banner's box is stable across width-only resizes — and `clear()` on rebuild.
+
+## 5. What Does Not Change
+
+The song page's banner display; the decode and cache pipeline; the selection wiring (`<<TreeviewSelect>>` into `show()`); the placeholder behaviour; the tree's columns, sorting, filter and distribution-panel push; the 900×550 minimum window; no settings key; no file format. The tree loses about 80 pixels of vertical space at the minimum window — that is the cost of the header, and it is the only behaviour change beyond the strip itself.
+
+## 6. Test Plan (for the implementation PR)
+
+One implementation PR, single stage — the strip is one component. The behaviour tests (selection shows the banner, placeholder for a folder or non-image, clear on rebuild, uncached banner enqueued for the worker) run unchanged first to prove the decode path still works, then: the pack-order test updates its expectation to `["top", "left"]`; `BannerStripWidthTests` is rewritten as fixed-height tests (a banner displays at most 80 tall; a wide banner scales to the height; a small banner is not enlarged; the box is stable across width-only resizes; the placeholder holds the fixed height); the two wrap tests are rewritten (a long title wraps at the text frame's width, not the banner's); new tests pin that the header height is 80 for a tall banner, a short banner and no banner, and that the tree container takes the full frame width with no minimum-width cap applied. Full-suite expectation: 1688 OK, 1 skip at the base, plus the new and rewritten tests. Live smoke for the owner, not assigned: open the tree view, select packs with different banners, confirm the header stays put and the tree keeps full width, and check at the 900-pixel minimum window.
+
+## 7. Open Questions for Reviewers
+
+- **Q1.** The fixed height — 80 canonical pixels, recommended because it is native size for a standard 256×80 banner. Confirm, or pick another value?
+- **Q2.** Text beside the banner, recommended, or below it?
+- **Q3.** Keep the white panel for the header, recommended, or drop it to the tree's background?
+
+---
+
+*Written by Muse (Muse Spark 1.3).*
