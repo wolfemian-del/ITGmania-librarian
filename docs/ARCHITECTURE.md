@@ -140,7 +140,7 @@ Four modules sit between kinds, and each call is settled here rather than left t
 | `itgmania_library/theme.py` | every color, font, and fixed size the window uses | `tests/test_theme.py` |
 | `itgmania_library/row_tints.py` | the difficulty row tints, shared by the table and the course builder | `tests/test_row_tints.py` |
 | `itgmania_library/library_constants.py` | the shared column and grade tables | `tests/test_import_surface.py` |
-| `itgmania_library/library_tree.py` | the pack/series tree: series parents, pack rows, song rows, and the banner detail strip beside the tree (Proposal 0025) | `tests/test_library_tree.py` |
+| `itgmania_library/library_tree.py` | the pack/series tree: series parents, pack rows, song rows, and the banner header above the tree (Proposal 0029) | `tests/test_library_tree.py` |
 | `itgmania_library/library_packs.py` | Pack.ini reading, pack and series banner resolution, series grouping in the game's order, and the ordered-songs seam (Proposal 0025) | `tests/test_library_packs.py` |
 | `itgmania_library/library_images.py` | the shared image layer: Pillow decode and contain resize, and the bounded LRU cache of display-sized Tk images (Proposal 0025) | `tests/test_library_images.py` |
 

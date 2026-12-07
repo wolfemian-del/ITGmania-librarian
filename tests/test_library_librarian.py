@@ -2227,17 +2227,31 @@ class LiveBannerStripTests(unittest.TestCase):
                 banner = Path(directory) / "banner.png"
                 Image.new("RGB", (400, 200), (200, 30, 30)).save(
                     banner)
-                application = self._make_app(root, directory)
-                application.show_tree_view.set(True)
-                application._switch_view()
-                root.update()
-                application._pack_data = {
+                pack_data = {
                     "Alpha": packs.PackInfo(
                         pack="Alpha", series="S",
                         display_title="Alpha", sort_title="Alpha",
                         folder=Path(directory),
                         folders=(Path(directory),),
                         banner_path=banner)}
+                # The pack-data read runs on a worker thread: the
+                # worker must return this fixture, not the real disk
+                # read — the temp dir has no Pack.ini, so the real
+                # read drops the banner, the delivery rebuilds the
+                # tree with no banner, and the selection shows the
+                # placeholder instead of queuing the decode. (The
+                # same race the header test patches around; this test
+                # failed consistently in the sandbox until patched.)
+                snapshot = patch.object(library_packs,
+                                        "read_pack_data")
+                snapshot_mock = snapshot.start()
+                self.addCleanup(snapshot.stop)
+                snapshot_mock.return_value = pack_data
+                application = self._make_app(root, directory)
+                application.show_tree_view.set(True)
+                application._switch_view()
+                root.update()
+                application._pack_data = pack_data
                 application._filter.set_rows(
                     LiveTreeViewSwitchTests._rows(("Song A", "Alpha")))
                 root.update()

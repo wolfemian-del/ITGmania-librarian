@@ -1301,6 +1301,13 @@ class BannerHeaderTests(unittest.TestCase):
             widths = [c.kwargs.get("wraplength")
                       for c in strip._title_label.configure.call_args_list]
             self.assertIn(824, widths)
+            # The placeholder is shown, not just an empty image
+            # slot: the label's text is "No banner" (PR #366,
+            # Revision 2: Codex).
+            self.assertIn(
+                {"image": "", "text": "No banner"},
+                [c.kwargs for c in
+                 strip._image_label.configure.call_args_list])
             strip._on_decoded(strip._generation, banner, (644, 80),
                               None)
             self.assertIsNone(strip._image)
@@ -1312,16 +1319,23 @@ class BannerHeaderTests(unittest.TestCase):
         # on a grow the old photo is narrower than the new box, so
         # it fits beside the text and stays up while the new size
         # decodes — and a failed decode leaves it up too.
+        def photo_factory(image):
+            photo = Mock()
+            photo.width.return_value = image.size[0]
+            return photo
         with tempfile.TemporaryDirectory() as directory:
             banner = write_image(Path(directory) / "banner.png",
                                  size=(256, 80))
-            cache = images.ImageCache(
-                Mock(side_effect=lambda i: f"photo-{i.size}"))
+            cache = images.ImageCache(photo_factory)
             strip, _label = make_strip(cache, parent_width=900)
             strip._queue = Mock()
             cache.get(banner, (644, 80))
             strip.show(banner, "A", "a", 1)
             self.assertIsNotNone(strip._image)
+            # The old photo is 256 wide — narrower than the 1744
+            # box the grown frame will ask for, so it fits beside
+            # the text (PR #366, Revision 2: ChatGPT-6).
+            self.assertEqual(strip._photo_width(strip._image), 256)
             strip._parent.winfo_width.return_value = 2000
             strip._on_parent_resized(Mock())
             self.assertIsNotNone(strip._image)
