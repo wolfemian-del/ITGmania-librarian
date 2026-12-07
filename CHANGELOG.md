@@ -10,6 +10,10 @@
 
 - A Profile dropdown sits in the top row, between the title and the status messages: picking another profile switches the scores to that profile without a full reload. Profiles are listed by the name in their `Editable.ini`, with the folder name alongside when two profiles share a name. Switching to a profile with no scores shows blank scores. If a switch cannot save — the snapshot, the refresh manifest, or the settings — the status line says which part failed and what happens next: a failed settings save means the saved snapshot will not restore on the next start, so a Load / refresh is needed, which loads the previous profile. (Proposal 0027.)
 
+### Load
+
+- If saving `settings.json` fails while a library is loading, the status line now says so in the final message instead of losing the warning under the loading message. (Issue #359.)
+
 ## 1.5.0 - 2026-12-05
 
 ### Upgrading from 1.4.0
