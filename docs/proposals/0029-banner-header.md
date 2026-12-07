@@ -2,13 +2,23 @@
 
 | | |
 |---|---|
-| **Status** | Draft — for review |
+| **Status** | Accepted — approved by the owner on 2026-12-07, with the review resolutions below |
 | **Author** | Muse (Muse Spark 1.3) |
 | **Date** | 2026-12-07 |
 | **Base** | main `a5fc674` (PR #364 merged) |
 | **Related** | Issue #350 (the banner strip's look, owner's open call); Proposal 0025 (pack and series view — stage 3 built the strip) |
 
 ---
+
+## Review resolutions (2026-12-07)
+
+Grok reviewed the draft (Approve) and Revision 1 (Approve stands); Greptile reviewed the draft with three P2s, all addressed in Revision 1. The owner accepted the proposal on 2026-12-07, settling the open questions as follows.
+
+- **Q1 — fixed height: 80 canonical pixels, confirmed.** Grok's recommendation; the owner accepted it with the proposal. Native size for a standard 256×80 banner.
+- **Q2 — text placement: beside the banner, confirmed.** Grok's recommendation; the owner accepted it with the proposal.
+- **Q3 — panel background: table background, answered by the owner in Revision 1.** The white was a placeholder color, not a conscious UI decision. The header adopts `BG_TABLE` (`#151d28`) with the theme's text colors on its labels for the time being; proper theming integration, a dedicated token for the panel, is follow-up work. This overruled Grok's recommendation to keep the white panel.
+- **Amendment from Greptile's review (Revision 1):** the decode box reserves 256 canonical pixels for the text frame; the outer header frame is pinned at 80 pixels with propagation off; the stable-box claim is corrected to the fitted size.
+- **Amendment from Grok's Revision 1 review (recorded in §4):** if the frame is ever narrower than the reserve, the banner box width clamps to at least 1 pixel and the text frame takes the rest; the placeholder "No banner" uses the same themed foreground as the labels.
 
 ## Revision 1 (2026-12-07, from Grok's review, Greptile's review, and the owner's Q3 answer)
 
@@ -51,7 +61,7 @@ BannerStrip keeps owning banner display — decode, cache, placeholder, labels �
 
 Layout: the strip's frame packs `side="top", fill="x"` in the same parent frame it uses today, and the tree container packs after it, `fill="both", expand=True`, so the tree takes the remaining height. The strip is still built first, so the existing pack-order test updates its expectation from `["right", "left"]` to `["top", "left"]`. The header's background is the table background color (`theme.BG_TABLE`); the title, folder and count labels take the theme's text colors. The hardcoded white goes away with the side strip.
 
-Sizing: a new constant `_HEADER_HEIGHT = 80` in canonical 100% units, scaled by DPI as the other constants are. The decode box is (frame width − 256, 80): 256 canonical pixels are reserved for the text frame before the banner is sized (`_TEXT_RESERVE_WIDTH = 256`, the old strip's default width — a width already proven to hold titles readably in this app), so a wide banner cannot take the text's room, and a standard 256×80 banner still fits at native size at the 900-pixel minimum (557 − 256 = 301). `resize_to_fit` contains the banner in that box, so a wider banner scales down to the height, and a shorter banner stays short and centers vertically in the image label. The image label carries a fixed height of 80 canonical pixels, set after DPI scaling — a bare label would size to its image or text, so without this a short banner or the placeholder would collapse the header — and the outer header frame is itself fixed at 80 with geometry propagation off, so wrapped text that exceeds it is clipped rather than growing the header. The text frame sits beside the banner, takes the remaining width, and the three labels wrap at its width. The placeholder "No banner" shows in the same fixed-height label, so the header is 80 pixels tall with no banner too.
+Sizing: a new constant `_HEADER_HEIGHT = 80` in canonical 100% units, scaled by DPI as the other constants are. The decode box is (frame width − 256, 80): 256 canonical pixels are reserved for the text frame before the banner is sized (`_TEXT_RESERVE_WIDTH = 256`, the old strip's default width — a width already proven to hold titles readably in this app), so a wide banner cannot take the text's room, and a standard 256×80 banner still fits at native size at the 900-pixel minimum (557 − 256 = 301). If the frame is ever narrower than the reserve, the banner box width clamps to at least 1 pixel — the same floor today's width cap uses — and the text frame takes the rest. `resize_to_fit` contains the banner in that box, so a wider banner scales down to the height, and a shorter banner stays short and centers vertically in the image label. The image label carries a fixed height of 80 canonical pixels, set after DPI scaling — a bare label would size to its image or text, so without this a short banner or the placeholder would collapse the header — and the outer header frame is itself fixed at 80 with geometry propagation off, so wrapped text that exceeds it is clipped rather than growing the header. The text frame sits beside the banner, takes the remaining width, and the three labels wrap at its width. The placeholder "No banner" shows in the same fixed-height label, in the same themed foreground, so the header is 80 pixels tall with no banner too.
 
 What goes away: `_STRIP_MAX_WIDTH`, `_STRIP_MAX_HEIGHT`, `_STRIP_DEFAULT_WIDTH`, `_TREE_MIN_WIDTH`, `_display_box`'s width cap, `set_tree_min_width`, `_tree_min_width`, the placeholder width cap, and the hardcoded white background — the tree always gets the full frame width, so there is no minimum to protect. What stays: the worker decode with its generation guards, the ImageCache keyed by (path, box), the `<Configure>` re-fit, and `clear()` on rebuild. On the re-fit, the draft's stable-box claim is corrected (Revision 1): the fitted size is stable across width-only resizes for a standard banner, but the box tuple changes with the frame width, so the re-fit still fires and re-decodes when the box changes — exactly as today — and the re-decode produces the same image. A width-only resize therefore still costs a decode; it does not change what is displayed.
 
@@ -63,10 +73,10 @@ The song page's banner display; the decode and cache pipeline; the selection wir
 
 One implementation PR, single stage — the strip is one component. The behaviour tests (selection shows the banner, placeholder for a folder or non-image, clear on rebuild, uncached banner enqueued for the worker) run unchanged first to prove the decode path still works, then: the pack-order test updates its expectation to `["top", "left"]`; `BannerStripWidthTests` is rewritten as fixed-height tests (a banner displays at most 80 tall; a wide banner scales to the height; a small banner is not enlarged; the displayed image is unchanged across width-only resizes; the placeholder holds the fixed height); the two wrap tests are rewritten (a long title wraps at the text frame's width, not the banner's); new tests pin that the header height is 80 for a tall banner, a short banner and no banner, and that the tree container takes the full frame width with no minimum-width cap applied. Revision 1 adds three cases: a banner wider than the frame at 80 pixels tall leaves the text frame its 256 pixels and the text visible; a long title and folder at the minimum window leave the header at 80 pixels; a width-only resize re-fits and the displayed image is unchanged. Full-suite expectation: 1688 OK, 1 skip at the base, plus the new and rewritten tests. Live smoke for the owner, not assigned: open the tree view, select packs with different banners, confirm the header stays put and the tree keeps full width, and check at the 900-pixel minimum window.
 
-## 7. Open Questions for Reviewers
+## 7. Open Questions — Resolved
 
-- **Q1.** The fixed height — 80 canonical pixels, recommended because it is native size for a standard 256×80 banner. Confirm, or pick another value?
-- **Q2.** Text beside the banner, recommended, or below it?
+- **Q1.** The fixed height — **80 canonical pixels, confirmed** on acceptance (Grok's recommendation).
+- **Q2.** Text beside the banner, **confirmed** on acceptance (Grok's recommendation).
 - **Q3.** Answered by the owner (Revision 1): the white was a placeholder color, not a conscious UI decision — the header adopts the table background color (`BG_TABLE`) with the theme's text colors for now, and proper theming integration is follow-up work.
 
 ---
