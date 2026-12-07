@@ -1090,12 +1090,16 @@ class ChartsForSongTests(unittest.TestCase):
         # PR #360 Revision 1 re-review: a damaged snapshot can hold
         # "nan" or "-inf" as a string Meter; the guard sorts it last
         # like a non-finite number. Removing the check puts the
-        # "nan" chart first instead of last.
+        # "nan" chart first instead of last. The "abc" row pins the
+        # ValueError catch: without it, float() raises out of
+        # charts_for_song instead of sorting the chart last.
         rows = [
             _row(Type="dance-single", Difficulty="Edit",
                  Meter="nan", Chart="Zulu"),
             _row(Type="dance-single", Difficulty="Edit",
                  Meter="-inf", Chart="Yankee"),
+            _row(Type="dance-single", Difficulty="Edit",
+                 Meter="abc", Chart="Xray"),
             _row(Type="dance-single", Difficulty="Edit", Meter=5.0,
                  Chart="Alpha"),
             _row(Type="dance-single", Difficulty="Edit", Meter=3.0,
@@ -1103,7 +1107,7 @@ class ChartsForSongTests(unittest.TestCase):
         ]
         got = media.charts_for_song(rows, SONG_DIR)
         self.assertEqual([row["Chart"] for row in got],
-                         ["Bravo", "Alpha", "Yankee", "Zulu"])
+                         ["Bravo", "Alpha", "Xray", "Yankee", "Zulu"])
 
     def test_unknown_difficulty_sorts_last(self):
         rows = [_row(Difficulty="Impossible"), _row(Difficulty="Beginner")]
