@@ -2,11 +2,23 @@
 
 | | |
 |---|---|
-| **Status** | Draft — for review |
+| **Status** | Accepted — approved by the owner on 2026-12-07, with the review resolutions below |
 | **Author** | Muse Spark 1.3 |
 | **Date** | 2026-12-07 |
 | **Base** | main `13a3b44` (merge of PR #358, profile switching) |
 | **Related** | Issues #259, #263, #361; Proposal 0011; Proposal 0025; PR #360 |
+
+## Review resolutions (2026-12-07)
+
+- **Grok — Approve (review `6220486795`):** §4 matches the implementation in PR #360 head `9684ef5` (checked claim by claim); the §2 measured-on-main claims are correct (0 occurrences each, construction at `:703`, open at `:1045`); the §3 rejected alternatives are fairly stated, including three callbacks, which he calls defensible but not clearly better; Q1 and Q2 resolved as recommended below. One optional nit — §5 could mislead a reader skimming only that section into thinking PR #360 leaves the grid alone — applied as Revision 1.
+- **Greptile — 5/5, no findings.** CI 8/8 green on the head.
+- **Q1 (one callback vs three):** resolved — one callback, as recommended. Grok agrees: the protocol is closed, unknown actions do nothing, and a single optional parameter keeps the constructor list short.
+- **Q2 (tree-view disable):** resolved — the disable stands, with tree-order navigation left to #361. Grok agrees: enabling flat-table neighbours while the tree is visible would move the user to a song that is not the visual neighbour.
+- **Owner (Ian, 2026-12-07):** accepted; merges PR #362 then PR #360 in sequence.
+
+## Revision 1 (2026-12-07, from Grok's review)
+
+- §5 prefixed with "By this contract," so a reader skimming only that section cannot mistake it for a claim about PR #360 as a whole.
 
 ---
 
@@ -49,7 +61,7 @@ Legibility: the song page shows one song and asks the shell — through one call
 
 ## 5. What Does Not Change
 
-The chart grid, the sort order, and the media/preview callbacks are untouched. No settings key is added and the snapshot schema stays 7. The tree view's contents do not change, and navigation does not follow tree order (that is issue #361). The course builder and everything outside the song page are untouched.
+By this contract, the chart grid, the sort order, and the media/preview callbacks are untouched. No settings key is added and the snapshot schema stays 7. The tree view's contents do not change, and navigation does not follow tree order (that is issue #361). The course builder and everything outside the song page are untouched.
 
 ## 6. Test Plan (for the implementation PR)
 
@@ -62,7 +74,7 @@ The implementation in PR #360 is checked against this contract by:
 - Mutations for the contract: the dedupe drop, the display-changed callback dropped, the tree gate dropped, and the view-switch refresh dropped are each killed by exactly their tests. Full suite 1684 OK, 1 skip under Xvfb.
 - The owner's Windows smoke: Next to the end under a Difficulty sort; sort or filter with the page open; tree view and back; the bold opened row.
 
-## 7. Open Questions for Reviewers
+## 7. Open Questions — Resolved
 
 - **Q1.** Is the single-callback string protocol the right shape, or should the three actions be three callbacks? Recommendation: one callback — the constructor already carries three media callbacks, and the protocol is closed.
 - **Q2.** Does the tree-view disable stand, with tree-order navigation as the follow-up in #361? Recommendation: yes — navigation follows the flat table, and the tree shows a different order.
