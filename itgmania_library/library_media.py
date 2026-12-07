@@ -592,9 +592,13 @@ def _meter_sort_key(value):
             # sorts last instead of blocking the song page.
             return (1, 0.0)
     try:
-        return (0, float(value))
+        converted = float(value)
     except (TypeError, ValueError):
         return (1, 0.0)
+    # A damaged snapshot can also hold "nan" or "-inf" as a string
+    # (PR #360 Revision 1 re-review): the converted number gets the
+    # same finite check as a numeric meter.
+    return (0, converted) if math.isfinite(converted) else (1, 0.0)
 
 
 @dataclasses.dataclass(frozen=True)

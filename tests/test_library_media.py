@@ -1086,6 +1086,25 @@ class ChartsForSongTests(unittest.TestCase):
         got = media.charts_for_song(rows, SONG_DIR)
         self.assertEqual([row["Chart"] for row in got], ["Alpha", "Zulu"])
 
+    def test_non_finite_string_meter_sorts_last(self):
+        # PR #360 Revision 1 re-review: a damaged snapshot can hold
+        # "nan" or "-inf" as a string Meter; the guard sorts it last
+        # like a non-finite number. Removing the check puts the
+        # "nan" chart first instead of last.
+        rows = [
+            _row(Type="dance-single", Difficulty="Edit",
+                 Meter="nan", Chart="Zulu"),
+            _row(Type="dance-single", Difficulty="Edit",
+                 Meter="-inf", Chart="Yankee"),
+            _row(Type="dance-single", Difficulty="Edit", Meter=5.0,
+                 Chart="Alpha"),
+            _row(Type="dance-single", Difficulty="Edit", Meter=3.0,
+                 Chart="Bravo"),
+        ]
+        got = media.charts_for_song(rows, SONG_DIR)
+        self.assertEqual([row["Chart"] for row in got],
+                         ["Bravo", "Alpha", "Yankee", "Zulu"])
+
     def test_unknown_difficulty_sorts_last(self):
         rows = [_row(Difficulty="Impossible"), _row(Difficulty="Beginner")]
         got = media.charts_for_song(rows, SONG_DIR)
