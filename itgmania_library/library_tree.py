@@ -362,13 +362,17 @@ class BannerStrip:
         a width change changes the box and re-fits (a height-only
         change does nothing). The generation bump makes a decode
         already in flight for the old box stale, so it never
-        displays, and the current photo stays up while the new one
-        decodes — the header is full-width, so the old photo
-        squeezes nothing.
+        displays. The current photo stays up while the new one
+        decodes on a grow — but on a shrink it is cleared at once:
+        a photo fitted for the wide frame is wider than the
+        narrowed header and would push the text frame out of it,
+        and a failed decode would leave it there indefinitely
+        (PR #366, Revision 1: Codex and Gemini 4 Hydrogen).
         """
         box = self._display_box()
         if box == self._box:
             return
+        shrinking = box[0] < self._box[0]
         self._box = box
         if self._banner_path is None or self._cache is None:
             self._show_placeholder()
@@ -378,6 +382,12 @@ class BannerStrip:
         if photo is not None:
             self._display(photo)
             return
+        if shrinking:
+            # Give up the old width at once: the old photo would
+            # keep the header wide until the new size decodes, and
+            # a failed decode would leave it there indefinitely.
+            # The placeholder sits at the new width meanwhile.
+            self._show_placeholder()
         self._queue.put((self._generation, self._banner_path, box))
 
     def _set_text_width(self, width):

@@ -4,7 +4,7 @@
 
 ### Pack/Series tree
 
-- The tree view's banner strip is now a fixed-height header above the tree: the banner is contained to 80 pixels tall with the pack's title, folder and song count beside it, and the tree keeps its full width no matter how wide the selected banner is. The header uses the theme's table background and text colors instead of the white panel. (Proposal 0029.)
+- The tree view's banner strip is now a fixed-height header above the tree: the banner is contained to 80 pixels tall with the selected series or pack's title, folder and song count beside it, and the tree keeps its full width no matter how wide the selected banner is. The header uses the theme's table background and text colors instead of the white panel. (Proposal 0029.)
 
 ### Song page
 

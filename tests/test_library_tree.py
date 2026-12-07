@@ -1268,32 +1268,70 @@ class BannerHeaderTests(unittest.TestCase):
             strip._queue.put.assert_called_with(
                 (generation + 1, banner, (644, 80)))
 
-    def test_a_resize_keeps_the_photo_until_the_new_size_arrives(self):
-        # A shrink used to clear the photo at once (issue #303,
-        # Revision 2): the old photo kept the side strip wide until
-        # the new size decoded. The header is full-width, so the old
-        # photo squeezes nothing — it stays up while the new size
-        # decodes, and a failed decode leaves it up too.
+    def test_a_shrink_clears_the_photo_at_once(self):
+        # PR #366, Revision 1 (Codex, Gemini 4 Hydrogen): a shrink
+        # used to keep the old photo while the new size decoded —
+        # but a photo fitted for the wide frame is wider than the
+        # narrowed header and pushes the text frame out of it, and
+        # a failed decode would leave it there indefinitely. So a
+        # shrink with a cache miss clears the photo at once.
+        def photo_factory(image):
+            photo = Mock()
+            photo.width.return_value = image.size[0]
+            return photo
         with tempfile.TemporaryDirectory() as directory:
             banner = write_image(Path(directory) / "banner.png",
-                                 size=(400, 200))
-            cache = images.ImageCache(
-                Mock(side_effect=lambda i: f"photo-{i.size}"))
+                                 size=(2000, 100))
+            cache = images.ImageCache(photo_factory)
             strip, _label = make_strip(cache, parent_width=2000)
             strip._queue = Mock()
             cache.get(banner, (1744, 80))
             strip.show(banner, "A", "a", 1)
             self.assertIsNotNone(strip._image)
+            # The photo is 1600 wide at the 2000 frame — wider
+            # than the 644 box the 900 frame will ask for.
+            self.assertEqual(strip._photo_width(strip._image), 1600)
+            strip._image_label.winfo_reqwidth.return_value = 76
             strip._parent.winfo_width.return_value = 900
             strip._on_parent_resized(Mock())
-            self.assertIsNotNone(strip._image)
+            self.assertIsNone(strip._image)
             self.assertEqual(strip._box, (644, 80))
-            # A failed decode leaves the old photo, not the placeholder.
+            # The placeholder sets the text width at the new
+            # frame, so a failed decode leaves the text readable.
+            widths = [c.kwargs.get("wraplength")
+                      for c in strip._title_label.configure.call_args_list]
+            self.assertIn(824, widths)
             strip._on_decoded(strip._generation, banner, (644, 80),
+                              None)
+            self.assertIsNone(strip._image)
+            strip._queue.put.assert_called_with(
+                (strip._generation, banner, (644, 80)))
+
+    def test_a_grow_keeps_the_photo_until_the_new_size_arrives(self):
+        # The other half of the shrink fix (PR #366, Revision 1):
+        # on a grow the old photo is narrower than the new box, so
+        # it fits beside the text and stays up while the new size
+        # decodes — and a failed decode leaves it up too.
+        with tempfile.TemporaryDirectory() as directory:
+            banner = write_image(Path(directory) / "banner.png",
+                                 size=(256, 80))
+            cache = images.ImageCache(
+                Mock(side_effect=lambda i: f"photo-{i.size}"))
+            strip, _label = make_strip(cache, parent_width=900)
+            strip._queue = Mock()
+            cache.get(banner, (644, 80))
+            strip.show(banner, "A", "a", 1)
+            self.assertIsNotNone(strip._image)
+            strip._parent.winfo_width.return_value = 2000
+            strip._on_parent_resized(Mock())
+            self.assertIsNotNone(strip._image)
+            self.assertEqual(strip._box, (1744, 80))
+            # A failed decode leaves the old photo, not the placeholder.
+            strip._on_decoded(strip._generation, banner, (1744, 80),
                               None)
             self.assertIsNotNone(strip._image)
             strip._queue.put.assert_called_with(
-                (strip._generation, banner, (644, 80)))
+                (strip._generation, banner, (1744, 80)))
 
     def test_a_clear_then_a_resize_does_not_bring_the_banner_back(self):
         # Revision 2 (ChatGPT-6, Greptile P2): clear() left the
