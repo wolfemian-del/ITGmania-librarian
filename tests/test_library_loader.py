@@ -4146,3 +4146,74 @@ class SwitchRollbackTests(_SwitchFixture, unittest.TestCase):
             instance.status.get(),
             "Profile switch incomplete — scores may be mixed. "
             "Load / refresh to repair.")
+
+class LoadSettingsFailureTests(_SwitchFixture, unittest.TestCase):
+    """A failed settings save at Load start still reaches the user (issue #359)."""
+
+    def _start_load(self, instance):
+        """Call load_data without starting a thread; return the scan call."""
+        # The worker queues progress, and the progress readout indexes
+        # the bar's mode: a plain Mock is not subscriptable.
+        instance.progress = MagicMock()
+        instance.progress.__getitem__.return_value = "indeterminate"
+        with patch.object(loader.threading, "Thread") as mock_thread:
+            instance.load_data()
+        call = mock_thread.call_args.kwargs
+        return call["target"], call["args"]
+
+    def test_failed_settings_save_during_load_is_appended_to_the_final_message(self):
+        instance, rows = SwitchManifestTests._loaded_library(self)
+        instance.rows = rows
+        instance.save_settings = lambda: "disk full"
+        target, args = self._start_load(instance)
+        target(*args)
+        self._deliver(instance)
+        self.assertIn("Scanned", instance.status.get())
+        self.assertIn("Could not save settings: disk full",
+                      instance.status.get())
+        self.assertFalse(instance.status.get().endswith(".."))
+
+    def test_successful_settings_save_adds_no_warning(self):
+        instance, rows = SwitchManifestTests._loaded_library(self)
+        instance.rows = rows
+        instance.save_settings = lambda: ""
+        target, args = self._start_load(instance)
+        target(*args)
+        self._deliver(instance)
+        self.assertNotIn("Could not save settings", instance.status.get())
+
+    def test_failed_settings_save_during_a_failed_load_is_appended_to_the_failure_message(self):
+        instance, rows = SwitchManifestTests._loaded_library(self)
+        instance.rows = rows
+        instance.save_settings = lambda: "disk full"
+        self._start_load(instance)
+        generation = instance._load_generation
+        instance._load_results.put(("failed", "boom", generation))
+        with patch.object(loader, "messagebox") as mock_mb:
+            self._deliver(instance)
+        self.assertIn("Could not load library.", instance.status.get())
+        self.assertIn("Could not save settings: disk full",
+                      instance.status.get())
+        mock_mb.showerror.assert_called_once_with(
+            "Could not load library", "boom")
+
+    def test_superseded_loads_settings_error_does_not_leak_into_the_next_load(self):
+        # The generation key is the pin: the first scan's stale
+        # delivery must not spend the second scan's error, and the
+        # second scan's delivery must still show it.
+        instance, rows = SwitchManifestTests._loaded_library(self)
+        instance.rows = rows
+        instance.save_settings = lambda: ""
+        target, args = self._start_load(instance)
+        first_generation = instance._load_generation
+        instance.save_settings = lambda: "disk full"
+        target2, args2 = self._start_load(instance)
+        instance._load_results.put(("failed", "boom", first_generation))
+        with patch.object(loader, "messagebox") as mock_mb:
+            self._deliver(instance)
+        mock_mb.showerror.assert_not_called()
+        self.assertNotIn("Could not save settings", instance.status.get())
+        target2(*args2)
+        self._deliver(instance)
+        self.assertIn("Could not save settings: disk full",
+                      instance.status.get())

@@ -180,6 +180,13 @@ class LibraryLoader:
         self._snapshot_lock = threading.Lock()  # one scan at a time may check its generation and write the snapshot
         self._load_results = queue.Queue()  # finished scans wait here; only the main thread delivers them (_poll_load_results)
         self._load_started_at = None
+        # The settings save the current Load made, as (generation,
+        # error text): the delivery appends a failure to its final
+        # message (issue #359), since the loading message overwrites
+        # the status _save_settings set. Keyed by generation so a
+        # superseded scan's delivery cannot spend a newer scan's
+        # error, or lose it.
+        self._load_settings_error = (None, "")
         # The pool of the scan now parsing, if any, and its futures:
         # cancel_scan() (Revision 1, Claude option A) cancels them
         # when the app closes, so the process does not outlive the
@@ -394,7 +401,7 @@ class LibraryLoader:
             # the fix is in the dialog, so that is where the user should be.
             self.dialog.open(note=invalid_paths_note(cache, stats))
             return
-        self.save_settings()
+        settings_error = self.save_settings()
         self.progress.start(12)
         self.status.set("Reading chart cache and player scores…")
         # Disabled until the scan's result is delivered, so a second click cannot
@@ -403,6 +410,10 @@ class LibraryLoader:
         self.load_button.configure(state="disabled")
         self._load_generation += 1
         generation = self._load_generation
+        # The delivery appends a settings failure to its final message
+        # (issue #359): the status _save_settings set above is already
+        # overwritten by the loading message.
+        self._load_settings_error = (generation, settings_error)
         # A scan is in flight until its result is delivered; the scores sync
         # refuses to start while one is, and its menu entry is disabled.
         self._scan_in_flight = True
@@ -1633,9 +1644,26 @@ class LibraryLoader:
             return
         self.status.set(text)
 
+    def _take_load_settings_error(self, generation):
+        """The settings error the Load of `generation` saved, if any.
+
+        Takes the (generation, error) pair load_data stored and clears
+        the slot, so a later delivery cannot repeat the warning — and a
+        delivery from another generation leaves it for its own. A bare
+        test double's non-string return rides along and is filtered
+        out by the caller's isinstance check, as in the switch.
+        """
+        stored_generation, error = getattr(
+            self, "_load_settings_error", (None, ""))
+        if stored_generation == generation:
+            self._load_settings_error = (None, "")
+            return error
+        return ""
+
     def _load_failed(self, message, generation=None):
         if generation is not None and self._load_is_stale(generation):
             return
+        settings_error = self._take_load_settings_error(generation)
         self.load_button.configure(state="normal")
         self._scan_in_flight = False
         self.set_sync_menu_state("normal")
@@ -1644,6 +1672,12 @@ class LibraryLoader:
         # total to count against.
         self.progress.configure(mode="indeterminate", value=0)
         self.status.set("Could not load library.")
+        if isinstance(settings_error, str) and settings_error:
+            # Same warning as the success delivery (issue #359): a
+            # failed load is also a final message, and the settings
+            # failure would otherwise be lost under the loading text.
+            self.status.set(self.status.get()
+                            + f" Could not save settings: {settings_error}")
         # A Load that started during a sync superseded it: the sync's
         # merge already rewrote the rows in place, and the table never
         # heard (Greptile P1 on PR #277, confirmed live by Claude's
@@ -1659,6 +1693,7 @@ class LibraryLoader:
                 reparsed_files=None, manifest_error=""):
         if generation is not None and self._load_is_stale(generation):
             return
+        settings_error = self._take_load_settings_error(generation)
         self.load_button.configure(state="normal")
         self._scan_in_flight = False
         self.set_sync_menu_state("normal")
@@ -1724,3 +1759,12 @@ class LibraryLoader:
             # the snapshot was saved, and the message says so.
             self.status.set(self.status.get()
                             + f" Local refresh manifest not saved: {manifest_error}")
+        if not from_cache and isinstance(settings_error, str) and settings_error:
+            # A failed settings save at Load start (issue #359): the
+            # status _save_settings set was overwritten by the loading
+            # message, so the failure rides the final message instead,
+            # in the same suffix style as the snapshot and manifest
+            # failures above. The startup restore never saved settings,
+            # so the guard keeps it out of that message.
+            self.status.set(self.status.get()
+                            + f" Could not save settings: {settings_error}")
