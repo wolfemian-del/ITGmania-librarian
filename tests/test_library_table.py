@@ -899,6 +899,43 @@ class RefreshDeliversRowsTests(unittest.TestCase):
             "2 charts shown · 2 total")
 
 
+class DisplayRowsTests(unittest.TestCase):
+    """display_rows (issue #263): the table's order as a read-only view —
+    the same order refresh_table renders, without touching the tree, so
+    the song page's Previous/Next can walk the table without reading
+    the Treeview back."""
+
+    @staticmethod
+    def _rows():
+        return [
+            {"Title": "Song B", "Pack": "Pack2", "Type": "dance-double",
+             "Difficulty": "Challenge", "Grade": "", "Meter": 12,
+             "Time": 90},
+            {"Title": "Song A", "Pack": "Pack1", "Type": "dance-single",
+             "Difficulty": "Hard", "Grade": "AAA", "Meter": 10, "Time": 60},
+            {"Title": "Song C", "Pack": "Pack1", "Type": "dance-single",
+             "Difficulty": "Beginner", "Grade": "", "Meter": 5, "Time": 45},
+        ]
+
+    def test_display_rows_returns_the_sorted_visible_rows(self):
+        table, tree = make_table(rows=self._rows(),
+                                 sort_keys=[("Pack", False), ("Title", False)])
+        tree.reset_mock()
+        self.assertEqual([row["Title"] for row in table.display_rows()],
+                         ["Song A", "Song C", "Song B"])
+        tree.assert_not_called()
+
+    def test_display_rows_matches_what_refresh_table_renders(self):
+        show_rows = Mock()
+        table, tree = make_table(rows=self._rows(), show_rows=show_rows,
+                                 sort_keys=[("Title", False)])
+        tree.insert.side_effect = ["item0", "item1", "item2"]
+        with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
+            table.refresh_table()
+        pushed = show_rows.call_args.args[0]
+        self.assertEqual(table.display_rows(), pushed)
+
+
 class TablePausedInTreeViewTests(unittest.TestCase):
     """The flat table does not refresh while the tree view is active
     (Proposal 0025, stage 2): its subscribed refresh is gated on the

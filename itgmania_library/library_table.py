@@ -181,7 +181,8 @@ class LibraryTable:
 
     def __init__(self, parent, library_filter, dpi_scale, column_visibility,
                  group_visibility, saved_layout, count_label, save_settings,
-                 show_rows, on_open_row=None, is_active=None):
+                 show_rows, on_open_row=None, is_active=None,
+                 on_display_changed=None):
         self._parent = parent
         self._filter = library_filter
         self._dpi_scale = dpi_scale
@@ -192,6 +193,11 @@ class LibraryTable:
         self._show_rows = show_rows
         self._on_open_row = on_open_row
         self._is_active = is_active
+        # Called after every refresh_table (issue #263): the shell uses
+        # it to re-read the open song page's Previous/Next state, so
+        # the buttons match the live order after a sort or filter
+        # change instead of the order at fill time.
+        self._on_display_changed = on_display_changed
         # The render state refresh_table and _insert_batch keep between
         # batches. The rows themselves live in the filter (option C):
         # the table reads them through filter.library_rows().
@@ -592,6 +598,39 @@ class LibraryTable:
         """
         self._render_generation += 1
 
+    def display_rows(self):
+        """The rows the table shows, in display order (issue #263).
+
+        The filter's rows, in the table's current sort order — the
+        same order refresh_table renders. A read-only view of the
+        order: it touches neither the tree nor the selection, so the
+        song page's Previous/Next can walk the table without reading
+        the Treeview back, and later callers (multi-select, theme 6
+        recommendations) can share it.
+        """
+        visible = self._filter.filter_rows()
+        for column, descending in reversed(self._sort_keys):
+            present = [row for row in visible if row.get(column) not in (None, "")]
+            missing = [row for row in visible if row.get(column) in (None, "")]
+            if column in NUMERIC_COLUMNS:
+                present.sort(key=lambda row: number(str(row.get(column))), reverse=descending)
+            elif column == "Difficulty":
+                present.sort(
+                    key=lambda row: difficulty_sort_key(row.get(column, "")),
+                    reverse=descending)
+            elif column == "BPM":
+                present.sort(key=bpm_sort_key, reverse=descending)
+            elif column in ("Grade", "Machine Grade"):
+                present.sort(
+                    key=lambda row: grade_sort_key(row.get(column, "")),
+                    reverse=descending)
+            else:
+                present.sort(
+                    key=lambda row: str(row.get(column, "")).casefold(),
+                    reverse=descending)
+            visible = present + missing
+        return visible
+
     def refresh_table(self, preserve_selection=False, changed_keys=None):
         """Rebuild the tree from the filter's rows, by diff (Proposal 0019).
 
@@ -625,27 +664,7 @@ class LibraryTable:
         self._render_generation += 1
         generation = self._render_generation
         self._update_sort_headings()
-        visible = self._filter.filter_rows()
-        for column, descending in reversed(self._sort_keys):
-            present = [row for row in visible if row.get(column) not in (None, "")]
-            missing = [row for row in visible if row.get(column) in (None, "")]
-            if column in NUMERIC_COLUMNS:
-                present.sort(key=lambda row: number(str(row.get(column))), reverse=descending)
-            elif column == "Difficulty":
-                present.sort(
-                    key=lambda row: difficulty_sort_key(row.get(column, "")),
-                    reverse=descending)
-            elif column == "BPM":
-                present.sort(key=bpm_sort_key, reverse=descending)
-            elif column in ("Grade", "Machine Grade"):
-                present.sort(
-                    key=lambda row: grade_sort_key(row.get(column, "")),
-                    reverse=descending)
-            else:
-                present.sort(
-                    key=lambda row: str(row.get(column, "")).casefold(),
-                    reverse=descending)
-            visible = present + missing
+        visible = self.display_rows()
         if not self._tree_item_rows:
             # The table owns nothing (first load, or the last refresh
             # emptied it): a full insert, streaming in through the
@@ -672,6 +691,8 @@ class LibraryTable:
             self._apply_diff(visible, generation, selected_keys, key_cache,
                              changed_keys)
         self._show_rows(visible)
+        if self._on_display_changed is not None:
+            self._on_display_changed()
 
     def refresh_on_filter_change(self):
         """The filter's subscribed refresh (Proposal 0022, §4.4).

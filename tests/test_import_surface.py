@@ -47,6 +47,8 @@ class ImportSurfaceTests(unittest.TestCase):
         # Re-pointed to library_constants.py at Step 2.
         self._assert_resolve((
             "APP_NAME",
+            "CHART_TYPE_DISPLAY",
+            "CHART_TYPE_ORDER",
             "COLUMN_GROUPS",
             "DEFAULT_VISIBLE_COLUMNS",
             "DIFFICULTY_ORDER",
@@ -64,6 +66,8 @@ class ImportSurfaceTests(unittest.TestCase):
         # Re-pointed to library_format.py at Step 2.
         self._assert_resolve((
             "bpm_sort_key",
+            "chart_type_display",
+            "chart_type_sort_key",
             "difficulty_sort_key",
             "format_bpm_display",
             "format_duration",

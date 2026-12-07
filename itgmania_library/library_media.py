@@ -30,7 +30,7 @@ except ImportError:
     # so the module still imports elsewhere (Proposal 0025, D6).
     winreg = None
 
-from itgmania_library.library_format import difficulty_sort_key
+from itgmania_library.library_format import chart_type_sort_key, difficulty_sort_key
 
 __all__ = [
     "AUDIO_EXTENSIONS",
@@ -557,16 +557,48 @@ def charts_for_song(library_rows, course_path):
     """The charts for one song, ordered by chart type then difficulty.
 
     The song's identity is its "Course path": every row sharing it is
-    one of the song's charts. The order is the page's order — type
-    first, then the difficulty rank.
+    one of the song's charts. The order is the page's order — dance
+    type rank first (issue #259), then the difficulty rank, then meter,
+    then the chart's description, which is what separates two Edits
+    of the same type and difficulty.
     """
     charts = [row for row in library_rows
               if row.get("Course path") == course_path]
-    charts.sort(key=lambda row: (
-        str(row.get("Type", "")).casefold(),
-        difficulty_sort_key(row.get("Difficulty", "")),
-    ))
+    charts.sort(key=_chart_sort_key)
     return charts
+
+
+def _chart_sort_key(row):
+    """One chart's place in the page's order (issue #259)."""
+    return (
+        chart_type_sort_key(row.get("Type", "")),
+        difficulty_sort_key(row.get("Difficulty", "")),
+        _meter_sort_key(row.get("Meter")),
+        str(row.get("Chart") or "").casefold(),
+    )
+
+
+def _meter_sort_key(value):
+    """A meter as a sort key: a number sorts by itself; a missing,
+    non-numeric, or unrepresentable meter sorts last."""
+    if isinstance(value, bool):
+        return (1, 0.0)
+    if isinstance(value, (int, float)):
+        try:
+            return (0, value) if math.isfinite(value) else (1, 0.0)
+        except OverflowError:
+            # A damaged snapshot can hold an integer too big for
+            # float() (PR #360 review): it is unrepresentable, so it
+            # sorts last instead of blocking the song page.
+            return (1, 0.0)
+    try:
+        converted = float(value)
+    except (TypeError, ValueError):
+        return (1, 0.0)
+    # A damaged snapshot can also hold "nan" or "-inf" as a string
+    # (PR #360 Revision 1 re-review): the converted number gets the
+    # same finite check as a numeric meter.
+    return (0, converted) if math.isfinite(converted) else (1, 0.0)
 
 
 @dataclasses.dataclass(frozen=True)

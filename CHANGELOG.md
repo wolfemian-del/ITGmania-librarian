@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Song page
+
+- The song page's chart list is now a grid: type, difficulty, meter, BPM, and the Grade and Best % for the loaded profile and for the machine, with a header row and numbers right-aligned. Charts sort by dance type (Single, Double, Couple, Solo, Three-panel, then Routine, then other types alphabetically) and then by difficulty, and the opened chart sits in its sorted place, bold, instead of jumping to the front. The raw Score is gone from the page. Previous and Next buttons move to the neighbouring song in the table, one song at a time however many charts it has; they disable at the first and last songs and stay disabled while the pack/series tree is the active view. (Issues #259 and #263.)
+
 ### Profile switching
 
 - A Profile dropdown sits in the top row, between the title and the status messages: picking another profile switches the scores to that profile without a full reload. Profiles are listed by the name in their `Editable.ini`, with the folder name alongside when two profiles share a name. Switching to a profile with no scores shows blank scores. If a switch cannot save — the snapshot, the refresh manifest, or the settings — the status line says which part failed and what happens next: a failed settings save means the saved snapshot will not restore on the next start, so a Load / refresh is needed, which loads the previous profile. (Proposal 0027.)

@@ -130,6 +130,55 @@ class DifficultySortTests(unittest.TestCase):
         self.assertEqual(sorted(values, key=data.difficulty_sort_key), ["Beginner", "EASY", "hard"])
 
 
+class ChartTypeSortTests(unittest.TestCase):
+    def test_dance_types_sort_in_page_order(self):
+        values = ["dance-routine", "dance-threepanel", "dance-solo",
+                  "dance-couple", "dance-double", "dance-single"]
+        self.assertEqual(
+            sorted(values, key=data.chart_type_sort_key),
+            ["dance-single", "dance-double", "dance-couple", "dance-solo",
+             "dance-threepanel", "dance-routine"],
+        )
+
+    def test_non_dance_types_sort_after_dance_alphabetically(self):
+        values = ["techno-single8", "dance-single", "pump-double",
+                  "lights-cabinet", "dance-routine"]
+        self.assertEqual(
+            sorted(values, key=data.chart_type_sort_key),
+            ["dance-single", "dance-routine", "lights-cabinet",
+             "pump-double", "techno-single8"],
+        )
+
+    def test_unknown_and_missing_types_sort_with_non_dance(self):
+        values = ["dance-single", "kb7-single", ""]
+        self.assertEqual(
+            sorted(values, key=data.chart_type_sort_key),
+            ["dance-single", "", "kb7-single"],
+        )
+
+    def test_chart_type_key_is_case_insensitive(self):
+        values = ["DANCE-DOUBLE", "dance-single"]
+        self.assertEqual(sorted(values, key=data.chart_type_sort_key),
+                         ["dance-single", "DANCE-DOUBLE"])
+
+
+class ChartTypeDisplayTests(unittest.TestCase):
+    def test_engine_values_render_by_the_mapping(self):
+        self.assertEqual(data.chart_type_display("dance-single"), "Single")
+        self.assertEqual(data.chart_type_display("dance-threepanel"), "Three-panel")
+        self.assertEqual(data.chart_type_display("dance-routine"), "Routine")
+        self.assertEqual(data.chart_type_display("pump-halfdouble"), "Pump Half-Double")
+        self.assertEqual(data.chart_type_display("techno-single8"), "Techno Single 8")
+        self.assertEqual(data.chart_type_display("lights-cabinet"), "Lights")
+
+    def test_unknown_type_displays_as_itself(self):
+        self.assertEqual(data.chart_type_display("kb7-single"), "kb7-single")
+        self.assertEqual(data.chart_type_display(""), "")
+
+    def test_chart_type_display_is_case_insensitive(self):
+        self.assertEqual(data.chart_type_display("Dance-Single"), "Single")
+
+
 class BpmFormatTests(unittest.TestCase):
     def test_parse_bpms_single_and_range(self):
         self.assertEqual(data.parse_bpms("0.000=150.000"), (150.0, 150.0))

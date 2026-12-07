@@ -3968,7 +3968,8 @@ class LiveDpiScaleTests(unittest.TestCase):
 class OpenSongPageTests(unittest.TestCase):
     """The shell's _open_song_page (proposal 0011, stage 3): the song is
     every row sharing the focused row's "Course path", the opened chart
-    goes first, and the record is built from the selected cache dir."""
+    sits in its sorted place, and the record is built from the selected
+    cache dir."""
 
     def _instance(self, rows, cache_dir):
         instance = object.__new__(app.LibraryApp)
@@ -3985,13 +3986,14 @@ class OpenSongPageTests(unittest.TestCase):
         instance._table = None
         return instance
 
-    def test_open_song_page_shows_the_songs_charts_with_the_opened_chart_first(self):
+    def test_open_song_page_shows_the_songs_charts_with_the_opened_chart_in_place(self):
         opened = {"Title": "One", "Artist": "A", "Pack": "P",
                   "Course path": "P/One", "Music": "song.ogg",
                   "SongMusic": "song.ogg",
                   "Banner": "", "Background": "", "Jacket": "", "CDTitle": "",
-                  "SampleStart": 64.58, "SampleLength": 15.0, "Time": 93.987999}
-        sibling = dict(opened, Difficulty="Challenge")
+                  "SampleStart": 64.58, "SampleLength": 15.0, "Time": 93.987999,
+                  "Type": "dance-double", "Difficulty": "Hard"}
+        sibling = dict(opened, Type="dance-single", Difficulty="Challenge")
         other = dict(opened, Title="Two", **{"Course path": "P/Two"})
         with tempfile.TemporaryDirectory() as tmp:
             instance = self._instance(
@@ -4007,11 +4009,40 @@ class OpenSongPageTests(unittest.TestCase):
         self.assertEqual(song["title"], "One")
         self.assertEqual(song["artist"], "A")
         self.assertEqual(song["pack"], "P")
-        self.assertIs(song["charts"][0], opened)
+        # The opened chart sits in its sorted place (Single before
+        # Double), not first — and the page is told which one it is.
+        self.assertIs(song["charts"][0], sibling)
+        self.assertIs(song["charts"][1], opened)
+        self.assertIs(song["opened"], opened)
         self.assertEqual(len(song["charts"]), 2)
         # The roots are pinned off, so the record is empty.
         self.assertIsNone(media.music)
         self.assertIsNone(media.folder)
+
+    def test_open_song_page_builds_the_media_from_the_opened_chart(self):
+        """The media record still reads its music from the opened chart
+        (issue #259): the page lists the charts sorted, but the record
+        is built from the opened chart first."""
+        opened = {"Title": "One", "Artist": "A", "Pack": "P",
+                  "Course path": "P/One", "Music": "alt.ogg",
+                  "SongMusic": "song.ogg",
+                  "Banner": "", "Background": "", "Jacket": "", "CDTitle": "",
+                  "SampleStart": 64.58, "SampleLength": 15.0, "Time": 93.987999,
+                  "Type": "dance-double", "Difficulty": "Hard"}
+        sibling = dict(opened, Type="dance-single", Difficulty="Challenge",
+                       Music="song.ogg")
+        with tempfile.TemporaryDirectory() as tmp:
+            instance = self._instance(
+                [sibling, opened], str(Path(tmp) / "Cache" / "Songs"))
+            with patch.object(app, "find_install_songs_dir",
+                             return_value=(None, None)), \
+                    patch.object(app, "song_roots", return_value=[]), \
+                    patch.object(app, "build_song_media") as builder:
+                builder.return_value = Mock()
+                instance._open_song_page(opened)
+        media_rows = builder.call_args.args[2]
+        self.assertIs(media_rows[0], opened)
+        self.assertEqual(len(media_rows), 2)
 
     def test_open_song_page_with_no_course_path_opens_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -4567,7 +4598,7 @@ class LiveSongPageOpenTests(unittest.TestCase):
             rows.append(row)
         return rows
 
-    def _layout_and_app(self):
+    def _layout_and_app(self, rows=None):
         """A real app on a temp library: the song folders, the Preferences.ini
         pointing at them, and the snapshot the app restores at startup."""
         tmp = tempfile.TemporaryDirectory()
@@ -4594,7 +4625,7 @@ class LiveSongPageOpenTests(unittest.TestCase):
         settings_path = base / "settings.json"
         settings_path.write_text(json.dumps(
             {"cache_dir": str(cache_dir), "stats_file": str(stats_file)}))
-        rows = self._rows()
+        rows = self._rows() if rows is None else rows
         # The snapshot is written by the app's own writer, from a
         # throwaway application that is never pumped.
         writer_root = self.make_root()
@@ -4674,7 +4705,7 @@ class LiveSongPageOpenTests(unittest.TestCase):
         page = application.song_page
         self.assertIsNotNone(page.window)
         self.assertEqual(page._title_label["text"], "One")
-        self.assertEqual(len(page._charts_frame.winfo_children()), 2)
+        self.assertEqual(len(_chart_grid(page)), 4)
         self.assertNotEqual(page._banner_label["image"], "")
         self.assertEqual(page._banner_label["text"], "")
         self.assertEqual(page._music_label["text"],
@@ -4713,7 +4744,197 @@ class LiveSongPageOpenTests(unittest.TestCase):
         # no longer takes the placeholder path.
         self.assertNotEqual(page._banner_label["image"], "")
         self.assertEqual(page._banner_label["text"], "")
-        self.assertEqual(len(page._charts_frame.winfo_children()), 1)
+        self.assertEqual(len(_chart_grid(page)), 3)
+
+    def test_next_moves_to_the_next_distinct_song(self):
+        # Issue #263: Next walks by song, not by chart — song One has
+        # two charts, and the first Next still leaves it.
+        application, root, _songs_dir = self._layout_and_app()
+        rows = application._filter.library_rows()
+        first = next(row for row in rows if row["Title"] == "One"
+                     and row["Difficulty"] == "Hard")
+        application._open_song_page(first)
+        root.update()
+        page = application.song_page
+        self.assertEqual(page._title_label["text"], "One")
+        page._next_button.invoke()
+        root.update()
+        self.assertEqual(page._title_label["text"], "Two")
+        page._next_button.invoke()
+        root.update()
+        self.assertEqual(page._title_label["text"], "Three")
+        page._next_button.invoke()
+        root.update()
+        self.assertEqual(page._title_label["text"], "Four")
+        self.assertEqual(page._next_button["state"], "disabled")
+        self.assertEqual(page._previous_button["state"], "normal")
+
+    def test_next_does_not_loop_when_a_songs_charts_are_split_by_a_sort(self):
+        # PR #360 review: sorting by Meter splits song A's charts
+        # around other songs, so the old adjacent-only dedupe repeated
+        # A and Next looped forever. The dedupe is by first occurrence,
+        # so Next walks each song once and disables at the end.
+        rows = []
+        for title, difficulty, meter, course_path in (
+                ("A", "Hard", 2.0, "P/A"),
+                ("A", "Challenge", 13.0, "P/A"),
+                ("B", "Medium", 8.0, "P/B"),
+                ("C", "Easy", 5.0, "P/C"),
+                ("D", "Beginner", 10.0, "P/D")):
+            row = {header: "" for header in app.HEADERS}
+            row.update({"Title": title, "Artist": f"Artist {title}",
+                        "Pack": "P",
+                        "Type": "dance-single", "Difficulty": difficulty,
+                        "Meter": meter, "BPM": "120", "Time": 60.0,
+                        "Course path": course_path, "Music": "song.ogg",
+                        "SongMusic": "song.ogg",
+                        "Banner": "", "Background": "", "Jacket": "",
+                        "CDTitle": "", "SampleStart": 10.0,
+                        "SampleLength": 12.0})
+            rows.append(row)
+        application, root, _songs_dir = self._layout_and_app(rows)
+        application._table.sort_by("Meter")
+        root.update()
+        first = next(row for row in application._filter.library_rows()
+                     if row["Title"] == "A"
+                     and row["Difficulty"] == "Hard")
+        application._open_song_page(first)
+        root.update()
+        page = application.song_page
+        titles = [page._title_label["text"]]
+        for _ in range(6):
+            if page._next_button["state"] == "disabled":
+                break
+            page._next_button.invoke()
+            root.update()
+            titles.append(page._title_label["text"])
+        self.assertEqual(titles, ["A", "C", "B", "D"])
+        self.assertEqual(page._next_button["state"], "disabled")
+        self.assertEqual(page._previous_button["state"], "normal")
+        for _ in range(6):
+            if page._previous_button["state"] == "disabled":
+                break
+            page._previous_button.invoke()
+            root.update()
+            titles.append(page._title_label["text"])
+        self.assertEqual(titles, ["A", "C", "B", "D", "B", "C", "A"])
+        self.assertEqual(page._previous_button["state"], "disabled")
+
+    def test_previous_is_disabled_on_the_first_song(self):
+        application, root, _songs_dir = self._layout_and_app()
+        rows = application._filter.library_rows()
+        first = next(row for row in rows if row["Title"] == "One")
+        application._open_song_page(first)
+        root.update()
+        page = application.song_page
+        self.assertEqual(page._previous_button["state"], "disabled")
+        self.assertEqual(page._next_button["state"], "normal")
+
+    def test_previous_moves_back_by_song(self):
+        application, root, _songs_dir = self._layout_and_app()
+        rows = application._filter.library_rows()
+        third = next(row for row in rows if row["Title"] == "Three")
+        application._open_song_page(third)
+        root.update()
+        page = application.song_page
+        self.assertEqual(page._title_label["text"], "Three")
+        page._previous_button.invoke()
+        root.update()
+        self.assertEqual(page._title_label["text"], "Two")
+        page._previous_button.invoke()
+        root.update()
+        self.assertEqual(page._title_label["text"], "One")
+        self.assertEqual(page._previous_button["state"], "disabled")
+
+    def test_filter_change_leaves_the_navigation_with_no_anchor(self):
+        # Issue #263: when the filter changes while the page is open so
+        # the current song is no longer in the visible rows, the buttons
+        # have no anchor and do nothing.
+        application, root, _songs_dir = self._layout_and_app()
+        rows = application._filter.library_rows()
+        first = next(row for row in rows if row["Title"] == "One"
+                     and row["Difficulty"] == "Hard")
+        application._open_song_page(first)
+        root.update()
+        page = application.song_page
+        self.assertEqual(page._title_label["text"], "One")
+        application.pack_var.set("Q")
+        for _ in range(5):
+            root.update()
+        # The guard is what makes this a no-op: without it the click
+        # raises inside the Tk callback, Tk swallows it, and the title
+        # still reads "One" — so the test must watch for the exception
+        # itself (PR #360 review).
+        recorded = []
+        root.report_callback_exception = lambda *args: recorded.append(args)
+        page._next_button.invoke()
+        root.update()
+        self.assertEqual(page._title_label["text"], "One")
+        page._previous_button.invoke()
+        root.update()
+        self.assertEqual(page._title_label["text"], "One")
+        self.assertEqual(recorded, [])
+
+    def test_sort_while_the_page_is_open_refreshes_the_navigation_buttons(self):
+        # PR #360 review: the buttons asked for their state only at
+        # fill time, so a sort that moved the open song off the first
+        # place left Previous disabled although it would work.
+        application, root, _songs_dir = self._layout_and_app()
+        rows = application._filter.library_rows()
+        first = next(row for row in rows if row["Title"] == "One"
+                     and row["Difficulty"] == "Hard")
+        application._open_song_page(first)
+        root.update()
+        page = application.song_page
+        self.assertEqual(page._previous_button["state"], "disabled")
+        self.assertEqual(page._next_button["state"], "normal")
+        application._table.sort_by("Title")
+        root.update()
+        self.assertEqual(page._previous_button["state"], "normal")
+        self.assertEqual(page._next_button["state"], "normal")
+
+    def test_filter_change_while_the_page_is_open_refreshes_the_navigation_buttons(self):
+        # PR #360 review: the same staleness through the filter —
+        # opening on Three, then filtering to pack P, leaves Three
+        # last, so Next must disable.
+        application, root, _songs_dir = self._layout_and_app()
+        rows = application._filter.library_rows()
+        third = next(row for row in rows if row["Title"] == "Three")
+        application._open_song_page(third)
+        root.update()
+        page = application.song_page
+        self.assertEqual(page._previous_button["state"], "normal")
+        self.assertEqual(page._next_button["state"], "normal")
+        application.pack_var.set("P")
+        for _ in range(5):
+            root.update()
+        self.assertEqual(page._title_label["text"], "Three")
+        self.assertEqual(page._previous_button["state"], "normal")
+        self.assertEqual(page._next_button["state"], "disabled")
+
+    def test_navigation_buttons_stay_disabled_while_the_tree_view_is_active(self):
+        # PR #360 review, issue #361: navigation follows the flat
+        # table's order, not the tree's, so both buttons stay disabled
+        # while the tree is the active view — and come back when the
+        # flat table returns.
+        application, root, _songs_dir = self._layout_and_app()
+        rows = application._filter.library_rows()
+        second = next(row for row in rows if row["Title"] == "Two")
+        application._open_song_page(second)
+        root.update()
+        page = application.song_page
+        self.assertEqual(page._previous_button["state"], "normal")
+        self.assertEqual(page._next_button["state"], "normal")
+        application.show_tree_view.set(True)
+        application._switch_view()
+        root.update()
+        self.assertEqual(page._previous_button["state"], "disabled")
+        self.assertEqual(page._next_button["state"], "disabled")
+        application.show_tree_view.set(False)
+        application._switch_view()
+        root.update()
+        self.assertEqual(page._previous_button["state"], "normal")
+        self.assertEqual(page._next_button["state"], "normal")
 
     def test_double_click_on_a_heading_opens_nothing(self):
         application, root, _songs_dir = self._layout_and_app()
@@ -4916,6 +5137,25 @@ class SongPageSizingTests(unittest.TestCase):
         self.assertEqual(page._placement.geometry_for_content(760, 580), "760x580+30+40")
 
 
+def _chart_grid(page):
+    """The song page's chart grid as rows of {column: label widget}
+    (issue #259): row 0 is the Profile/Machine group header, row 1
+    is the column header, and the rest are the charts in grid order.
+    The grid tests assert on the visible grid, not on child counts.
+    """
+    rows = {}
+    for child in page._charts_frame.winfo_children():
+        info = child.grid_info()
+        rows.setdefault(info["row"], {})[info["column"]] = child
+    return [rows[index] for index in sorted(rows)]
+
+
+def _grid_texts(page):
+    """The grid's cell texts, as rows of {column: text}."""
+    return [{column: cell["text"] for column, cell in row.items()}
+            for row in _chart_grid(page)]
+
+
 class LiveSongPageDirectTests(unittest.TestCase):
     """The song page on its own (Proposal 0011, stage 3): the media it
     shows, the placeholders, and the button states."""
@@ -4940,11 +5180,12 @@ class LiveSongPageDirectTests(unittest.TestCase):
         return app.tk.Button(parent, text=text, command=command)
 
     def _page(self, root, on_play=None, on_stop=None, on_open_folder=None,
-              image_cache=None):
+              image_cache=None, on_navigate=None):
         return app.SongPage(root, on_play=on_play, on_stop=on_stop,
                             on_open_folder=on_open_folder, dpi_scale=1.0,
                             button_factory=self._button,
-                            image_cache=image_cache)
+                            image_cache=image_cache,
+                            on_navigate=on_navigate)
 
     def _image_cache(self):
         """The shared image cache, as the app builds it (Proposal 0025,
@@ -5048,19 +5289,57 @@ class LiveSongPageDirectTests(unittest.TestCase):
         root.update()
         self.assertEqual(page._music_label["text"], "No music file")
 
-    def test_charts_list_shows_meter_bpm_and_score(self):
+    def test_chart_grid_shows_type_difficulty_meter_bpm_and_grades(self):
+        # Issue #259: the grid's columns, with the profile and machine
+        # Grade and Best % — and no raw Score anywhere on the page.
         root = self.make_root()
         page = self._page(root)
-        page.show(self._song(), self._media())
+        charts = [{"Type": "dance-single", "Difficulty": "Hard",
+                   "Meter": 10.0, "BPM": "150", "Score": 985000.0,
+                   "Grade": "★★★★", "Best %": 95.0,
+                   "Machine Grade": "★★★★", "Machine Best %": 99.0},
+                  {"Type": "dance-single", "Difficulty": "Challenge",
+                   "Meter": 13.0, "BPM": "150-180", "Score": "",
+                   "Grade": "", "Best %": "",
+                   "Machine Grade": "", "Machine Best %": ""}]
+        page.show(self._song(charts=charts), self._media())
         root.update()
-        labels = page._charts_frame.winfo_children()
-        self.assertEqual(len(labels), 2)
-        self.assertEqual(labels[0]["text"],
-                         "dance-single · Hard · Meter 10 · 150 · Score 985000")
-        self.assertEqual(labels[1]["text"],
-                         "dance-single · Challenge · Meter 13 · 150-180 · No score")
+        grid = _grid_texts(page)
+        self.assertEqual(grid[0], {4: "Profile", 6: "Machine"})
+        self.assertEqual(grid[1], {0: "Type", 1: "Difficulty", 2: "Meter",
+                                   3: "BPM", 4: "Profile Grade",
+                                   5: "Profile Best %", 6: "Machine Grade",
+                                   7: "Machine Best %"})
+        self.assertEqual(grid[2], {0: "Single", 1: "Hard", 2: "10",
+                                   3: "150", 4: "★★★★", 5: "95%",
+                                   6: "★★★★", 7: "99%"})
+        self.assertEqual(grid[3], {0: "Single", 1: "Challenge", 2: "13",
+                                   3: "150-180", 4: "", 5: "", 6: "", 7: ""})
+        self.assertNotIn("985000", " ".join(
+            text for row in grid for text in row.values()))
 
-    def test_chart_line_shows_the_rows_own_game_type_and_omits_a_missing_one(self):
+    def test_chart_grid_right_aligns_the_number_columns(self):
+        # PR #360 review: the number columns (Meter, BPM, the Best %
+        # columns) right-align; the mutation that empties the number
+        # set survives without this assertion.
+        root = self.make_root()
+        page = self._page(root)
+        charts = [{"Type": "dance-single", "Difficulty": "Hard",
+                   "Meter": 10.0, "BPM": "150", "Score": "",
+                   "Grade": "A", "Best %": 95.0,
+                   "Machine Grade": "", "Machine Best %": ""}]
+        page.show(self._song(charts=charts), self._media())
+        root.update()
+        for row in _chart_grid(page):
+            for column, label in row.items():
+                if column in (2, 3, 5, 7):
+                    self.assertEqual(label.grid_info()["sticky"], "e")
+                    self.assertEqual(label["anchor"], "e")
+                else:
+                    self.assertEqual(label.grid_info()["sticky"], "w")
+                    self.assertEqual(label["anchor"], "w")
+
+    def test_chart_grid_shows_the_rows_own_game_type_and_omits_a_missing_one(self):
         root = self.make_root()
         page = self._page(root)
         charts = [{"Type": "dance-double", "Difficulty": "Hard",
@@ -5069,37 +5348,67 @@ class LiveSongPageDirectTests(unittest.TestCase):
                    "Score": ""}]
         page.show(self._song(charts=charts), self._media())
         root.update()
-        labels = page._charts_frame.winfo_children()
-        self.assertEqual(labels[0]["text"],
-                         "dance-double · Hard · Meter 10 · 150 · No score")
-        self.assertEqual(labels[1]["text"], "Easy · Meter 3 · 135 · No score")
+        grid = _grid_texts(page)
+        self.assertEqual(grid[2][0], "Double")
+        self.assertEqual(grid[3][0], "")
+        self.assertEqual(grid[3][1], "Easy")
 
-    def test_chart_line_shows_the_machine_best_beside_the_player_score(self):
-        # Issue #262: the machine's Grade and Best % follow the player's
-        # score on the chart line, shown only when the machine has a
-        # best for the chart.
-        row = {"Type": "dance-single", "Difficulty": "Hard", "Meter": 10.0,
-               "BPM": "150", "Score": 985000,
-               "Machine Grade": "★★★★", "Machine Best %": 99.0}
-        self.assertEqual(
-            app.SongPage._chart_line(row),
-            "dance-single · Hard · Meter 10 · 150 · Score 985000 · Machine ★★★★ 99%")
+    def test_chart_grid_shows_a_real_zero_best_percent(self):
+        # A real 0.00% score counts as scored: it shows as 0%, not blank.
+        root = self.make_root()
+        page = self._page(root)
+        charts = [{"Type": "dance-single", "Difficulty": "Hard",
+                   "Meter": 10.0, "BPM": "150", "Score": 0.0,
+                   "Grade": "D", "Best %": 0.0,
+                   "Machine Grade": "", "Machine Best %": ""}]
+        page.show(self._song(charts=charts), self._media())
+        root.update()
+        grid = _grid_texts(page)
+        self.assertEqual(grid[2][5], "0%")
+        self.assertEqual(grid[2][7], "")
 
-    def test_chart_line_omits_the_machine_when_it_has_no_best(self):
-        # No machine best for the chart: no machine part on the line,
-        # whether or not the player scored it.
-        scored = {"Type": "dance-single", "Difficulty": "Hard", "Meter": 10.0,
-                  "BPM": "150", "Score": 985000,
-                  "Machine Grade": "", "Machine Best %": ""}
-        self.assertEqual(
-            app.SongPage._chart_line(scored),
-            "dance-single · Hard · Meter 10 · 150 · Score 985000")
-        unscored = {"Type": "dance-single", "Difficulty": "Challenge", "Meter": 13.0,
-                    "BPM": "150-180", "Score": "",
-                    "Machine Grade": "", "Machine Best %": ""}
-        self.assertEqual(
-            app.SongPage._chart_line(unscored),
-            "dance-single · Challenge · Meter 13 · 150-180 · No score")
+    def test_opened_chart_row_is_bold(self):
+        # Issue #259: the opened chart sits in its sorted place, bold,
+        # so it is easy to find in the list.
+        root = self.make_root()
+        page = self._page(root)
+        first = {"Type": "dance-single", "Difficulty": "Hard",
+                 "Meter": 10.0, "BPM": "150"}
+        second = {"Type": "dance-single", "Difficulty": "Challenge",
+                  "Meter": 13.0, "BPM": "150-180"}
+        song = self._song(charts=[first, second])
+        song["opened"] = second
+        page.show(song, self._media())
+        root.update()
+        plain = app.tk.Label(root, font=theme.FONT_BODY)
+        bold = app.tk.Label(root, font=theme.FONT_BODY_BOLD)
+        grid = _chart_grid(page)
+        for cell in grid[2].values():
+            self.assertEqual(cell["font"], plain["font"])
+        for cell in grid[3].values():
+            self.assertEqual(cell["font"], bold["font"])
+
+    def test_navigation_buttons_are_disabled_without_a_callback(self):
+        root = self.make_root()
+        page = self._page(root)
+        page.show(self._song(), self._media())
+        root.update()
+        self.assertEqual(page._previous_button["state"], "disabled")
+        self.assertEqual(page._next_button["state"], "disabled")
+
+    def test_navigation_buttons_ask_the_callback_for_state_and_move(self):
+        # Issue #263: the buttons ask the table where this song sits,
+        # and move through the callback.
+        root = self.make_root()
+        navigate = Mock(return_value=(True, False))
+        page = self._page(root, on_navigate=navigate)
+        page.show(self._song(), self._media())
+        root.update()
+        self.assertEqual(page._previous_button["state"], "normal")
+        self.assertEqual(page._next_button["state"], "disabled")
+        navigate.assert_any_call("state")
+        page._previous_button.invoke()
+        navigate.assert_any_call("previous")
 
     def test_folder_button_state_follows_the_callback_and_the_folder(self):
         root = self.make_root()
@@ -5406,7 +5715,7 @@ class LiveSongPageDirectTests(unittest.TestCase):
         cap = (work[3] - work[1]) - geometry.scale_pixels(geometry.WINDOW_FRAME[1], 1.0)
         self.assertEqual(page.window.winfo_height(), min(resized, cap))
         self.assertTrue(page._charts_scrollbar.winfo_ismapped())
-        self.assertEqual(len(page._charts_frame.winfo_children()), 60)
+        self.assertEqual(len(_chart_grid(page)), 62)
 
     def test_buttons_stay_visible_after_a_short_resize(self):
         # Issue #220: after a manual resize to a short height, a song
