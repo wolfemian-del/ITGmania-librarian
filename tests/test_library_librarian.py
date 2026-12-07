@@ -2273,11 +2273,12 @@ class LiveBannerStripTests(unittest.TestCase):
             root.destroy()
 
 
-class LiveBannerStripWidthTests(unittest.TestCase):
-    """The strip's width cap, live (issue #303): at the 900-pixel
-    minimum window the tree keeps its minimum width no matter how
-    wide the selected banner is, with the distribution panel open
-    or closed, and the banner still displays (smaller, not clipped).
+class LiveBannerHeaderTests(unittest.TestCase):
+    """The header's fixed height, live (Proposal 0029): at the
+    900-pixel minimum window the header stays 80 tall and the tree
+    takes the full frame width no matter how wide the selected banner
+    is, with the distribution panel open or closed, and the banner
+    still displays (contained to the height, not clipped).
 
     The wait runs through mainloop, not root.update() pumping (see
     LiveBannerStripTests): the worker calls after() from its thread,
@@ -2291,20 +2292,19 @@ class LiveBannerStripWidthTests(unittest.TestCase):
                          staticmethod(lambda: settings_path)):
             return app.LibraryApp(root)
 
-    def _min_tree_width(self, application):
-        # The strip's measured minimum: the whole tree container
-        # (columns plus scrollbar and border), not just the column
-        # sum (issue #303, Revision 2).
-        return application._tree.strip._tree_min_width_px
+    def _header_height(self, application):
+        # The header's fixed height, in display pixels.
+        return geometry.scale_pixels(80, application._dpi_scale)
 
-    def _wait_for_widths(self, root, application, timeout=10,
+    def _wait_for_header(self, root, application, timeout=10,
                          expect_image=True):
-        """Run mainloop until the tree keeps its minimum width, or
-        the deadline — the async banner decode and the resize re-fit
-        both have to settle before the widths are measured."""
+        """Run mainloop until the header is at its fixed height with
+        the tree taking the full frame width, or the deadline — the
+        async banner decode and the resize re-fit both have to settle
+        before the heights are measured."""
         tree = application._tree
         strip = tree.strip
-        min_tree = self._min_tree_width(application)
+        header = self._header_height(application)
         deadline = time.monotonic() + timeout
 
         def check():
@@ -2312,9 +2312,9 @@ class LiveBannerStripWidthTests(unittest.TestCase):
             container = tree.tree.master
             frame = tree._parent
             if ((strip._image is not None) == expect_image
-                    and container.winfo_width() >= min_tree
-                    and strip._frame.winfo_width()
-                    <= frame.winfo_width() - min_tree) or \
+                    and strip._frame.winfo_height() == header
+                    and container.winfo_width()
+                    == frame.winfo_width()) or \
                     time.monotonic() > deadline:
                 root.quit()
             else:
@@ -2323,25 +2323,23 @@ class LiveBannerStripWidthTests(unittest.TestCase):
         root.after(50, check)
         root.mainloop()
 
-    def _assert_widths(self, application, expect_image=True):
+    def _assert_header(self, application, expect_image=True):
         tree = application._tree
         strip = tree.strip
-        min_tree = self._min_tree_width(application)
+        header = self._header_height(application)
         container = tree.tree.master
         frame = tree._parent
         if expect_image:
             self.assertIsNotNone(strip._image)
         else:
             self.assertIsNone(strip._image)
-        self.assertGreaterEqual(container.winfo_width(), min_tree)
-        self.assertLessEqual(strip._frame.winfo_width(),
-                             frame.winfo_width() - min_tree)
+        self.assertEqual(strip._frame.winfo_height(), header)
+        self.assertEqual(container.winfo_width(), frame.winfo_width())
         # The columns keep their full configured width in total,
-        # not squeezed by the scrollbar (Revision 2): the minimum
-        # covers the whole tree container. Tk's stretch redistributes
-        # the individual widths through resize cycles, so the sum is
-        # the invariant, not each column — and every column stays
-        # readable, not collapsed to Tk's 20-pixel minimums.
+        # not squeezed by the scrollbar: the tree is full-width now,
+        # so the sum is the invariant, not each column — and every
+        # column stays readable, not collapsed to Tk's 20-pixel
+        # minimums.
         self.assertGreaterEqual(
             sum(tree.tree.column(c, "width")
                 for c in ("#0", "Folder", "Songs")),
@@ -2350,7 +2348,7 @@ class LiveBannerStripWidthTests(unittest.TestCase):
         for column in ("#0", "Folder", "Songs"):
             self.assertGreater(tree.tree.column(column, "width"), 20)
 
-    def test_the_tree_keeps_its_minimum_width_at_900px(self):
+    def test_the_header_stays_80_tall_and_the_tree_takes_the_full_width_at_900px(self):
         if app.tk is None:
             self.skipTest("Tkinter is not installed")
         try:
@@ -2416,17 +2414,17 @@ class LiveBannerStripWidthTests(unittest.TestCase):
                     tree.tree.focus(pack)
 
                 root.after(200, select)
-                self._wait_for_widths(root, application)
-                self._assert_widths(application)
+                self._wait_for_header(root, application)
+                self._assert_header(application)
                 # The distribution panel open: the frame narrows
-                # further, and the strip re-fits instead of the tree.
+                # further, and the header re-fits instead of the tree.
                 application.distribution_panel.toggle()
                 root.update()
-                self._wait_for_widths(root, application)
-                self._assert_widths(application)
-                # A pack with no banner: the placeholder strip keeps
-                # the same widths — its "No banner" label wraps at
-                # the cap, not at its natural width (Revision 2).
+                self._wait_for_header(root, application)
+                self._assert_header(application)
+                # A pack with no banner: the placeholder header keeps
+                # the same height — its "No banner" label sits in the
+                # fixed-height slot.
                 def select_beta():
                     series = tree.tree.get_children("")[0]
                     for pack in tree.tree.get_children(series):
@@ -2436,9 +2434,9 @@ class LiveBannerStripWidthTests(unittest.TestCase):
                             break
 
                 root.after(200, select_beta)
-                self._wait_for_widths(root, application,
+                self._wait_for_header(root, application,
                                       expect_image=False)
-                self._assert_widths(application, expect_image=False)
+                self._assert_header(application, expect_image=False)
         finally:
             root.destroy()
 

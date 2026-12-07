@@ -15,7 +15,7 @@ WINDOW_SOURCES = tuple(
     for name in ("library_librarian.py", "course_builder.py", "row_tints.py",
                  "advanced_search.py", "distribution_panel.py", "data_paths_dialog.py",
                  "library_loader.py", "library_filter.py", "library_table.py",
-                 "song_page.py")
+                 "song_page.py", "library_tree.py")
 )
 WINDOW_SOURCE = "\n".join(WINDOW_SOURCES)
 HEX_COLOR = re.compile(r"#[0-9a-fA-F]{6}\b")

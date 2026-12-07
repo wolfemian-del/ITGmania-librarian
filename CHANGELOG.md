@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Pack/Series tree
+
+- The tree view's banner strip is now a fixed-height header above the tree: the banner is contained to 80 pixels tall with the pack's title, folder and song count beside it, and the tree keeps its full width no matter how wide the selected banner is. The header uses the theme's table background and text colors instead of the white panel. (Proposal 0029.)
+
 ### Song page
 
 - The song page's chart list is now a grid: type, difficulty, meter, BPM, and the Grade and Best % for the loaded profile and for the machine, with a header row and numbers right-aligned. Charts sort by dance type (Single, Double, Couple, Solo, Three-panel, then Routine, then other types alphabetically) and then by difficulty, and the opened chart sits in its sorted place, bold, instead of jumping to the front. The raw Score is gone from the page. Previous and Next buttons move to the neighbouring song in the table, one song at a time however many charts it has; they disable at the first and last songs and stay disabled while the pack/series tree is the active view. (Issues #259 and #263.)
