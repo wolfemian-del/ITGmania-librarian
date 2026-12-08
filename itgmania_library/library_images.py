@@ -7,9 +7,9 @@ testable headlessly, and the cache holds the PhotoImage the UI layer
 constructs (through a callable the UI layer supplies) rather than the
 PIL image, since Tk keeps its own copy of every PhotoImage.
 
-The layer serves both the pack/series tree's banner detail strip and
+The layer serves both the pack/series tree's banner header and
 the song page, so a JPEG banner displays on the song page with the
-same code that serves the strip (the song page's PNG-only gap is
+same code that serves the header (the song page's PNG-only gap is
 closed). Images are resized to their display size before being handed
 to Tk, and are kept in a bounded LRU cache keyed by canonical path,
 modification time, file size, and target box. Scaling is
