@@ -70,7 +70,7 @@ def make_filter(rows=()):
     search_var = _ValueVar("")
     filt = LibraryFilter(
         search_var, _ValueVar("All packs"), _ValueVar("All types"),
-        _ValueVar("All difficulties"), _ValueVar(False),
+        _ValueVar("All difficulties"), _ValueVar(False), _ValueVar(False),
         Mock(), Mock(), Mock(), Mock(), Mock())
     filt.set_rows(list(rows))
     return filt
@@ -484,6 +484,34 @@ class ColumnGroupTests(unittest.TestCase):
         self.assertNotIn("Machine Best %", app.DEFAULT_VISIBLE_COLUMNS)
         self.assertIn("Machine Best %", NUMERIC_COLUMNS)
         self.assertNotIn("Machine Grade", NUMERIC_COLUMNS)
+
+    def test_favorite_column_is_in_score_after_best_percent_and_visible(self):
+        # Proposal 0030: Favorite sits in the Score group after
+        # Best %, visible by default, and is not numeric.
+        headers = list(app.HEADERS)
+        self.assertEqual(headers.index("Favorite"),
+                         headers.index("Best %") + 1)
+        score = app.COLUMN_GROUPS["Score"]
+        self.assertEqual(score.index("Favorite"),
+                         score.index("Best %") + 1)
+        self.assertIn("Favorite", app.DEFAULT_VISIBLE_COLUMNS)
+        self.assertNotIn("Favorite", NUMERIC_COLUMNS)
+
+    def test_saved_order_without_favorite_places_it_after_best_percent(self):
+        # An existing layout from before Proposal 0030 gains Favorite
+        # beside Best %, not appended at the far right.
+        saved = [col for col in app.HEADERS if col != "Favorite"]
+        table, _tree = make_table(column_order=saved)
+        order = table.layout_state()["column_order"]
+        self.assertEqual(order.index("Favorite"),
+                         order.index("Best %") + 1)
+
+    def test_hiding_favorite_under_columns_saves_the_choice(self):
+        table = self.make_table(app.DEFAULT_VISIBLE_COLUMNS)
+        table.column_visibility["Favorite"].set(False)
+        table.column_visibility_changed("Favorite")
+        self.assertNotIn("Favorite", self.shown(table))
+        table._save_settings.assert_called_once_with()
 
     def test_group_check_is_on_only_when_the_whole_group_is_shown(self):
         table = self.make_table(app.DEFAULT_VISIBLE_COLUMNS)
@@ -924,6 +952,15 @@ class DisplayRowsTests(unittest.TestCase):
         self.assertEqual([row["Title"] for row in table.display_rows()],
                          ["Song A", "Song C", "Song B"])
         tree.assert_not_called()
+
+    def test_sorting_by_favorite_puts_favorites_first(self):
+        rows = self._rows()
+        for row in rows:
+            row["Favorite"] = "★" if row["Title"] == "Song B" else ""
+        table, _tree = make_table(rows=rows,
+                                  sort_keys=[("Favorite", False)])
+        self.assertEqual([row["Title"] for row in table.display_rows()],
+                         ["Song B", "Song A", "Song C"])
 
     def test_display_rows_matches_what_refresh_table_renders(self):
         show_rows = Mock()

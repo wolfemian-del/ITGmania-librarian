@@ -96,7 +96,7 @@ def _chart_key(row, cache=None):
 
 
 def _display_tuple(row, selected=False):
-    """The (values, tags) a row is shown with: the 40 display values and
+    """The (values, tags) a row is shown with: the display values and
     the difficulty/selection tags. One shared helper for the insert path
     and the in-place update path, so the two cannot drift — on tags as
     well as values, so a sync that changes difficulty or selection state
@@ -118,7 +118,8 @@ def _default_column_width(column):
     if column in ("Title", "Subtitle", "Artist", "Pack"):
         return 130
     if column in ("Type", "Difficulty", "Meter", "Time", "BPM", "Score",
-                  "Grade", "Best %", "Machine Grade", "Machine Best %",
+                  "Grade", "Best %", "Favorite", "Machine Grade",
+                  "Machine Best %",
                   "Plays", "Jumps", "Holds", "Rolls",
                   "Mines", "Hands", "Lifts", "W1", "W2", "W3", "W4", "W5",
                   "Miss"):
@@ -229,9 +230,10 @@ class LibraryTable:
         """Build the column order, widths, and sort keys from the saved layout.
 
         The saved order keeps only columns that still exist, in order,
-        with the rest appended; Time, BPM, and Subtitle are placed beside
-        their neighbours when the saved order predates them (the same
-        placement the app applied when it owned this state).
+        with the rest appended; Time, BPM, Subtitle, and Favorite are
+        placed beside their neighbours when the saved order predates
+        them (the same placement the app applied when it owned this
+        state).
         """
         saved_order = saved_layout.get("column_order", [])
         if not isinstance(saved_order, list):
@@ -256,6 +258,13 @@ class LibraryTable:
             self._column_order.remove("Subtitle")
             title_index = self._column_order.index("Title")
             self._column_order.insert(title_index + 1, "Subtitle")
+        if "Favorite" not in valid_order:
+            # A saved order from before Favorite existed (Proposal
+            # 0030) appends it at the far right; put it beside Best %
+            # instead, where HEADERS places it.
+            self._column_order.remove("Favorite")
+            best_index = self._column_order.index("Best %")
+            self._column_order.insert(best_index + 1, "Favorite")
         saved_widths = saved_layout.get("column_widths", {})
         if not isinstance(saved_widths, dict):
             saved_widths = {}

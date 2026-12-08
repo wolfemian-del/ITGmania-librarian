@@ -51,7 +51,7 @@ def make_filter(rows=()):
     search_var = _ValueVar("")
     filt = LibraryFilter(
         search_var, _ValueVar("All packs"), _ValueVar("All types"),
-        _ValueVar("All difficulties"), _ValueVar(False),
+        _ValueVar("All difficulties"), _ValueVar(False), _ValueVar(False),
         Mock(), Mock(), Mock(), Mock(), Mock())
     filt.set_rows(list(rows))
     return filt
@@ -203,7 +203,7 @@ def make_tree(rows=(), pack_data=None, show_rows=None, on_open_song=None,
 
 
 def row(pack, title, subtitle="", course_path=None, difficulty="Challenge",
-        steps_type="dance-single"):
+        steps_type="dance-single", favorite=""):
     """One chart row, as the filter holds it.
 
     Course path is the song folder, as the cache reader stores it
@@ -213,7 +213,7 @@ def row(pack, title, subtitle="", course_path=None, difficulty="Challenge",
     return {"Pack": pack, "Title": title, "Subtitle": subtitle,
             "Course path": course_path or f"/Songs/{pack}/{title}",
             "Difficulty": difficulty, "Type": steps_type,
-            "Chart": "Single Challenge"}
+            "Favorite": favorite, "Chart": "Single Challenge"}
 
 
 def info(pack, series="", display_title=None, sort_title=None,
@@ -432,6 +432,19 @@ class TreeFilterTests(unittest.TestCase):
         filt.set_rows([rows[0]])
         tree.refresh_on_filter_change()
         self.assertEqual(len(tree_texts(fake)), 3)
+
+    def test_favorites_only_filters_the_tree(self):
+        # Proposal 0030: the filter reaches the tree even though the
+        # Favorite column is a table surface.
+        rows = [row("Alpha", "Song A", favorite="★"),
+                row("Beta", "Song B")]
+        data = {"Alpha": info("Alpha", series="S"),
+                "Beta": info("Beta", series="S")}
+        tree, fake, filt = make_tree(rows, data)
+        filt.favorites_var.set(True)
+        tree.refresh_tree()
+        self.assertEqual([text for text, _values in tree_texts(fake)],
+                         ["S", "Alpha", "Song A"])
 
     def test_the_tree_pushes_the_filtered_rows_to_the_panel(self):
         rows = [row("Alpha", "Song A"), row("Beta", "Song B")]

@@ -19,7 +19,7 @@ from itgmania_library.library_sources import _normalized_source_path
 
 
 # The library snapshot (proposal 0008): SnapshotStore owns library_cache.json.
-LIBRARY_CACHE_SCHEMA_VERSION = 7
+LIBRARY_CACHE_SCHEMA_VERSION = 8
 
 # The refresh manifest (proposal 0018): ManifestStore owns
 # library_cache_manifest.json.

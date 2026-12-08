@@ -370,6 +370,9 @@ class LibraryApp:
         saved_difficulty = self.saved_settings.get("filter_difficulty")
         self.diff_var = tk.StringVar(value=saved_difficulty if isinstance(saved_difficulty, str) else "All difficulties")
         self.scored_var = tk.BooleanVar(value=False)
+        # Favorites only (Proposal 0030) is a session lens like Scored
+        # only: it starts off and is not persisted.
+        self.favorites_var = tk.BooleanVar(value=False)
         saved_visibility = self.saved_settings.get("column_visibility", {})
         if not isinstance(saved_visibility, dict):
             saved_visibility = {}
@@ -643,6 +646,13 @@ class LibraryApp:
         tk.Checkbutton(bar, text="Scored only", variable=self.scored_var, bg=theme.BG_WINDOW, fg=theme.TEXT_LABEL,
                        activebackground=theme.BG_WINDOW, activeforeground=theme.TEXT_ON_ACCENT, selectcolor=theme.BG_INPUT,
                        font=theme.FONT_BODY).pack(side="left", padx=scale_pixels(9, self._dpi_scale))
+        tk.Checkbutton(bar, text="Favorites only", variable=self.favorites_var,
+                       bg=theme.BG_WINDOW, fg=theme.TEXT_LABEL,
+                       activebackground=theme.BG_WINDOW,
+                       activeforeground=theme.TEXT_ON_ACCENT,
+                       selectcolor=theme.BG_INPUT,
+                       font=theme.FONT_BODY).pack(
+                           side="left", padx=scale_pixels(9, self._dpi_scale))
         self.load_button = self._button(bar, "Load / refresh", self.load_data, primary=True)
         self.load_button.pack(side="left", padx=scale_pixels(4, self._dpi_scale))
         self._button(bar, "Export CSV", self.export_csv).pack(side="left", padx=scale_pixels(4, self._dpi_scale))
@@ -652,10 +662,11 @@ class LibraryApp:
         # widgets it takes exist. It installs the variable traces itself; the app
         # subscribes the table refresh to its change notification.
         self._filter = LibraryFilter(
-            self.search_var, self.pack_var, self.type_var, self.diff_var, self.scored_var,
+            self.search_var, self.pack_var, self.type_var, self.diff_var,
+            self.scored_var, self.favorites_var,
             self.search_entry, self.pack_filter, self.type_filter, self.diff_filter, self.root)
         # The distribution panel component (distribution_panel.py): it owns the chart panel
-        # beside the table. The four variables stay the app's own (the View menu binds one,
+        # beside the table. The five variables stay the app's own (the View menu binds one,
         # the settings save reads two), row pulls go through the filter, and the panel's
         # click/Clear changes come back through the filter's apply_chart_filter so they
         # batch into one refresh. Its widgets are built by build_panel, below, once their
@@ -664,6 +675,7 @@ class LibraryApp:
             button_factory=self._button,
             search_var=self.search_var,
             diff_var=self.diff_var,
+            favorites_var=self.favorites_var,
             show_distribution_panel=self.show_distribution_panel,
             distribution_metric=self.distribution_metric,
             filter_rows=self._filter.filter_rows,

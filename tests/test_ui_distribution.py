@@ -36,13 +36,14 @@ class DistributionUITests(unittest.TestCase):
         instance.pack_var = Mock()
         instance.type_var = Mock()
         instance.scored_var = Mock()
+        instance.favorites_var = Mock(get=Mock(return_value=False))
         instance.pack_filter = Mock()
         instance.type_filter = Mock()
         instance.diff_filter = Mock()
         instance.root = Mock()
         instance._filter = app.LibraryFilter(
             instance.search_var, instance.pack_var, instance.type_var,
-            instance.diff_var, instance.scored_var,
+            instance.diff_var, instance.scored_var, instance.favorites_var,
             instance.search_entry, instance.pack_filter,
             instance.type_filter, instance.diff_filter, instance.root)
         instance._filter.subscribe(instance.refresh_table)
@@ -51,6 +52,7 @@ class DistributionUITests(unittest.TestCase):
         panel._button = Mock()
         panel.search_var = instance.search_var
         panel.diff_var = instance.diff_var
+        panel.favorites_var = instance.favorites_var
         panel.show_distribution_panel = instance.show_distribution_panel
         panel.distribution_metric = instance.distribution_metric
         panel._filter_rows = Mock(return_value=[])
@@ -167,6 +169,7 @@ class DistributionUITests(unittest.TestCase):
             panel = dp.DistributionPanel(
                 button_factory=Mock(return_value=Mock()),
                 search_var=Mock(), diff_var=Mock(),
+                favorites_var=Mock(get=Mock(return_value=False)),
                 show_distribution_panel=Mock(get=Mock(return_value=False)),
                 distribution_metric=Mock(get=Mock(return_value="Meter")),
                 filter_rows=Mock(return_value=[]),
@@ -272,6 +275,7 @@ class DistributionVisibilityTests(unittest.TestCase):
         show_var, save, sibling = Mock(), Mock(), Mock()
         panel = dp.DistributionPanel(
             button_factory=Mock(), search_var=Mock(), diff_var=Mock(),
+            favorites_var=Mock(get=Mock(return_value=False)),
             show_distribution_panel=show_var, distribution_metric=Mock(),
             filter_rows=Mock(), apply_chart_filter=Mock(), save_settings=save)
         panel._sibling_frame = sibling
@@ -316,23 +320,25 @@ class FullDistributionTests(unittest.TestCase):
 
     ROWS = [
         {"Meter": 10, "Difficulty": "Hard", "Pack": "P", "Type": "dance-single", "Grade": "",
-         "bpm_min": 130.0, "bpm_max": 130.0},
+         "Favorite": "★", "bpm_min": 130.0, "bpm_max": 130.0},
         {"Meter": 10, "Difficulty": "Challenge", "Pack": "P", "Type": "dance-single", "Grade": "",
          "bpm_min": 100.0, "bpm_max": 150.0},
         {"Meter": 11, "Difficulty": "Hard", "Pack": "P", "Type": "dance-single", "Grade": "",
-         "bpm_min": 170.0, "bpm_max": 170.0},
+         "Favorite": "★", "bpm_min": 170.0, "bpm_max": 170.0},
         {"Meter": 12, "Difficulty": "Hard", "Pack": "Q", "Type": "dance-single", "Grade": "",
          "bpm_min": 130.0, "bpm_max": 130.0},
     ]
 
     @classmethod
-    def make_app(cls, query="", diff="All difficulties", metric="Meter", pack="All packs"):
+    def make_app(cls, query="", diff="All difficulties", metric="Meter",
+                 pack="All packs", favorites=False):
         instance = object.__new__(app.LibraryApp)
         instance._loader = Mock(rows=list(cls.ROWS))
         instance.pack_var = Mock(get=Mock(return_value=pack))
         instance.type_var = Mock(get=Mock(return_value="All types"))
         instance.diff_var = Mock(get=Mock(return_value=diff))
         instance.scored_var = Mock(get=Mock(return_value=False))
+        instance.favorites_var = Mock(get=Mock(return_value=favorites))
         instance.search_var = Mock(get=Mock(return_value=query))
         instance.search_entry = Mock()
         instance.refresh_table = Mock()
@@ -342,7 +348,7 @@ class FullDistributionTests(unittest.TestCase):
         instance.root = Mock()
         instance._filter = app.LibraryFilter(
             instance.search_var, instance.pack_var, instance.type_var,
-            instance.diff_var, instance.scored_var,
+            instance.diff_var, instance.scored_var, instance.favorites_var,
             instance.search_entry, instance.pack_filter,
             instance.type_filter, instance.diff_filter, instance.root)
         instance._filter.set_rows(list(cls.ROWS))
@@ -355,6 +361,7 @@ class FullDistributionTests(unittest.TestCase):
         panel._button = Mock()
         panel.search_var = instance.search_var
         panel.diff_var = instance.diff_var
+        panel.favorites_var = instance.favorites_var
         panel.show_distribution_panel = instance.show_distribution_panel
         panel.distribution_metric = instance.distribution_metric
         panel._filter_rows = instance._filter.filter_rows
@@ -405,6 +412,35 @@ class FullDistributionTests(unittest.TestCase):
         # The summary describes the bars shown, and the banner still names the active filter.
         self.assertIn("4 charts", panel.dist_summary_var.set.call_args.args[0])
         panel.dist_banner_label.configure.assert_called_with(text="Filtered by: Meter 11")
+
+    def test_banner_names_favorites_only(self):
+        # Proposal 0030: the banner names Favorites only, so the
+        # chart never narrows unexplained.
+        instance = self.make_app(favorites=True)
+        panel = instance.distribution_panel
+        visible = instance._filter.filter_rows()
+        self.assertEqual([row["Meter"] for row in visible], [10, 11])
+        bars = [Mock(get_y=Mock(return_value=float(i)),
+                     get_height=Mock(return_value=0.68)) for i in range(3)]
+        panel.dist_ax.barh.return_value = bars
+        with patch.object(dp, "MATPLOTLIB_AVAILABLE", True):
+            panel.show_rows(visible)
+        panel.dist_banner_label.configure.assert_called_with(
+            text="Filtered by: Favorites only")
+        self.assertIn("2 charts", panel.dist_summary_var.set.call_args.args[0])
+
+    def test_banner_names_favorites_with_a_chart_filter(self):
+        instance = self.make_app(query="meter:11", favorites=True)
+        panel = instance.distribution_panel
+        visible = instance._filter.filter_rows()
+        self.assertEqual([row["Meter"] for row in visible], [11])
+        bars = [Mock(get_y=Mock(return_value=float(i)),
+                     get_height=Mock(return_value=0.68)) for i in range(3)]
+        panel.dist_ax.barh.return_value = bars
+        with patch.object(dp, "MATPLOTLIB_AVAILABLE", True):
+            panel.show_rows(visible)
+        panel.dist_banner_label.configure.assert_called_with(
+            text="Filtered by: Meter 11 · Favorites only")
 
     def test_chart_ignores_only_its_own_filter(self):
         # Difficulty chart with meter:10 active: all difficulties among meter-10 charts, not meter 11/12.
@@ -676,6 +712,7 @@ class MatplotlibMissingTests(unittest.TestCase):
         panel.show_distribution_panel = Mock(get=Mock(return_value=True))
         panel.distribution_metric = Mock(get=Mock(return_value="Meter"))
         panel.diff_var = Mock(get=Mock(return_value="All difficulties"))
+        panel.favorites_var = Mock(get=Mock(return_value=False))
         panel.search_var = Mock(get=Mock(return_value=""))
         panel._filter_rows = Mock(return_value=[])
         panel.dist_panel = Mock()
@@ -732,10 +769,12 @@ class ComponentCallbackTests(unittest.TestCase):
     the paths that must not call it at all."""
 
     @staticmethod
-    def make_panel(metric="Meter", query="", diff="All difficulties", bars=None):
+    def make_panel(metric="Meter", query="", diff="All difficulties",
+                   favorites=False, bars=None):
         panel = object.__new__(dp.DistributionPanel)
         panel.distribution_metric = Mock(get=Mock(return_value=metric))
         panel.diff_var = Mock(get=Mock(return_value=diff))
+        panel.favorites_var = Mock(get=Mock(return_value=favorites))
         panel.search_var = Mock(get=Mock(return_value=query))
         panel._apply_chart_filter = Mock()
         panel._current_dist_bars = bars if bars is not None else [data.ChartBar(0.0, 1.0, "11", "11")]
@@ -762,7 +801,20 @@ class ComponentCallbackTests(unittest.TestCase):
         panel = self.make_panel(query="meter:11 Smiley", diff="Hard")
         panel.clear_chart_filter()
         panel._apply_chart_filter.assert_called_once_with(
-            difficulty="All difficulties", query="Smiley")
+            difficulty="All difficulties", query="Smiley", favorites=None)
+
+    def test_clear_clears_favorites_only(self):
+        panel = self.make_panel(favorites=True)
+        panel.clear_chart_filter()
+        panel._apply_chart_filter.assert_called_once_with(
+            difficulty=None, query=None, favorites=False)
+
+    def test_clear_clears_favorites_with_the_chart_filters(self):
+        panel = self.make_panel(query="meter:11 Smiley", diff="Hard",
+                                favorites=True)
+        panel.clear_chart_filter()
+        panel._apply_chart_filter.assert_called_once_with(
+            difficulty="All difficulties", query="Smiley", favorites=False)
 
     def test_clear_with_nothing_active_does_not_call_the_callback(self):
         # Proposal 0005 §5: a Clear with no active chart filter is a complete
@@ -823,6 +875,7 @@ class ApplyChartFilterTests(unittest.TestCase):
         instance.search_var, instance.diff_var = FakeVar(query), FakeVar(diff)
         instance.pack_var, instance.type_var = FakeVar("All packs"), FakeVar("All types")
         instance.scored_var = FakeVar(False)
+        instance.favorites_var = FakeVar(False)
         instance.search_entry = Mock()
         instance.pack_filter = Mock()
         instance.type_filter = Mock()
@@ -833,7 +886,7 @@ class ApplyChartFilterTests(unittest.TestCase):
         # builds it; it installs the variable traces itself.
         instance._filter = app.LibraryFilter(
             instance.search_var, instance.pack_var, instance.type_var,
-            instance.diff_var, instance.scored_var,
+            instance.diff_var, instance.scored_var, instance.favorites_var,
             instance.search_entry, instance.pack_filter,
             instance.type_filter, instance.diff_filter, instance.root)
         instance._filter.subscribe(instance.refresh_table)
@@ -874,6 +927,7 @@ class SingleRefreshTests(unittest.TestCase):
         instance.search_var, instance.diff_var = FakeVar(query), FakeVar(diff)
         instance.pack_var, instance.type_var = FakeVar("All packs"), FakeVar("All types")
         instance.scored_var = FakeVar(False)
+        instance.favorites_var = FakeVar(False)
         instance.search_entry = Mock()
         instance.pack_filter = Mock()
         instance.type_filter = Mock()
@@ -885,7 +939,7 @@ class SingleRefreshTests(unittest.TestCase):
         # builds it; it installs the variable traces itself.
         instance._filter = app.LibraryFilter(
             instance.search_var, instance.pack_var, instance.type_var,
-            instance.diff_var, instance.scored_var,
+            instance.diff_var, instance.scored_var, instance.favorites_var,
             instance.search_entry, instance.pack_filter,
             instance.type_filter, instance.diff_filter, instance.root)
         instance._filter.subscribe(instance.refresh_table)
@@ -893,6 +947,7 @@ class SingleRefreshTests(unittest.TestCase):
         panel = object.__new__(dp.DistributionPanel)
         panel.search_var = instance.search_var
         panel.diff_var = instance.diff_var
+        panel.favorites_var = instance.favorites_var
         panel.show_distribution_panel = FakeVar(False)
         panel.distribution_metric = instance.distribution_metric
         panel._filter_rows = instance._filter.filter_rows
@@ -1197,9 +1252,10 @@ class LiveDistributionWiringTests(LiveWindowCase):
     def test_the_component_shares_the_apps_variables_and_was_built(self):
         application = self.make_live_app({"show_distribution": True})
         panel = application.distribution_panel
-        # The four variables are the same objects, not copies.
+        # The five variables are the same objects, not copies.
         self.assertIs(panel.search_var, application.search_var)
         self.assertIs(panel.diff_var, application.diff_var)
+        self.assertIs(panel.favorites_var, application.favorites_var)
         self.assertIs(panel.show_distribution_panel, application.show_distribution_panel)
         self.assertIs(panel.distribution_metric, application.distribution_metric)
         # build_panel actually ran: without it the component would sit inert

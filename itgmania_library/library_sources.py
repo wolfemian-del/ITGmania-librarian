@@ -427,6 +427,31 @@ def _apply_machine_score_fields(row: dict, score: dict) -> None:
 _MACHINE_SCORE_FIELDS = ("Machine Grade", "Machine Best %")
 
 
+def apply_favorite_flags(rows: list[dict], favorite_songs) -> int:
+    """Re-derive each row's Favorite value from the favorite song set.
+
+    Proposal 0030: the set read from the profile's favorites.txt is
+    the source of truth, and the stored row value is its cache —
+    "★" for every chart of a favorited song, "" otherwise. Matching
+    casefolds the row's Course path against the set, like every
+    other join in the app. Returns how many rows changed, so a
+    delivery can rebuild display tuples when a flag moved. A row
+    whose Course path is not text (a hand-edited snapshot) reads as
+    not a favorite instead of failing the delivery.
+    """
+    folded = {song.casefold() for song in favorite_songs
+              if isinstance(song, str)}
+    changed = 0
+    for row in rows:
+        course_path = row.get("Course path")
+        favorite = ("★" if isinstance(course_path, str)
+                    and course_path.casefold() in folded else "")
+        if row.get("Favorite") != favorite:
+            row["Favorite"] = favorite
+            changed += 1
+    return changed
+
+
 # The fields _apply_score_fields owns, used to count changed rows.
 _SCORE_FIELDS = ("Score", "Grade", "Best %", "Plays", "Last played",
                  *TAP_FIELDS, "Max combo")
@@ -653,6 +678,9 @@ def parse_cache_file(path: Path, scores: dict,
             "Time": number(song_tags.get("MUSICLENGTH")) if song_tags.get("MUSICLENGTH") else "",
             "BPM": bpm_display, "bpm_min": chart_min, "bpm_max": chart_max,
             "Chart": display_name,
+            # The Favorite flag (Proposal 0030) starts blank at parse;
+            # the loader re-derives it from favorites.txt at delivery.
+            "Favorite": "",
             # The description the score is keyed on (#DESCRIPTION, falling
             # back to #CHARTNAME): the merge reads it back, so a both-tags
             # Edit looks up the same entry the parse did (issue #152).
@@ -849,6 +877,7 @@ def _normalized_source_path(path):
 __all__ = [
     "PoolParseError",
     "any_scores_match",
+    "apply_favorite_flags",
     "cache_dir_candidates",
     "discover_profiles",
     "first_existing_directory",

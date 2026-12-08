@@ -2123,6 +2123,38 @@ class MachineScoresTests(unittest.TestCase):
         self.assertEqual(beginner["Machine Grade"], "★★★★")
 
 
+class FavoriteFlagTests(unittest.TestCase):
+    """Proposal 0030: the stored Favorite flag, re-derived from the
+    favorite song set at every delivery."""
+
+    def test_parse_blanks_the_favorite_flag(self):
+        fixture = Path(__file__).parent / "fixtures" / "plain_tune.cache"
+        rows, _ = data.parse_cache_file(fixture, {})
+        self.assertTrue(rows)
+        for row in rows:
+            self.assertEqual(row["Favorite"], "")
+
+    def test_apply_flags_every_chart_of_a_favorite_song_casefolded(self):
+        rows = [
+            {"Course path": "Pack/Song", "Favorite": ""},
+            {"Course path": "Pack/Song", "Favorite": "★"},
+            {"Course path": "Pack/Other", "Favorite": "★"},
+            {"Course path": "Pack/Third"},
+        ]
+        changed = data.apply_favorite_flags(rows, {"PACK/SONG"})
+        self.assertEqual([row["Favorite"] for row in rows],
+                         ["★", "★", "", ""])
+        self.assertEqual(changed, 3)
+        # Re-applying the same set changes nothing.
+        self.assertEqual(data.apply_favorite_flags(rows, {"PACK/SONG"}), 0)
+
+    def test_apply_tolerates_a_missing_or_non_text_course_path(self):
+        rows = [{"Favorite": "★"}, {"Course path": 42, "Favorite": "★"}]
+        changed = data.apply_favorite_flags(rows, {"Pack/Song"})
+        self.assertEqual([row["Favorite"] for row in rows], ["", ""])
+        self.assertEqual(changed, 2)
+
+
 class ProfileDiscoveryTests(unittest.TestCase):
     """Profile discovery (proposal 0027, D2): the profiles beside a
     Stats.xml, derived from the Save folder, with DisplayName labels."""
