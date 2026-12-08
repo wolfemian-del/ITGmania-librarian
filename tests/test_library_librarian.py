@@ -382,13 +382,14 @@ class LibrarySnapshotTests(unittest.TestCase):
         instance.pack_var = Mock()
         instance.type_var = Mock()
         instance.scored_var = Mock()
+        instance.favorites_var = Mock(get=Mock(return_value=False))
         instance.pack_filter = Mock()
         instance.type_filter = Mock()
         instance.diff_filter = Mock()
         instance.root = Mock()
         instance._filter = app.LibraryFilter(
             instance.search_var, instance.pack_var, instance.type_var,
-            instance.diff_var, instance.scored_var,
+            instance.diff_var, instance.scored_var, instance.favorites_var,
             instance.search_entry, instance.pack_filter,
             instance.type_filter, instance.diff_filter, instance.root)
         instance._filter.subscribe(instance.refresh_table)
@@ -396,6 +397,7 @@ class LibrarySnapshotTests(unittest.TestCase):
         # itself is the component's since the split (proposal 0005, step 3).
         panel = object.__new__(dp.DistributionPanel)
         panel.diff_var = instance.diff_var
+        panel.favorites_var = instance.favorites_var
         panel.search_var = instance.search_var
         panel._apply_chart_filter = instance._filter.apply_chart_filter
         instance.distribution_panel = panel
@@ -507,11 +509,12 @@ class FilterPersistenceTests(unittest.TestCase):
         instance.type_var = _ValueVar(type_)
         instance.diff_var = _ValueVar(difficulty)
         instance.scored_var = _ValueVar(False)
+        instance.favorites_var = _ValueVar(False)
         # The real filter, built from the app's variables the way _build
         # builds it; it installs the variable traces itself.
         instance._filter = app.LibraryFilter(
             instance.search_var, instance.pack_var, instance.type_var,
-            instance.diff_var, instance.scored_var,
+            instance.diff_var, instance.scored_var, instance.favorites_var,
             instance.search_entry, instance.pack_filter,
             instance.type_filter, instance.diff_filter, instance.root)
         instance._filter.subscribe(instance.refresh_table)
@@ -1256,12 +1259,35 @@ class LiveFilterWiringTests(unittest.TestCase):
                               application.diff_var)
                 self.assertIs(application._filter.scored_var,
                               application.scored_var)
+                self.assertIs(application._filter.favorites_var,
+                              application.favorites_var)
                 self.assertIs(
                     application.distribution_panel._apply_chart_filter.__self__,
                     application._filter)
                 self.assertIs(
                     application.distribution_panel._filter_rows.__self__,
                     application._filter)
+                # The shell control itself exists, starts off, and is
+                # bound to the app's session-only variable.
+                self.assertFalse(application.favorites_var.get())
+
+                def widgets(parent):
+                    for child in parent.winfo_children():
+                        yield child
+                        yield from widgets(child)
+
+                favorites_checks = [
+                    widget for widget in widgets(root)
+                    if widget.winfo_class() == "Checkbutton"
+                    and widget.cget("text") == "Favorites only"]
+                self.assertEqual(len(favorites_checks), 1)
+                self.assertEqual(str(favorites_checks[0].cget("variable")),
+                                 str(application.favorites_var))
+                application.favorites_var.set(True)
+                self.assertEqual(application._save_settings(), "")
+                saved = json.loads(settings_path.read_text(encoding="utf-8"))
+                self.assertNotIn("filter_favorites", saved)
+                self.assertNotIn("favorites_only", saved)
         finally:
             root.destroy()
 
@@ -3094,7 +3120,8 @@ class PerformanceAndExportTests(unittest.TestCase):
             out_file = Path(directory) / "export.csv"
             instance = object.__new__(app.LibraryApp)
             instance._loader = Mock(rows=[{"Title": "My Song", "Pack": "My Pack",
-                                          "Subtitle": "(Sunset Mix)"}])
+                                          "Subtitle": "(Sunset Mix)",
+                                          "Favorite": "★"}])
             instance.status = Mock()
 
             mock_filedialog = Mock(asksaveasfilename=Mock(return_value=str(out_file)))
@@ -3111,6 +3138,11 @@ class PerformanceAndExportTests(unittest.TestCase):
             self.assertIn("My Pack", content)
             self.assertIn("Subtitle", content)
             self.assertIn("(Sunset Mix)", content)
+            # Proposal 0030: the stored flag exports as itself — the
+            # pin a derived column would fail.
+            with out_file.open(newline="", encoding="utf-8-sig") as handle:
+                exported = list(csv.DictReader(handle))
+            self.assertEqual(exported[0]["Favorite"], "★")
             self.assertIn("Exported 1 charts", instance.status.set.call_args[0][0])
 
     def test_export_csv_writes_row_missing_subtitle_key(self):

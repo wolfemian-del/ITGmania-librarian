@@ -64,7 +64,7 @@ RADAR_COUNT_FIELDS = {
 TAP_FIELDS = ("W1", "W2", "W3", "W4", "W5", "Miss")
 
 HEADERS = ("Title", "Subtitle", "Artist", "Pack", "Type", "Difficulty", "Meter", "Time", "BPM", "Chart", "Score",
-           "Grade", "Best %", "Plays", "Last played", "Peak NPS", "Taps/Holds", "Jumps",
+           "Grade", "Best %", "Favorite", "Plays", "Last played", "Peak NPS", "Taps/Holds", "Jumps",
            "Holds", "Rolls", "Mines", "Hands", "Lifts", "W1", "W2", "W3", "W4", "W5",
            "Miss", "Max combo", "Machine Grade", "Machine Best %", *TECH_FIELDS)
 NUMERIC_COLUMNS = {"Meter", "Time", "Score", "Best %", "Plays", "Peak NPS", "Taps/Holds", "Jumps",
@@ -73,7 +73,7 @@ NUMERIC_COLUMNS = {"Meter", "Time", "Score", "Best %", "Plays", "Peak NPS", "Tap
 # The groups shown under View > Columns, in menu order. Every column in HEADERS belongs to exactly one group.
 COLUMN_GROUPS = {
     "Song & chart": ("Title", "Subtitle", "Artist", "Pack", "Type", "Difficulty", "Meter", "Time", "BPM", "Chart"),
-    "Score": ("Score", "Grade", "Best %", "Plays", "Last played", "Max combo"),
+    "Score": ("Score", "Grade", "Best %", "Favorite", "Plays", "Last played", "Max combo"),
     # The machine's best (issue #262): not in DEFAULT_VISIBLE_GROUPS,
     # so both columns start hidden, opt-in via View -> Columns.
     "Machine score": ("Machine Grade", "Machine Best %"),

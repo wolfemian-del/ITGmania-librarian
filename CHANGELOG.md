@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Favorites
+
+- The table now shows your Simply Love favorites: a Favorite column with a ★ on every chart of a favorited song, and a **Favorites only** checkbox beside **Scored only** that filters the table and the Pack/Series tree to favorites. Favorites are read from `favorites.txt` beside the loaded profile's `Stats.xml`, follow the profile when you switch, and a favorite added in game appears after **File → Sync scores from Stats.xml**. The saved library rebuilds once on first launch: the snapshot format bumps from version 7 to 8, so a snapshot written by 1.5.0 is discarded and the table starts empty until you choose Load / refresh. (Issue #258, Proposal 0030.)
+
 ### Pack/Series tree
 
 - The tree view's banner strip is now a fixed-height header above the tree: the banner is contained to 80 pixels tall with the selected series or pack's title, folder and song count beside it, and the tree keeps its full width no matter how wide the selected banner is. The header uses the theme's table background and text colors instead of the white panel. (Proposal 0029.)

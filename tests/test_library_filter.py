@@ -55,7 +55,8 @@ class _FakeRoot:
 
 
 def make_filter(search="", pack="All packs", type_="All types",
-                difficulty="All difficulties", scored=False, rows=()):
+                difficulty="All difficulties", scored=False,
+                favorites=False, rows=()):
     """A LibraryFilter on _ValueVars, holding the given rows, with a Mock
     table refresh subscribed (so set_rows and var changes notify it)."""
     search_var = _ValueVar(search)
@@ -63,7 +64,9 @@ def make_filter(search="", pack="All packs", type_="All types",
     type_var = _ValueVar(type_)
     diff_var = _ValueVar(difficulty)
     scored_var = _ValueVar(scored)
+    favorites_var = _ValueVar(favorites)
     filt = LibraryFilter(search_var, pack_var, type_var, diff_var, scored_var,
+                         favorites_var,
                          Mock(), Mock(), Mock(), Mock(), Mock())
     filt.subscribe(Mock())
     filt.set_rows(list(rows))
@@ -72,16 +75,16 @@ def make_filter(search="", pack="All packs", type_="All types",
 
 ROWS = [
     {"Title": "Song A", "Pack": "Pack1", "Type": "dance-single",
-     "Difficulty": "Hard", "Grade": "AAA", "Meter": 10},
+     "Difficulty": "Hard", "Grade": "AAA", "Favorite": "★", "Meter": 10},
     {"Title": "Song B", "Pack": "Pack2", "Type": "dance-double",
-     "Difficulty": "Challenge", "Grade": "", "Meter": 12},
+     "Difficulty": "Challenge", "Grade": "", "Favorite": "★", "Meter": 12},
     {"Title": "Song C", "Pack": "Pack1", "Type": "dance-single",
-     "Difficulty": "Challenge", "Grade": "AA", "Meter": 11},
+     "Difficulty": "Challenge", "Grade": "AA", "Favorite": "", "Meter": 11},
 ]
 
 
 class FilterVariableWiringTests(unittest.TestCase):
-    """filter_rows reads the filter's five variables: each variable
+    """filter_rows reads the filter's six variables: each variable
     narrows the rows it returns, which is the wiring the LibraryFilter
     move preserves (the filter's variables are the app's variables)."""
 
@@ -117,6 +120,13 @@ class FilterVariableWiringTests(unittest.TestCase):
         self.assertEqual(self.titles(filt.filter_rows()),
                          ["Song A", "Song C"])
 
+    def test_favorites_variable_keeps_only_favorite_rows(self):
+        # Proposal 0030: the predicate reads the stored Favorite flag.
+        filt = make_filter(rows=ROWS)
+        filt.favorites_var.set(True)
+        self.assertEqual(self.titles(filt.filter_rows()),
+                         ["Song A", "Song B"])
+
     def test_search_text_narrows_the_rows(self):
         filt = make_filter(rows=ROWS)
         filt.search_var.set("song b")
@@ -124,14 +134,14 @@ class FilterVariableWiringTests(unittest.TestCase):
 
 
 class FilterWiringGuardTests(unittest.TestCase):
-    """The Step 5 wiring guard (proposal 0009 §6): the filter's five
+    """The Step 5 wiring guard (proposal 0009 §6): the filter's six
     variables are the app's variables, set_rows refreshes, the traces,
     the debounce, and the panel's apply_chart_filter all land on the
     filter, and a batched change refreshes exactly once."""
 
     @staticmethod
     def make_app_and_filter(root=None):
-        """A bare app holding the same five variables the filter was
+        """A bare app holding the same six variables the filter was
         built from, the way __init__ shares them with _build."""
         instance = object.__new__(app.LibraryApp)
         instance.search_var = _ValueVar("")
@@ -139,6 +149,7 @@ class FilterWiringGuardTests(unittest.TestCase):
         instance.type_var = _ValueVar("All types")
         instance.diff_var = _ValueVar("All difficulties")
         instance.scored_var = _ValueVar(False)
+        instance.favorites_var = _ValueVar(False)
         instance.search_entry = Mock()
         instance.pack_filter = Mock()
         instance.type_filter = Mock()
@@ -147,7 +158,7 @@ class FilterWiringGuardTests(unittest.TestCase):
         instance.refresh_table = Mock()
         instance._filter = LibraryFilter(
             instance.search_var, instance.pack_var, instance.type_var,
-            instance.diff_var, instance.scored_var,
+            instance.diff_var, instance.scored_var, instance.favorites_var,
             instance.search_entry, instance.pack_filter,
             instance.type_filter, instance.diff_filter, instance.root)
         instance._filter.subscribe(instance.refresh_table)
@@ -161,6 +172,7 @@ class FilterWiringGuardTests(unittest.TestCase):
         self.assertIs(filt.type_var, instance.type_var)
         self.assertIs(filt.diff_var, instance.diff_var)
         self.assertIs(filt.scored_var, instance.scored_var)
+        self.assertIs(filt.favorites_var, instance.favorites_var)
 
     def test_set_rows_refreshes_and_the_rows_are_the_ones_shown(self):
         instance = self.make_app_and_filter()
@@ -225,6 +237,13 @@ class FilterWiringGuardTests(unittest.TestCase):
         instance.pack_var.set("Pack1")
         instance.refresh_table.assert_called_once_with()
 
+    def test_a_favorites_pick_refreshes_at_once(self):
+        instance = self.make_app_and_filter()
+        instance._filter.set_rows(list(ROWS))
+        instance.refresh_table.reset_mock()
+        instance.favorites_var.set(True)
+        instance.refresh_table.assert_called_once_with()
+
     def test_a_search_keystroke_schedules_the_debounce_on_the_filter(self):
         instance = self.make_app_and_filter()
         filt = instance._filter
@@ -243,6 +262,7 @@ class FilterWiringGuardTests(unittest.TestCase):
         panel = dp.DistributionPanel(
             button_factory=Mock(), search_var=instance.search_var,
             diff_var=instance.diff_var,
+            favorites_var=instance.favorites_var,
             show_distribution_panel=Mock(get=Mock(return_value=False)),
             distribution_metric=Mock(get=Mock(return_value="Meter")),
             filter_rows=filt.filter_rows,
@@ -258,6 +278,18 @@ class FilterWiringGuardTests(unittest.TestCase):
         instance.refresh_table.reset_mock()
         panel._apply_chart_filter(difficulty="Hard")
         self.assertEqual(instance.diff_var.get(), "Hard")
+        instance.refresh_table.assert_called_once_with()
+
+    def test_apply_chart_filter_can_clear_favorites_in_the_same_batch(self):
+        # The distribution banner's Clear (Proposal 0030) clears
+        # Favorites only through the same batched update.
+        instance = self.make_app_and_filter()
+        filt = instance._filter
+        filt.set_rows(list(ROWS))
+        instance.favorites_var.set(True)
+        instance.refresh_table.reset_mock()
+        filt.apply_chart_filter(favorites=False)
+        self.assertFalse(instance.favorites_var.get())
         instance.refresh_table.assert_called_once_with()
 
     def test_a_batched_change_refreshes_exactly_once(self):

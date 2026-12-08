@@ -365,6 +365,7 @@ class DistributionTests(unittest.TestCase):
             _StandInVar(""), _StandInVar("All packs"),
             _StandInVar("All types"),
             _StandInVar("All difficulties"), _StandInVar(False),
+            _StandInVar(False),
             _StandInEntry(), None, None, None, None)
         filter_.set_rows(rows)
         for label, count, token, _ in data.aggregate_difficulty_distribution(rows):

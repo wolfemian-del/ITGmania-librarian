@@ -5,11 +5,11 @@ LibraryFilter (proposal 0009 Step 5) is a state store with a
 controller's wiring. It holds the rows it filters — it is the single
 holder of the rows inside the UI, so the table and the Course Builder
 read them through here and there is no second copy to keep in step —
-and it holds the five filter variables (shared with the app, which
+and it holds the six filter variables (shared with the app, which
 builds the dropdowns that write them) and the search box. It decides
 which rows pass (filter_rows), and it tells its subscribers when
 something changed (the app's refresh_on_filter_change), so the table refreshes:
-a dropdown or scored pick refreshes at once, a search keystroke
+a dropdown, scored or favorites pick refreshes at once, a search keystroke
 refreshes after a short pause (the debounce), and a batch of changes
 refreshes once when the batch ends.
 
@@ -40,9 +40,9 @@ SEARCH_DEBOUNCE_MS = 200
 class LibraryFilter:
     """Decide which rows pass, and tell the table when something changed.
 
-    search_var, pack_var, type_var, diff_var, scored_var: the five filter
-        variables, shared objects; the app builds the dropdowns that write
-        them, the filter reads them.
+    search_var, pack_var, type_var, diff_var, scored_var,
+    favorites_var: the six filter variables, shared objects; the app
+        builds the dropdowns that write them, the filter reads them.
     search_entry: the search box widget, for focus, clear, and the cursor
         nudge after a chart-filter change.
     pack_filter, type_filter, diff_filter: the three dropdown widgets, so
@@ -55,17 +55,19 @@ class LibraryFilter:
     search_hint(), batch(), apply_chart_filter, focus_search, clear_search,
     and subscribe(callback) — the callback is invoked when something changed,
     so the table refreshes. The filter installs the variable traces
-    itself: a dropdown or scored pick refreshes at once, a search
+    itself: a dropdown, scored or favorites pick refreshes at once, a search
     keystroke refreshes after a short pause (the debounce).
     """
 
     def __init__(self, search_var, pack_var, type_var, diff_var, scored_var,
+                 favorites_var,
                  search_entry, pack_filter, type_filter, diff_filter, root):
         self.search_var = search_var
         self.pack_var = pack_var
         self.type_var = type_var
         self.diff_var = diff_var
         self.scored_var = scored_var
+        self.favorites_var = favorites_var
         self.search_entry = search_entry
         self.pack_filter = pack_filter
         self.type_filter = type_filter
@@ -81,10 +83,12 @@ class LibraryFilter:
         # from a filter edit (visibility only, rebuild none).
         self._rows_replaced = False
         self._search_refresh_after_id = None
-        # The variable traces: a dropdown or scored pick refreshes at
-        # once, a search keystroke refreshes after a short pause.
+        # The variable traces: a dropdown, scored or favorites pick
+        # refreshes at once, a search keystroke refreshes after a
+        # short pause.
         self.search_var.trace_add("write", lambda *_: self._schedule_search_refresh())
-        for var in (self.pack_var, self.type_var, self.diff_var, self.scored_var):
+        for var in (self.pack_var, self.type_var, self.diff_var,
+                    self.scored_var, self.favorites_var):
             var.trace_add("write", lambda *_: self._refresh_unless_batching())
 
     def set_rows(self, rows):
@@ -175,7 +179,10 @@ class LibraryFilter:
             raise first_failure
 
     def filter_rows(self, ignore_metric=None):
-        """Return the rows that pass the pack, type, difficulty, scored and search filters.
+        """Return the rows that pass every filter.
+
+        The pack, type, difficulty, scored, favorites and search
+        criteria all apply.
 
         ignore_metric ("Meter", "Difficulty" or "BPM") leaves out that chart's own filter, both the
         search directive and, for Difficulty, the dropdown. The distribution chart uses this to keep
@@ -205,6 +212,8 @@ class LibraryFilter:
                 if row_diff != diff_key:
                     continue
             if self.scored_var.get() and not row["Grade"]:
+                continue
+            if self.favorites_var.get() and not row.get("Favorite"):
                 continue
             if criteria and not match_chart_query(row, criteria):
                 continue
@@ -239,22 +248,28 @@ class LibraryFilter:
             self._search_refresh_after_id = None
         self._notify()
 
-    def apply_chart_filter(self, difficulty=None, query=None):
+    def apply_chart_filter(self, difficulty=None, query=None,
+                           favorites=None):
         """Apply a distribution chart's filter change as one batched update (proposal 0005).
 
         The distribution panel computes the new values and calls this; a value left
         as None is not written, so the writes are exactly the ones the chart action
-        calls for. Applying a change ends with the search cursor at the end of the
-        box, as a chart click or Clear always has; a call with nothing to change
-        neither refreshes nor nudges.
+        calls for. The favorites flag rides along for the panel's Clear
+        button, which names Favorites only in its banner (Proposal
+        0030) and so clears it with the chart filters. Applying a
+        change ends with the search cursor at the end of the box, as
+        a chart click or Clear always has; a call with nothing to
+        change neither refreshes nor nudges.
         """
-        if difficulty is None and query is None:
+        if difficulty is None and query is None and favorites is None:
             return
         with self.batch():
             if difficulty is not None:
                 self.diff_var.set(difficulty)
             if query is not None:
                 self.search_var.set(query)
+            if favorites is not None:
+                self.favorites_var.set(favorites)
         self.search_entry.icursor("end")
 
     def focus_search(self):

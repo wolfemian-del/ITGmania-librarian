@@ -84,6 +84,7 @@ class ImportSurfaceTests(unittest.TestCase):
         self._assert_resolve((
             "_normalized_source_path",
             "any_scores_match",
+            "apply_favorite_flags",
             "cache_dir_candidates",
             "discover_profiles",
             "edit_fallback_index",

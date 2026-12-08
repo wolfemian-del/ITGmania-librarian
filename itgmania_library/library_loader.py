@@ -36,6 +36,7 @@ from itgmania_library.library_sources import (
     _init_pool_worker,
     _normalized_source_path,
     any_scores_match,
+    apply_favorite_flags,
     edit_fallback_index,
     invalid_paths_note,
     looks_like_song_tree,
@@ -173,8 +174,9 @@ class LibraryLoader:
         self._switch_in_flight = False  # a switch is running; Load refuses (proposal 0027)
         # The profile's sibling files (proposal 0027, D4): the favorite
         # songs and the playlist names, re-read on every load, restore
-        # and sync. They live here, never in the snapshotted rows, so
-        # the snapshot schema stays at 7.
+        # and sync. The favorite set is the source of truth; each
+        # row's Favorite value is its cache, re-derived at delivery
+        # (Proposal 0030, snapshot schema 8).
         self.favorite_songs: set = set()
         self.playlist_names: list = []
         self._snapshot_lock = threading.Lock()  # one scan at a time may check its generation and write the snapshot
@@ -1301,9 +1303,31 @@ class LibraryLoader:
         # save leaves the in-memory scores fresh but the snapshot stale.
         if refreshed_at:
             self.last_refreshed_at = refreshed_at
+        # The sibling read (proposal 0027, D4): an ordinary Sync
+        # re-reads the profile's favorites and playlists, so a favorite
+        # added in game shows up without a switch. It runs before
+        # on_library_changed, and the Favorite flags are re-derived
+        # from the fresh set (Proposal 0030). When the set differs —
+        # or any flag actually moved — the delivery passes
+        # changed_keys=None, so a favorite-only change rebuilds the
+        # affected tuples instead of leaving the Favorite column
+        # stale on the very Sync meant to show it. Reading it before
+        # the status message lets a favorite-only Sync say so instead
+        # of reporting only that the scores were already current.
+        if stats_file is None:
+            stats_var = getattr(self, "stats_var", None)
+            stats_file = stats_var.get() if stats_var is not None else None
+        favorites_changed = self._read_profile_siblings(stats_file)
+        flags_changed = apply_favorite_flags(
+            rows, getattr(self, "favorite_songs", set()))
+        favorites_updated = favorites_changed or bool(flags_changed)
         if changed:
             noun = "chart" if changed == 1 else "charts"
             message = f"Scores synced · {changed:,} {noun} updated"
+            if favorites_updated:
+                message += " · favorites updated"
+        elif favorites_updated:
+            message = "Favorites updated · scores are already up to date"
         else:
             message = "Scores are already up to date"
         if refreshed_at:
@@ -1311,18 +1335,8 @@ class LibraryLoader:
         self.status.set(message + ".")
         if cache_error:
             self.status.set(self.status.get() + f" Local snapshot not saved: {cache_error}")
-        # The sibling read (proposal 0027, D4): an ordinary Sync
-        # re-reads the profile's favorites and playlists, so a favorite
-        # added in game shows up without a switch. It runs before
-        # on_library_changed, and when the set differs the delivery
-        # passes changed_keys=None, so a favorite-only change rebuilds
-        # the affected tuples instead of leaving a future favorite
-        # column stale on the very Sync meant to show it.
-        if stats_file is None:
-            stats_var = getattr(self, "stats_var", None)
-            stats_file = stats_var.get() if stats_var is not None else None
-        favorites_changed = self._read_profile_siblings(stats_file)
-        effective_changed_keys = None if favorites_changed else changed_keys
+        effective_changed_keys = (
+            None if favorites_updated else changed_keys)
         # Full re-insert for v1 (issue #147): the merge is the fast part,
         # and a targeted cell patch would have to decide what to do about
         # the scored-only filter and the count label. Preserve the
@@ -1381,10 +1395,13 @@ class LibraryLoader:
             callback(stats_file)
         self.load_button.configure(state="normal")
         # The sibling read (proposal 0027, D4) runs before
-        # on_library_changed, so a future favorite column never draws
-        # the old set.
+        # on_library_changed, and the Favorite flags are re-derived
+        # from the new profile's set (Proposal 0030), so the column
+        # never draws the old profile's favorites.
         if stats_file is not None:
             self._read_profile_siblings(stats_file)
+            apply_favorite_flags(
+                rows, getattr(self, "favorite_songs", set()))
         if changed:
             noun = "chart" if changed == 1 else "charts"
             message = f"Scores synced · {changed:,} {noun} updated"
@@ -1519,11 +1536,12 @@ class LibraryLoader:
         Pack/SongFolder line per song; --- headers and blank lines
         skipped) into self.favorite_songs, and the Playlists folder
         listing into self.playlist_names (the filenames minus .txt).
-        The sets live in the loader, never in the snapshotted rows, so
-        the snapshot schema stays at 7. Returns True when the favorite
-        set differs from the previous one (so the sync delivery knows
-        to pass changed_keys=None). Never raises: a missing,
-        unreadable, or badly encoded file reads as empty, not an error.
+        The set is the source of truth for the rows' Favorite cache
+        (Proposal 0030); the caller re-derives the flags from it
+        before delivering rows. Returns True when the favorite set
+        differs from the previous one (so the sync delivery knows to
+        pass changed_keys=None). Never raises: a missing, unreadable,
+        or badly encoded file reads as empty, not an error.
         """
         if not stats_file or not isinstance(stats_file, (str, os.PathLike)):
             return False
@@ -1715,8 +1733,13 @@ class LibraryLoader:
         # The sibling read (proposal 0027, D4): snapshot restore and
         # full Load re-derive the favorite set and playlist names from
         # the loaded profile, before the table hears about the load.
+        # The Favorite flags are re-derived from that fresh set
+        # (Proposal 0030), so a snapshot's stored flag — only ever a
+        # placeholder — is overwritten before anything is drawn.
         if source_paths:
             self._read_profile_siblings(source_paths[1])
+            apply_favorite_flags(
+                rows, getattr(self, "favorite_songs", set()))
         # The app-side part (reset the dropdowns, tell the Course Builder,
         # set the table's rows) arrives through the callback, in the same
         # position the dropdown reset occupied, so the table still refreshes

@@ -1382,7 +1382,7 @@ class ScoresSyncTests(unittest.TestCase):
         instance.status = Mock()
         instance.on_library_changed = Mock()
         instance.set_sync_menu_state = Mock()
-        rows = [{"Title": "Song"}]
+        rows = [{"Title": "Song", "Course path": "A/1", "Favorite": ""}]
         key = ("A/1", "dance-single", "Hard", "")
         instance._scores_synced(
             rows, 1, {key}, refreshed_at="2026-02-02T10:00:00+00:00",
@@ -1427,7 +1427,8 @@ class ScoresSyncTests(unittest.TestCase):
             "Local snapshot not saved: Stats.xml changed during the sync", status)
         self.assertIn("Sync again for current scores", status)
         instance.on_library_changed.assert_called_once_with(
-            [{"Title": "Song"}], preserve_selection=True, changed_keys=None)
+            [{"Title": "Song", "Favorite": ""}],
+            preserve_selection=True, changed_keys=None)
 
     def test_scores_synced_handler_drops_stale_generation_but_rebuilds_the_table(self):
         instance = object.__new__(loader.LibraryLoader)
@@ -2019,11 +2020,12 @@ class LoaderFilterPersistenceTests(unittest.TestCase):
         instance.type_var = _ValueVar(type_)
         instance.diff_var = _ValueVar(difficulty)
         instance.scored_var = _ValueVar(False)
+        instance.favorites_var = _ValueVar(False)
         # The real filter, built from the app's variables the way _build
         # builds it; it installs the variable traces itself.
         instance._filter = app.LibraryFilter(
             instance.search_var, instance.pack_var, instance.type_var,
-            instance.diff_var, instance.scored_var,
+            instance.diff_var, instance.scored_var, instance.favorites_var,
             instance.search_entry, instance.pack_filter,
             instance.type_filter, instance.diff_filter, instance.root)
         instance._filter.subscribe(instance.refresh_table)
@@ -2180,13 +2182,14 @@ class LoadDeliversRowsTests(unittest.TestCase):
         instance.type_var = _ValueVar("All types")
         instance.diff_var = _ValueVar("All difficulties")
         instance.scored_var = _ValueVar(False)
+        instance.favorites_var = _ValueVar(False)
         instance.search_entry = Mock()
         instance.pack_filter = Mock()
         instance.type_filter = Mock()
         instance.diff_filter = Mock()
         instance._filter = app.LibraryFilter(
             instance.search_var, instance.pack_var, instance.type_var,
-            instance.diff_var, instance.scored_var,
+            instance.diff_var, instance.scored_var, instance.favorites_var,
             instance.search_entry, instance.pack_filter,
             instance.type_filter, instance.diff_filter, instance.root)
         instance.distribution_panel = Mock()
@@ -2280,11 +2283,12 @@ class LoadBatchesFilterChangesTests(unittest.TestCase):
         instance.diff_var = Mock()
         instance.search_var = Mock()
         instance.scored_var = Mock()
+        instance.favorites_var = Mock(get=Mock(return_value=False))
         instance.search_entry = Mock()
         instance.root = Mock()
         instance._filter = app.LibraryFilter(
             instance.search_var, instance.pack_var, instance.type_var,
-            instance.diff_var, instance.scored_var,
+            instance.diff_var, instance.scored_var, instance.favorites_var,
             instance.search_entry, instance.pack_filter,
             instance.type_filter, instance.diff_filter, instance.root)
         instance._filter.subscribe(instance.refresh_table)
@@ -3829,8 +3833,8 @@ class LoadDuringSwitchTests(_SwitchFixture, unittest.TestCase):
 
 
 class SiblingReadTests(_SwitchFixture, unittest.TestCase):
-    """The sibling re-read (proposal 0027, D4): favorites.txt and the
-    Playlists listing, in memory only — the schema stays 7."""
+    """The sibling re-read (proposal 0027, D4) and the Favorite flag
+    re-derivation at delivery (Proposal 0030, schema 8)."""
 
     def test_favorites_file_yields_exactly_the_song_set(self):
         rows = self._rows_for(self.stats_a)
@@ -3863,52 +3867,66 @@ class SiblingReadTests(_SwitchFixture, unittest.TestCase):
 
     def test_read_runs_on_restore_load_and_sync_and_is_available_before_the_callback(self):
         rows = self._rows_for(self.stats_a)
-        # Restore: the snapshot is read at startup, and the set is there
-        # before on_library_changed runs.
+        # Restore: the snapshot is read at startup, and the set — and
+        # the re-derived Favorite flag, overwriting the snapshot's
+        # stale blank — is there before on_library_changed runs. This
+        # is the staleness test Proposal 0030 rests on.
+        rows[0]["Favorite"] = ""
         instance = self._make_loader(rows)
         instance.snapshot_store.write(
             self.cache_dir, self.stats_a, rows, 1, 0, 0, False, 0)
         seen = []
         instance.on_library_changed = Mock(side_effect=lambda *a, **k: seen.append(
             (set(instance.favorite_songs), list(instance.playlist_names),
-             k.get("changed_keys"))))
+             instance.rows[0]["Favorite"], k.get("changed_keys"))))
         instance.load_cached_data()
         self.assertEqual(seen, [({"Pack/Song", "Pack/Other"},
-                                 ["Stamina", "Warmup"], None)])
+                                 ["Stamina", "Warmup"], "★", None)])
         # Full Load: the same, with the profile changed through Data paths.
         instance2 = self._make_loader(rows)
         instance2.stats_var.set(str(self.stats_b))
         seen2 = []
         instance2.on_library_changed = Mock(side_effect=lambda *a, **k: seen2.append(
             (set(instance2.favorite_songs), list(instance2.playlist_names),
-             k.get("changed_keys"))))
+             instance2.rows[0]["Favorite"], k.get("changed_keys"))))
         calls = []
         args, kwargs = self._run_load(instance2, self.stats_b, calls)
         instance2._loaded(*args, **kwargs)
-        self.assertEqual(seen2, [({"Pack/Song"}, ["Cool down"], None)])
+        self.assertEqual(seen2, [({"Pack/Song"}, ["Cool down"], "★", None)])
         # Ordinary Sync: the set is re-read before the callback too.
         instance3 = self._make_loader(rows)
         instance3._read_profile_siblings(str(self.stats_a))
         seen3 = []
         instance3.on_library_changed = Mock(side_effect=lambda *a, **k: seen3.append(
             (set(instance3.favorite_songs), list(instance3.playlist_names),
-             k.get("changed_keys"))))
+             instance3.rows[0]["Favorite"], k.get("changed_keys"))))
         self._run_sync(instance3)
         self._deliver(instance3)
         self.assertEqual(len(seen3), 1)
         self.assertEqual(seen3[0][0], {"Pack/Song", "Pack/Other"})
         self.assertEqual(seen3[0][1], ["Stamina", "Warmup"])
+        self.assertEqual(seen3[0][2], "★")
 
     def test_switch_delivery_re_reads_the_siblings(self):
         rows = self._rows_for(self.stats_a)
+        rows[0]["Favorite"] = "★"
+        # Bob does not favorite this song: the flag follows the profile.
+        (self.profile_b / "favorites.txt").write_text(
+            "Pack/Other\n", encoding="utf-8")
         instance = self._make_loader(rows)
         instance._read_profile_siblings(str(self.stats_a))
         self.assertEqual(instance.favorite_songs, {"Pack/Song", "Pack/Other"})
         self.assertEqual(instance.playlist_names, ["Stamina", "Warmup"])
+        seen = []
+        instance.on_library_changed = Mock(side_effect=lambda delivered, **_:
+                                           seen.append(delivered[0]["Favorite"]))
         self._run_switch(instance)
         self._deliver(instance)
-        self.assertEqual(instance.favorite_songs, {"Pack/Song"})
+        # The redraw callback must already see Bob's flags, not Alice's.
+        self.assertEqual(seen, [""])
+        self.assertEqual(instance.favorite_songs, {"Pack/Other"})
         self.assertEqual(instance.playlist_names, ["Cool down"])
+        self.assertEqual(instance.rows[0]["Favorite"], "")
 
     def test_favorite_only_change_on_sync_passes_changed_keys_none(self):
         rows = self._rows_for(self.stats_a)
@@ -3924,12 +3942,28 @@ class SiblingReadTests(_SwitchFixture, unittest.TestCase):
             instance.on_library_changed.call_args.kwargs["changed_keys"])
         self.assertEqual(instance.favorite_songs,
                          {"Pack/Song", "Pack/Other", "Pack/Third"})
+        self.assertEqual(instance.rows[0]["Favorite"], "★")
+        self.assertTrue(instance.status.get().startswith(
+            "Favorites updated · scores are already up to date"))
         # Control: with no favorite change, the merge's empty set passes through.
         instance.on_library_changed.reset_mock()
         self._run_sync(instance)
         self._deliver(instance)
         self.assertEqual(
             instance.on_library_changed.call_args.kwargs["changed_keys"], set())
+        self.assertTrue(instance.status.get().startswith(
+            "Scores are already up to date"))
+        # Removing the favorite in game clears the flag on the next Sync.
+        (self.profile_a / "favorites.txt").write_text(
+            "Pack/Other\n", encoding="utf-8")
+        instance.on_library_changed.reset_mock()
+        self._run_sync(instance)
+        self._deliver(instance)
+        self.assertIsNone(
+            instance.on_library_changed.call_args.kwargs["changed_keys"])
+        self.assertEqual(instance.rows[0]["Favorite"], "")
+        self.assertTrue(instance.status.get().startswith(
+            "Favorites updated · scores are already up to date"))
 
     def test_unreadable_favorites_reads_as_empty_and_the_load_still_shows(self):
         (self.profile_a / "favorites.txt").write_bytes(b"\xff\xfe bad bytes")
@@ -3942,9 +3976,14 @@ class SiblingReadTests(_SwitchFixture, unittest.TestCase):
         instance._loaded(*args, **kwargs)
         self.assertEqual(seen, [set()])
         self.assertEqual(len(instance.rows), 1)
+        self.assertEqual(instance.rows[0]["Favorite"], "")
 
-    def test_snapshot_schema_is_still_7_and_rows_carry_no_favorite_key(self):
-        self.assertEqual(stores.LIBRARY_CACHE_SCHEMA_VERSION, 7)
+    def test_snapshot_schema_is_8_and_rows_carry_the_favorite_key(self):
+        # Proposal 0030: the stored flag bumps the schema 7 -> 8, so a
+        # schema-7 snapshot is discarded once and rebuilt. The saved
+        # value is only a placeholder — restore re-derives it — but
+        # the key must be present for snapshot validation.
+        self.assertEqual(stores.LIBRARY_CACHE_SCHEMA_VERSION, 8)
         rows = self._rows_for(self.stats_a)
         instance = self._make_loader(rows)
         self._run_switch(instance)
@@ -3955,9 +3994,7 @@ class SiblingReadTests(_SwitchFixture, unittest.TestCase):
         saved = snapshot.read(self.cache_dir, self.stats_b)
         self.assertTrue(saved.loaded)
         for row in saved.rows:
-            self.assertFalse(
-                [key for key in row if "favorite" in key.lower()],
-                f"a favorite key leaked into the snapshotted rows: {row!r}")
+            self.assertIn(row["Favorite"], ("★", ""))
 
 
 class SwitchRollbackTests(_SwitchFixture, unittest.TestCase):

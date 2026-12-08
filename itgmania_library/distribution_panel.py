@@ -2,7 +2,7 @@
 
 The component owns the panel end to end — its widgets, the chart, the
 click and Clear handlers, and the visibility funnel. Everything it
-needs from the main window arrives through its constructor: the four
+needs from the main window arrives through its constructor: the five
 shared Tk variables (the app creates them from saved settings and
 keeps saving them), a way to pull rows when the chart's own metric is
 the active filter, a callback that applies a chart filter change as
@@ -73,12 +73,14 @@ class DistributionPanel:
     button_factory:           makes a themed button (LibraryApp._button)
     search_var:               the search box's variable (shared with the app)
     diff_var:                 the difficulty dropdown's variable (shared with the app)
+    favorites_var:            the Favorites only variable (shared with the app)
     show_distribution_panel:  the View menu's show/hide variable (shared with the app)
     distribution_metric:      the Meter/Difficulty/BPM selector variable (shared with the app)
     filter_rows:              the app's row filter; called with ignore_metric=<metric>
                               when the chart's own metric is the active filter
-    apply_chart_filter:       applies a (difficulty, query) change as one batched
-                              update; a value of None is not written
+    apply_chart_filter:       applies a (difficulty, query, favorites)
+                              change as one batched update; a value of
+                              None is not written
     save_settings:            the app's settings save (visibility and metric persist)
     """
 
@@ -86,11 +88,13 @@ class DistributionPanel:
     # have no window to measure, so they read canonical units as-is.
     _dpi_scale = 1.0
 
-    def __init__(self, button_factory, search_var, diff_var, show_distribution_panel,
-                 distribution_metric, filter_rows, apply_chart_filter, save_settings, dpi_scale=1.0):
+    def __init__(self, button_factory, search_var, diff_var, favorites_var,
+                 show_distribution_panel, distribution_metric, filter_rows,
+                 apply_chart_filter, save_settings, dpi_scale=1.0):
         self._button = button_factory
         self.search_var = search_var
         self.diff_var = diff_var
+        self.favorites_var = favorites_var
         self.show_distribution_panel = show_distribution_panel
         self.distribution_metric = distribution_metric
         self._filter_rows = filter_rows
@@ -235,12 +239,19 @@ class DistributionPanel:
         self.show_rows(self._last_visible_rows)
 
     def clear_chart_filter(self):
-        """Remove every filter the distribution charts can set (difficulty, meter and BPM)."""
+        """Remove every filter the banner names.
+
+        The chart filters (difficulty, meter and BPM) and Favorites
+        only (Proposal 0030): the banner names all of them, so Clear
+        clears all of them, as one batched update.
+        """
         decision = chart_clear_decision(self.diff_var.get(), self.search_var.get())
-        if decision is None:
+        favorites = False if self.favorites_var.get() else None
+        if decision is None and favorites is None:
             return
-        new_difficulty, new_query = decision
-        self._apply_chart_filter(difficulty=new_difficulty, query=new_query)
+        new_difficulty, new_query = decision if decision else (None, None)
+        self._apply_chart_filter(difficulty=new_difficulty,
+                                 query=new_query, favorites=favorites)
 
     def _on_chart_click(self, event):
         # xdata and ydata are None when the click is outside the plot area (for example on a row label).
@@ -274,8 +285,12 @@ class DistributionPanel:
         metric = self.distribution_metric.get()
         chart_rows = self._distribution_rows(metric)
 
-        # Update active filter banner (every chart filter narrowing the table, not just this chart's)
+        # Update active filter banner (every filter narrowing the
+        # chart that the banner names: the chart filters, not just
+        # this chart's, and Favorites only — Proposal 0030).
         active_filters = get_active_chart_filters(self.diff_var.get(), self.search_var.get())
+        if self.favorites_var.get():
+            active_filters = [*active_filters, ("Favorites", "only")]
         if active_filters:
             banner = " · ".join(f"{name} {value}" for name, value in active_filters)
             self.dist_banner_label.configure(text=f"Filtered by: {banner}")
