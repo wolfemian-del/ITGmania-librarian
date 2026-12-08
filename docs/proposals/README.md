@@ -37,5 +37,5 @@ line in each file's header is the record; this index summarizes it.
 | [0024](0024-clear-column-sort.md) | Clear the column sort back to unsorted | Accepted 2026-11-28 | PRs #291, #295, #311 (merged 2026-11-29/30) |
 | [0025](0025-pack-series-view.md) | Pack and series view | Accepted 2026-11-28 | PRs #296, #298, #299, #320, #321, #322, #329, #333, #336, #338, #341, #342 (merged 2026-11-29–2026-12-04) |
 | [0026](0026-static-ini-root.md) | Read Static.ini only from a known install root | Accepted 2026-12-01 | PR #318 (merged 2026-12-01) |
-| [0027](0027-profile-switching.md) | Profile switching: a selector and a scores-only reload | Accepted 2026-12-05 | – |
-| [0028](0028-song-page-navigation.md) | Song page Previous/Next: the `on_navigate` callback contract | Accepted 2026-12-07 | PR #360 (open) |
+| [0027](0027-profile-switching.md) | Profile switching: a selector and a scores-only reload | Accepted 2026-12-05 | PRs #357 and #358 (merged 2026-12-06) |
+| [0028](0028-song-page-navigation.md) | Song page Previous/Next: the `on_navigate` callback contract | Accepted 2026-12-07 | PR #362 (merged 2026-12-07; implementation PR #360) |
