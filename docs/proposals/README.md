@@ -40,3 +40,4 @@ line in each file's header is the record; this index summarizes it.
 | [0027](0027-profile-switching.md) | Profile switching: a selector and a scores-only reload | Accepted 2026-12-05 | PRs #357 and #358 (merged 2026-12-06) |
 | [0028](0028-song-page-navigation.md) | Song page Previous/Next: the `on_navigate` callback contract | Accepted 2026-12-07 | PR #362 (merged 2026-12-07; implementation PR #360) |
 | [0029](0029-banner-header.md) | Tree-view banner header: a fixed-height header instead of the variable side strip | Accepted 2026-12-07 | PR #365 (merged 2026-12-07) |
+| [0030](0030-favorites-column.md) | Favorites in the table: a stored Favorite column and a Favorites-only filter | Accepted 2026-12-08 | PR #368 |
