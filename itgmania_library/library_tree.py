@@ -530,6 +530,24 @@ class LibraryTree:
         self._set_final_count(pack_data)
         self._show_rows(rows)
 
+    def ensure_row_focused(self):
+        """Focus the first row when no tree row has item focus.
+
+        Entering tree mode otherwise leaves keyboard focus on the
+        Treeview with no focused row, so Enter and the arrow keys
+        have nothing to act on (issue #352). An existing focused row
+        is left alone, as is an empty tree. Selection is not changed;
+        the banner header follows the newly focused row.
+        """
+        if self.tree.focus():
+            return
+        children = self.tree.get_children()
+        if not children:
+            return
+        self.tree.focus(children[0])
+        self.tree.see(children[0])
+        self._on_select()
+
     def _set_final_count(self, pack_data):
         """The footer label's settled text, once a refresh has landed.
 

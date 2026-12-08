@@ -1385,9 +1385,17 @@ class LibraryApp:
         root.after_idle(self._move_focus_to_active_view)
 
     def _move_focus_to_active_view(self):
-        """Move keyboard focus to the active view's Treeview, at once."""
-        widget = self._tree.tree if self._tree_view_active() \
-            else self._table.tree
+        """Move keyboard focus to the active view's Treeview, at once.
+
+        In tree mode, also give the first row item focus when none
+        has it, so Enter acts on the shown tree instead of doing
+        nothing (issue #352).
+        """
+        if self._tree_view_active():
+            self._tree.ensure_row_focused()
+            widget = self._tree.tree
+        else:
+            widget = self._table.tree
         widget.focus_set()
 
     def _switch_view(self):
