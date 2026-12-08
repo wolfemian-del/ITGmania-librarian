@@ -983,9 +983,10 @@ class LibraryApp:
 
         Returns "" when the settings saved (or there was nothing to
         save), or the error text when the write failed — the switch
-        delivery appends a failure to its final message, since the
-        status set here would otherwise be overwritten by it. Other
-        callers read the failure from the status line, as before.
+        and Load deliveries append a failure to their final message,
+        since the status set here would otherwise be overwritten by
+        it. Other callers read the failure from the status line, as
+        before.
         """
         if self._table is None:
             return ""
