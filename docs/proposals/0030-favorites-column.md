@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | Draft — for review |
+| **Status** | Accepted — approved by the owner on 2026-12-08, with the review resolutions below |
 | **Author** | Muse (Muse Spark 1.3) |
 | **Date** | 2026-12-08 |
 | **Base** | main `7d95316` (PR #366 merged — the Proposal 0029 banner header) |
@@ -11,6 +11,16 @@
 ---
 
 The game already knows your favorites — Simply Love keeps them in `favorites.txt` in your profile folder — and since Proposal 0027 the Librarian reads that file into memory on every load, sync, and profile switch, but shows nothing about it. This proposal is the visible half of issue #258: a Favorite column in the table (a ★ on every chart of a favorited song) and a "Favorites only" checkbox beside "Scored only" that filters the table — and the tree, for free — to favorites. The one real decision is where the flag lives: the roadmap already promises favorites a column, and a column that sorts, exports, and validates like every other column has to store its value in the row, which means a snapshot schema bump and revisiting Proposal 0027's "the seam #258 needs is the set, not the schema." This proposal argues that price is worth paying, and says why the cheaper alternatives cost more than they look.
+
+## Review resolutions (2026-12-08)
+
+Grok reviewed the draft (Approve, no blocking findings); Greptile reviewed it at 5/5 with no notes. The owner accepted the proposal on 2026-12-08, settling the open questions as recommended.
+
+- **Q1 — stored value: ★/blank, confirmed.** The grade stars already prove the glyph in this UI; it is scannable at column width and exports as itself.
+- **Q2 — position and group: Score group after "Best %", visible by default, confirmed.** The flag is profile-derived like its Score-group neighbours, and existing saved layouts get placement handling beside "Best %".
+- **Q3 — matching: casefolded, confirmed.** Consistency with every other join in the app outweighs mirroring the theme's exact, case-sensitive match.
+- **Q4 — schema bump and the 0027 reversal: confirmed.** Re-derivation at every delivery is a sufficient answer to Proposal 0027's staleness concern; the set remains the source of truth and the stored row value is its cache, refreshed before anything is drawn. Snapshot schema 7 → 8.
+- Grok's two optional nits required no text change: the §4 key count is design-section arithmetic, and the distribution panel's "Filtered by" banner naming Favorites is already in the §6 test plan.
 
 ## 1. Background and Goal
 
@@ -75,13 +85,13 @@ No component boundary or constructor contract changes. The one-sentence descript
 - **Mutation checks:** dropping the restore re-derivation fails the staleness test; dropping the placement handling fails the layout test; exact matching instead of casefold fails the case test; a predicate that reads the set instead of the row fails nothing — so the test that pins the design is the CSV export carrying ★, which only the stored value satisfies.
 - **Full suite expectation:** green under Xvfb, as today. The live check is the owner's, on Windows: the column shows ★ on real favorites, the checkbox filters, and a favorite added in game appears after a Sync. No other smoke is needed; the surfaces are the table, one checkbox, and the filter store, all covered above.
 
-## 7. Open Questions for Reviewers
+## 7. Open Questions — Resolved
 
-- **Q1.** The stored value: "★"/blank, or "Yes"/blank? The recommendation is ★ — the grade stars already prove the glyph in this UI, it is scannable at column width, and it exports as itself. "Yes" is plainer in a CSV and wider in the table.
-- **Q2.** Position and group: Score group after "Best %", visible by default. The alternative is Song & chart (favorites are song-level, not score-level) or opt-in like the machine columns. The recommendation is Score/visible: the feature's point is seeing favorites, and the flag is profile-derived like its neighbours.
-- **Q3.** Casefolded matching, diverging from the theme's exact match? The recommendation is casefold, for consistency with every other join (§3). Exact matching mirrors the game and is a one-line difference if the owner prefers it.
-- **Q4.** The schema bump and the 0027 reversal: is re-derivation at every delivery a sufficient answer to 0027's staleness concern, or does storing the flag need a stronger guarantee? The recommendation is that it is sufficient, because restore re-reads the siblings before delivery and the stored value is overwritten before any tuple is drawn (§3).
+- **Q1.** The stored value — **★/blank, confirmed** on acceptance (Grok's recommendation).
+- **Q2.** Position and group — **Score group after "Best %", visible by default, confirmed** on acceptance (Grok's recommendation).
+- **Q3.** Matching — **casefolded, confirmed** on acceptance, diverging from the theme's exact match for consistency with every other join (§3).
+- **Q4.** The schema bump and the 0027 reversal — **confirmed** on acceptance: re-derivation at every delivery is sufficient, because restore re-reads the siblings before delivery and the stored value is overwritten before any tuple is drawn (§3).
 
 ---
 
-*Written by Muse (Muse Spark 1.3). The representation and process calls are the owner's (2026-12-08: a column, proposal first); the filter-control recommendation is the author's, for the owner to settle in review.*
+*Written by Muse (Muse Spark 1.3). The representation and process calls are the owner's (2026-12-08: a column, proposal first); the proposal was accepted by the owner on 2026-12-08 after Grok's Approve and Greptile's 5/5.*
