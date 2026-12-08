@@ -954,13 +954,18 @@ class DisplayRowsTests(unittest.TestCase):
         tree.assert_not_called()
 
     def test_sorting_by_favorite_puts_favorites_first(self):
+        # Blank Favorite values use the table's blanks-last rule, so
+        # favorites stay first in both sort directions.
         rows = self._rows()
         for row in rows:
             row["Favorite"] = "★" if row["Title"] == "Song B" else ""
-        table, _tree = make_table(rows=rows,
-                                  sort_keys=[("Favorite", False)])
-        self.assertEqual([row["Title"] for row in table.display_rows()],
-                         ["Song B", "Song A", "Song C"])
+        for descending in (False, True):
+            table, _tree = make_table(
+                rows=rows, sort_keys=[("Favorite", descending)])
+            self.assertEqual(
+                [row["Title"] for row in table.display_rows()],
+                ["Song B", "Song A", "Song C"])
+        self.assertEqual(table_module._default_column_width("Favorite"), 76)
 
     def test_display_rows_matches_what_refresh_table_renders(self):
         show_rows = Mock()

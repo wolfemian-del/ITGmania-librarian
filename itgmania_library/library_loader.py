@@ -1303,16 +1303,6 @@ class LibraryLoader:
         # save leaves the in-memory scores fresh but the snapshot stale.
         if refreshed_at:
             self.last_refreshed_at = refreshed_at
-        if changed:
-            noun = "chart" if changed == 1 else "charts"
-            message = f"Scores synced · {changed:,} {noun} updated"
-        else:
-            message = "Scores are already up to date"
-        if refreshed_at:
-            message += f" · last refreshed {format_refresh_time(refreshed_at)}"
-        self.status.set(message + ".")
-        if cache_error:
-            self.status.set(self.status.get() + f" Local snapshot not saved: {cache_error}")
         # The sibling read (proposal 0027, D4): an ordinary Sync
         # re-reads the profile's favorites and playlists, so a favorite
         # added in game shows up without a switch. It runs before
@@ -1321,15 +1311,32 @@ class LibraryLoader:
         # or any flag actually moved — the delivery passes
         # changed_keys=None, so a favorite-only change rebuilds the
         # affected tuples instead of leaving the Favorite column
-        # stale on the very Sync meant to show it.
+        # stale on the very Sync meant to show it. Reading it before
+        # the status message lets a favorite-only Sync say so instead
+        # of reporting only that the scores were already current.
         if stats_file is None:
             stats_var = getattr(self, "stats_var", None)
             stats_file = stats_var.get() if stats_var is not None else None
         favorites_changed = self._read_profile_siblings(stats_file)
         flags_changed = apply_favorite_flags(
             rows, getattr(self, "favorite_songs", set()))
+        favorites_updated = favorites_changed or bool(flags_changed)
+        if changed:
+            noun = "chart" if changed == 1 else "charts"
+            message = f"Scores synced · {changed:,} {noun} updated"
+            if favorites_updated:
+                message += " · favorites updated"
+        elif favorites_updated:
+            message = "Favorites updated · scores are already up to date"
+        else:
+            message = "Scores are already up to date"
+        if refreshed_at:
+            message += f" · last refreshed {format_refresh_time(refreshed_at)}"
+        self.status.set(message + ".")
+        if cache_error:
+            self.status.set(self.status.get() + f" Local snapshot not saved: {cache_error}")
         effective_changed_keys = (
-            None if favorites_changed or flags_changed else changed_keys)
+            None if favorites_updated else changed_keys)
         # Full re-insert for v1 (issue #147): the merge is the fast part,
         # and a targeted cell patch would have to decide what to do about
         # the scored-only filter and the count label. Preserve the

@@ -237,6 +237,13 @@ class FilterWiringGuardTests(unittest.TestCase):
         instance.pack_var.set("Pack1")
         instance.refresh_table.assert_called_once_with()
 
+    def test_a_favorites_pick_refreshes_at_once(self):
+        instance = self.make_app_and_filter()
+        instance._filter.set_rows(list(ROWS))
+        instance.refresh_table.reset_mock()
+        instance.favorites_var.set(True)
+        instance.refresh_table.assert_called_once_with()
+
     def test_a_search_keystroke_schedules_the_debounce_on_the_filter(self):
         instance = self.make_app_and_filter()
         filt = instance._filter

@@ -1267,6 +1267,27 @@ class LiveFilterWiringTests(unittest.TestCase):
                 self.assertIs(
                     application.distribution_panel._filter_rows.__self__,
                     application._filter)
+                # The shell control itself exists, starts off, and is
+                # bound to the app's session-only variable.
+                self.assertFalse(application.favorites_var.get())
+
+                def widgets(parent):
+                    for child in parent.winfo_children():
+                        yield child
+                        yield from widgets(child)
+
+                favorites_checks = [
+                    widget for widget in widgets(root)
+                    if widget.winfo_class() == "Checkbutton"
+                    and widget.cget("text") == "Favorites only"]
+                self.assertEqual(len(favorites_checks), 1)
+                self.assertEqual(str(favorites_checks[0].cget("variable")),
+                                 str(application.favorites_var))
+                application.favorites_var.set(True)
+                self.assertEqual(application._save_settings(), "")
+                saved = json.loads(settings_path.read_text(encoding="utf-8"))
+                self.assertNotIn("filter_favorites", saved)
+                self.assertNotIn("favorites_only", saved)
         finally:
             root.destroy()
 

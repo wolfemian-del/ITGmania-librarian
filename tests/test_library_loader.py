@@ -3917,8 +3917,13 @@ class SiblingReadTests(_SwitchFixture, unittest.TestCase):
         instance._read_profile_siblings(str(self.stats_a))
         self.assertEqual(instance.favorite_songs, {"Pack/Song", "Pack/Other"})
         self.assertEqual(instance.playlist_names, ["Stamina", "Warmup"])
+        seen = []
+        instance.on_library_changed = Mock(side_effect=lambda delivered, **_:
+                                           seen.append(delivered[0]["Favorite"]))
         self._run_switch(instance)
         self._deliver(instance)
+        # The redraw callback must already see Bob's flags, not Alice's.
+        self.assertEqual(seen, [""])
         self.assertEqual(instance.favorite_songs, {"Pack/Other"})
         self.assertEqual(instance.playlist_names, ["Cool down"])
         self.assertEqual(instance.rows[0]["Favorite"], "")
@@ -3938,12 +3943,16 @@ class SiblingReadTests(_SwitchFixture, unittest.TestCase):
         self.assertEqual(instance.favorite_songs,
                          {"Pack/Song", "Pack/Other", "Pack/Third"})
         self.assertEqual(instance.rows[0]["Favorite"], "★")
+        self.assertTrue(instance.status.get().startswith(
+            "Favorites updated · scores are already up to date"))
         # Control: with no favorite change, the merge's empty set passes through.
         instance.on_library_changed.reset_mock()
         self._run_sync(instance)
         self._deliver(instance)
         self.assertEqual(
             instance.on_library_changed.call_args.kwargs["changed_keys"], set())
+        self.assertTrue(instance.status.get().startswith(
+            "Scores are already up to date"))
         # Removing the favorite in game clears the flag on the next Sync.
         (self.profile_a / "favorites.txt").write_text(
             "Pack/Other\n", encoding="utf-8")
@@ -3953,6 +3962,8 @@ class SiblingReadTests(_SwitchFixture, unittest.TestCase):
         self.assertIsNone(
             instance.on_library_changed.call_args.kwargs["changed_keys"])
         self.assertEqual(instance.rows[0]["Favorite"], "")
+        self.assertTrue(instance.status.get().startswith(
+            "Favorites updated · scores are already up to date"))
 
     def test_unreadable_favorites_reads_as_empty_and_the_load_still_shows(self):
         (self.profile_a / "favorites.txt").write_bytes(b"\xff\xfe bad bytes")
