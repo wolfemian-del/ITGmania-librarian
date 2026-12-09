@@ -773,9 +773,13 @@ class LibraryApp:
         footer.pack(fill="x")
         tk.Label(footer, textvariable=self.count_label, fg=theme.TEXT_MUTED, bg=theme.BG_WINDOW,
                  font=theme.FONT_BODY).pack(side="left")
-        tk.Label(footer, text="Click to sort · Shift-click adds sort keys · Drag headings to reorder · Drag dividers to resize",
-                 fg=theme.TEXT_FOOTER, bg=theme.BG_WINDOW, font=theme.FONT_BODY).pack(side="right")
+        self._footer_hint = tk.Label(
+            footer, text=self._footer_hint_text(),
+            fg=theme.TEXT_FOOTER, bg=theme.BG_WINDOW,
+            font=theme.FONT_BODY)
+        self._footer_hint.pack(side="right")
         self._build_menubar()
+        self._apply_view_controls()
 
     def _close_app(self):
         """The app's single exit path (issue #87): File → Exit and the main
@@ -894,7 +898,10 @@ class LibraryApp:
         columns_menu.add_command(label="Reset column layout",
                                  command=self._table.reset_column_layout)
         view_menu.add_cascade(label="Columns", menu=columns_menu)
+        self._columns_menu_index = view_menu.index("end")
         view_menu.add_command(label="Clear sort", command=self._table.clear_sort)
+        self._clear_sort_menu_index = view_menu.index("end")
+        self._view_menu = view_menu
         view_menu.add_separator()
         view_menu.add_checkbutton(
             label="Show distribution panel",
@@ -1351,20 +1358,39 @@ class LibraryApp:
         if tree is not None and self._tree_view_active():
             tree.refresh_tree()
 
+    def _footer_hint_text(self):
+        """The footer's right-hand hint for the active view (#351)."""
+        if self._tree_view_active():
+            return ("Expand a series or pack · "
+                    "Double-click a song to open it")
+        return ("Click to sort · Shift-click adds sort keys · "
+                "Drag headings to reorder · Drag dividers to resize")
+
     def _apply_view_controls(self):
         """Set the view-dependent controls from the active view.
 
-        Build course is disabled in tree mode (a selected song does
-        not import to it) and enabled in flat mode. The switch calls
-        this, and so does the startup branch in _build — the view
-        choice is remembered, so an app that starts in tree mode
-        must grey the button out without waiting for a switch
-        (Claude's finding 1 on #298).
+        Build course, View → Columns and Clear sort are disabled in
+        tree mode — a selected song does not import to the course
+        builder, and the tree's columns and order are its own — and
+        enabled in flat mode; the footer hint follows the view too
+        (issue #351). The switch calls this, and so does _build
+        after the footer and menubar exist — the view choice is
+        remembered, so an app that starts in tree mode must grey
+        the controls out without waiting for a switch (Claude's
+        finding 1 on #298).
         """
-        if self._course_button is None:
-            return
-        self._course_button.configure(
-            state="disabled" if self._tree_view_active() else "normal")
+        state = "disabled" if self._tree_view_active() else "normal"
+        if getattr(self, "_course_button", None) is not None:
+            self._course_button.configure(state=state)
+        view_menu = getattr(self, "_view_menu", None)
+        if view_menu is not None:
+            view_menu.entryconfigure(
+                self._columns_menu_index, state=state)
+            view_menu.entryconfigure(
+                self._clear_sort_menu_index, state=state)
+        footer_hint = getattr(self, "_footer_hint", None)
+        if footer_hint is not None:
+            footer_hint.configure(text=self._footer_hint_text())
 
     def _focus_active_view(self):
         """Move keyboard focus to the active view's Treeview.

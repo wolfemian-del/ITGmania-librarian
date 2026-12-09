@@ -2112,6 +2112,44 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
         finally:
             root.destroy()
 
+    def test_tree_mode_disables_table_controls_and_rewrites_footer(self):
+        # Issue #351: Columns and Clear sort do nothing in tree
+        # mode, and the footer hint described sorting there.
+        if app.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError:
+            self.skipTest("No display available for Tk")
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                application = self._make_app(root, directory)
+                root.update()
+                menu = application._view_menu
+                columns = application._columns_menu_index
+                clear = application._clear_sort_menu_index
+                self.assertEqual(menu.entrycget(columns, "state"), "normal")
+                self.assertEqual(menu.entrycget(clear, "state"), "normal")
+                self.assertIn("Click to sort",
+                              application._footer_hint.cget("text"))
+                application.show_tree_view.set(True)
+                application._switch_view()
+                root.update()
+                self.assertEqual(
+                    menu.entrycget(columns, "state"), "disabled")
+                self.assertEqual(menu.entrycget(clear, "state"), "disabled")
+                self.assertIn("Double-click a song",
+                              application._footer_hint.cget("text"))
+                application.show_tree_view.set(False)
+                application._switch_view()
+                root.update()
+                self.assertEqual(menu.entrycget(columns, "state"), "normal")
+                self.assertEqual(menu.entrycget(clear, "state"), "normal")
+                self.assertIn("Click to sort",
+                              application._footer_hint.cget("text"))
+        finally:
+            root.destroy()
+
     def test_pack_series_view_is_first_in_the_view_menu(self):
         # Ian's placement call on #298: "Pack/Series view" sits at
         # the top of the View menu, set apart by a divider — Columns
@@ -2174,6 +2212,15 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
                 self.assertFalse(application.table_frame.winfo_ismapped())
                 self.assertEqual(
                     application._course_button.cget("state"), "disabled")
+                # Issue #351: the table controls and footer hint
+                # start in their tree-mode state too.
+                menu = application._view_menu
+                self.assertEqual(menu.entrycget(
+                    application._columns_menu_index, "state"), "disabled")
+                self.assertEqual(menu.entrycget(
+                    application._clear_sort_menu_index, "state"), "disabled")
+                self.assertIn("Double-click a song",
+                              application._footer_hint.cget("text"))
         finally:
             root.destroy()
 
