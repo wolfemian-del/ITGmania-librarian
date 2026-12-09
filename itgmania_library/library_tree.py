@@ -450,6 +450,9 @@ class LibraryTree:
         banner header, constructed with ImageTk.PhotoImage by the app.
         None (the default) means the header shows placeholders and no
         banner is ever loaded.
+    on_display_changed: a zero-argument callable invoked after each
+        refresh, so the song page's Previous/Next state can follow
+        the tree order (issue #361). None means no notification.
 
     The tree groups by song, not by chart row: a song row is the song,
     and the chart detail stays on the flat table and the song page.
@@ -461,7 +464,8 @@ class LibraryTree:
 
     def __init__(self, parent, library_filter, dpi_scale, pack_data,
                  show_rows, on_open_song=None, is_active=None,
-                 count_label=None, image_cache=None):
+                 count_label=None, image_cache=None,
+                 on_display_changed=None):
         self._parent = parent
         self._filter = library_filter
         self._dpi_scale = dpi_scale
@@ -471,6 +475,8 @@ class LibraryTree:
         self._is_active = is_active
         self._count_label = count_label
         self._image_cache = image_cache
+        self._on_display_changed = on_display_changed
+        self._display_rows = []
         self._song_rows = {}
         self._strip_info = {}
         self._item_identities = {}
@@ -537,6 +543,19 @@ class LibraryTree:
         self.ensure_row_focused()
         self._set_final_count(pack_data)
         self._show_rows(rows)
+        if self._on_display_changed is not None:
+            self._on_display_changed()
+
+    def display_rows(self):
+        """The chart rows in the tree's song order (issue #361).
+
+        Recorded as each song row is inserted during a rebuild, so
+        this is the order the tree actually shows — series, pack,
+        then song — without reading the Treeview back. The song
+        page's Previous/Next dedupes these by song, as it does the
+        table's display_rows().
+        """
+        return list(self._display_rows)
 
     def ensure_row_focused(self):
         """Focus the first row when no tree row has item focus.
@@ -589,6 +608,7 @@ class LibraryTree:
         snapshot = self._snapshot_state()
         for item in self.tree.get_children():
             self.tree.delete(item)
+        self._display_rows = []
         self._song_rows = {}
         self._strip_info = {}
         self._item_identities = {}
@@ -659,6 +679,7 @@ class LibraryTree:
                     self._item_identities[song_id] = (
                         "song", entry.pack, entry.song_folder)
                     self._song_rows[song_id] = list(entry.rows)
+                    self._display_rows.extend(entry.rows)
                     self._strip_info[song_id] = (
                         info.banner_path, info.display_title or info.pack,
                         info.pack, len(pack_songs))

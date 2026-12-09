@@ -4970,11 +4970,10 @@ class LiveSongPageOpenTests(unittest.TestCase):
         self.assertEqual(page._previous_button["state"], "normal")
         self.assertEqual(page._next_button["state"], "disabled")
 
-    def test_navigation_buttons_stay_disabled_while_the_tree_view_is_active(self):
-        # PR #360 review, issue #361: navigation follows the flat
-        # table's order, not the tree's, so both buttons stay disabled
-        # while the tree is the active view — and come back when the
-        # flat table returns.
+    def test_navigation_walks_the_tree_order_while_the_tree_is_active(self):
+        # Issue #361: Previous/Next follows the active view. The
+        # flat order is One, Two, Three, Four; the tree groups pack
+        # P's songs by title (One, Three, Two) before pack Q's Four.
         application, root, _songs_dir = self._layout_and_app()
         rows = application._filter.library_rows()
         second = next(row for row in rows if row["Title"] == "Two")
@@ -4986,13 +4985,24 @@ class LiveSongPageOpenTests(unittest.TestCase):
         application.show_tree_view.set(True)
         application._switch_view()
         root.update()
-        self.assertEqual(page._previous_button["state"], "disabled")
+        self.assertEqual(page._previous_button["state"], "normal")
+        self.assertEqual(page._next_button["state"], "normal")
+        page._next_button.invoke()
+        root.update()
+        self.assertEqual(page._title_label["text"], "Four")
         self.assertEqual(page._next_button["state"], "disabled")
+        page._previous_button.invoke()
+        root.update()
+        self.assertEqual(page._title_label["text"], "Two")
+        page._previous_button.invoke()
+        root.update()
+        self.assertEqual(page._title_label["text"], "Three")
         application.show_tree_view.set(False)
         application._switch_view()
         root.update()
-        self.assertEqual(page._previous_button["state"], "normal")
-        self.assertEqual(page._next_button["state"], "normal")
+        page._previous_button.invoke()
+        root.update()
+        self.assertEqual(page._title_label["text"], "Two")
 
     def test_double_click_on_a_heading_opens_nothing(self):
         application, root, _songs_dir = self._layout_and_app()
