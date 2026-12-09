@@ -168,7 +168,8 @@ class FakeTreeview:
 
 
 def make_tree(rows=(), pack_data=None, show_rows=None, on_open_song=None,
-              is_active=None, count_label=None, image_cache=None):
+              is_active=None, count_label=None, image_cache=None,
+              on_display_changed=None):
     """A real LibraryTree on a FakeTreeview, plus the fake it built.
 
     The Treeview and scrollbar are patched to fakes, and the Frame and
@@ -198,7 +199,8 @@ def make_tree(rows=(), pack_data=None, show_rows=None, on_open_song=None,
                            on_open_song=on_open_song,
                            is_active=is_active,
                            count_label=count_label,
-                           image_cache=image_cache)
+                           image_cache=image_cache,
+                           on_display_changed=on_display_changed)
     return tree, fake, filt
 
 
@@ -258,6 +260,40 @@ class TreeStructureTests(unittest.TestCase):
         self.assertEqual(texts[3], ("Song B", ("", "")))
         self.assertEqual(texts[4], ("Beta", ("Beta", 1)))
         self.assertEqual(texts[5], ("Song C", ("", "")))
+
+    def test_display_rows_follow_the_tree_song_order(self):
+        # Issue #361: Previous/Next walks this order in tree mode —
+        # series, pack, then song — not the rows' load order.
+        rows = [row("Beta", "Zeta"), row("Alpha", "Beta"),
+                row("Beta", "Alpha"), row("Alpha", "Gamma")]
+        data = {"Alpha": info("Alpha", series="S"),
+                "Beta": info("Beta", series="S")}
+        tree, fake, _ = make_tree(rows, data)
+        tree.refresh_tree()
+        self.assertEqual(
+            [(r["Pack"], r["Title"]) for r in tree.display_rows()],
+            [("Alpha", "Beta"), ("Alpha", "Gamma"),
+             ("Beta", "Alpha"), ("Beta", "Zeta")])
+
+    def test_display_rows_put_series_unknown_songs_last(self):
+        rows = [row("Ghost", "Song B"), row("Alpha", "Song A")]
+        data = {"Alpha": info("Alpha", series="S")}
+        tree, fake, _ = make_tree(rows, data)
+        tree.refresh_tree()
+        self.assertEqual(
+            [(r["Pack"], r["Title"]) for r in tree.display_rows()],
+            [("Alpha", "Song A"), ("Ghost", "Song B")])
+
+    def test_refresh_notifies_display_changed(self):
+        # Issue #361: the song page re-reads its button state after
+        # a tree refresh, as it does after a table refresh.
+        calls = []
+        tree, fake, _ = make_tree(
+            [row("Alpha", "Song A")],
+            {"Alpha": info("Alpha", series="S")},
+            on_display_changed=lambda: calls.append(1))
+        tree.refresh_tree()
+        self.assertEqual(calls, [1])
 
     def test_each_row_shows_its_label_once_in_the_name_column(self):
         # The label lives in the tree (#0) column, headed "Name" —

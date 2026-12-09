@@ -754,7 +754,8 @@ class LibraryApp:
             on_open_song=self._open_song_page_for_rows,
             is_active=lambda: self._tree_view_active(),
             count_label=self.count_label,
-            image_cache=self._image_cache)
+            image_cache=self._image_cache,
+            on_display_changed=self._refresh_song_page_navigation)
         self._filter.subscribe(self._tree.refresh_on_filter_change)
         if self._tree_view_active():
             self.table_frame.pack_forget()
@@ -1114,24 +1115,25 @@ class LibraryApp:
         self.song_page.show(song, media)
 
     def _song_page_neighbours(self):
-        """The songs around the open song page, in table order (issue #263).
+        """The songs around the open song page, in view order (#263/#361).
 
         The visible rows, deduped by "Course path" at first
-        occurrence, in the table's display order — the same order
-        refresh_table renders. Returns (previous, current, next)
+        occurrence, in the active view's display order — the table's
+        sort order in flat mode, the tree's series/pack/song order
+        in tree mode. Returns (previous, current, next)
         course paths, with None at the ends; all three None when the
         page's song is no longer in the visible rows (the filter
         changed while the page was open), so the buttons have no
-        anchor and do nothing. A bare instance has no table; that is
-        no anchor either, not an error.
+        anchor and do nothing. A bare instance has no active view;
+        that is no anchor either, not an error.
         """
         course_path = getattr(self, "_song_page_course_path", None)
-        table = getattr(self, "_table", None)
-        if course_path is None or table is None:
+        view = self._active_navigation_view()
+        if course_path is None or view is None:
             return None, None, None
         songs = []
         seen = set()
-        for visible_row in table.display_rows():
+        for visible_row in view.display_rows():
             path = visible_row.get("Course path")
             if path and path not in seen:
                 seen.add(path)
@@ -1154,12 +1156,6 @@ class LibraryApp:
         """
         previous, _current, following = self._song_page_neighbours()
         if action == "state":
-            # The tree view shows songs, not the flat table's order,
-            # so navigation would land somewhere unexpected: both
-            # buttons stay disabled while the tree is active. Tree-order
-            # navigation is a follow-up (issue #361).
-            if self._tree_view_active():
-                return False, False
             return (previous is not None, following is not None)
         target = None
         if action == "previous":
@@ -1168,21 +1164,27 @@ class LibraryApp:
             target = following
         if target is None:
             return
-        table = getattr(self, "_table", None)
-        if table is None:
+        view = self._active_navigation_view()
+        if view is None:
             return
-        for visible_row in table.display_rows():
+        for visible_row in view.display_rows():
             if visible_row.get("Course path") == target:
                 self._open_song_page(visible_row)
                 return
 
-    def _refresh_song_page_navigation(self):
-        """Re-read the open song page's Previous/Next state (issue #263).
+    def _active_navigation_view(self):
+        """The view whose display order Previous/Next walks (#361)."""
+        if self._tree_view_active():
+            return getattr(self, "_tree", None)
+        return getattr(self, "_table", None)
 
-        The table calls this after every refresh — a sort, a filter
-        change, a load or a sync — so the page's buttons match the
-        live order instead of the order at fill time. A closed page,
-        or a bare instance, is a no-op.
+    def _refresh_song_page_navigation(self):
+        """Re-read the open song page's Previous/Next state (#263/#361).
+
+        The active view calls this after every refresh — a sort, a
+        filter change, a load, a sync, or late pack data — so the
+        page's buttons match the live order instead of the order at
+        fill time. A closed page, or a bare instance, is a no-op.
         """
         page = getattr(self, "song_page", None)
         if page is not None:
