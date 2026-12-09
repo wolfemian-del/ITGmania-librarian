@@ -275,6 +275,15 @@ class TreeStructureTests(unittest.TestCase):
             [("Alpha", "Beta"), ("Alpha", "Gamma"),
              ("Beta", "Alpha"), ("Beta", "Zeta")])
 
+    def test_display_rows_put_series_unknown_songs_last(self):
+        rows = [row("Ghost", "Song B"), row("Alpha", "Song A")]
+        data = {"Alpha": info("Alpha", series="S")}
+        tree, fake, _ = make_tree(rows, data)
+        tree.refresh_tree()
+        self.assertEqual(
+            [(r["Pack"], r["Title"]) for r in tree.display_rows()],
+            [("Alpha", "Song A"), ("Ghost", "Song B")])
+
     def test_refresh_notifies_display_changed(self):
         # Issue #361: the song page re-reads its button state after
         # a tree refresh, as it does after a table refresh.
