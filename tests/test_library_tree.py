@@ -664,7 +664,7 @@ class TreeExpandedStateTests(unittest.TestCase):
         # focus. Selection is left alone.
         tree, fake, _ = self._two_pack_tree()
         series, _, _ = self._rows(fake)
-        self.assertEqual(fake.focus(), "")
+        fake.focus("")
         tree.ensure_row_focused()
         self.assertEqual(fake.focus(), series)
         self.assertEqual(fake._seen, series)
@@ -712,15 +712,26 @@ class TreeExpandedStateTests(unittest.TestCase):
         _, _, song = self._rows(fake)
         self.assertEqual(fake.selection(), (song,))
 
-    def test_focus_and_selection_are_dropped_when_the_row_is_gone(self):
+    def test_focus_reseeds_and_selection_drops_when_the_row_is_gone(self):
+        # Issue #352 panel review: a rebuild that drops the focused
+        # identity must not leave Enter dead while the tree stays
+        # active, so focus re-seeds to the first row. Selection is
+        # still dropped with its row.
         tree, fake, filt = self._two_pack_tree()
         _, _, song = self._rows(fake)
         fake.focus(song)
         fake.selection_set(song)
         filt.set_rows([row("Beta", "Song C")])
         tree.refresh_tree()
-        self.assertEqual(fake.focus(), "")
+        self.assertEqual(fake.focus(), fake.get_children("")[0])
         self.assertEqual(fake.selection(), ())
+
+    def test_a_refresh_with_no_focused_row_focuses_the_first_row(self):
+        # The startup-in-tree-mode path: the first load paints rows
+        # after the shell's focus move found an empty tree, so the
+        # refresh itself must seed item focus.
+        tree, fake, _ = self._two_pack_tree()
+        self.assertEqual(fake.focus(), fake.get_children("")[0])
 
     def test_the_strip_shows_the_focused_row_again_after_a_rebuild(self):
         # The rebuild clears the strip; restoring the focus must

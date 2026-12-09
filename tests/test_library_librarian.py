@@ -1653,6 +1653,9 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
                 self.assertIs(root.focus_get(), table)
                 application.show_tree_view.set(True)
                 application._switch_view()
+                # A late pack-data rebuild would recreate the item
+                # ids under the assertions below; make it stale.
+                application._pack_data_generation += 1
                 self.pump_until(
                     root, lambda: self._tree_song_item(
                         application, "P2", "P2/TreeSong") is not None)
@@ -1722,6 +1725,9 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
                 self.assertIs(root.focus_get(), table)
                 application.show_tree_view.set(True)
                 application._switch_view()
+                # A late pack-data rebuild would recreate the item
+                # ids under the assertions below; make it stale.
+                application._pack_data_generation += 1
                 self.pump_until(
                     root, lambda: self._tree_song_item(
                         application, "P2", "P2/TreeSong") is not None)
@@ -1737,6 +1743,9 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
                 root.focus_get().event_generate("<Return>", when="now")
                 for _ in range(5):
                     root.update()
+                # A late pack-data rebuild may recreate the item ids;
+                # the row identity and its toggled open state survive.
+                first = tree.get_children()[0]
                 self.assertEqual(bool(tree.item(first, "open")),
                                  not was_open)
                 self.assertIsNone(application.song_page.window)

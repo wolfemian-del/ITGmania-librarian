@@ -523,10 +523,18 @@ class LibraryTree:
         self.refresh_tree()
 
     def refresh_tree(self):
-        """Rebuild the tree from the filtered rows and pack data."""
+        """Rebuild the tree from the filtered rows and pack data.
+
+        A rebuild can drop the focused row's identity — the first
+        load after starting in tree mode, a filter that hides it, or
+        late pack data replacing a placeholder series — so re-seed
+        item focus afterwards rather than leaving Enter dead while
+        the tree stays active (issue #352, panel review).
+        """
         rows = self._filter.filter_rows()
         pack_data = self._pack_data() or {}
         self._rebuild(rows, pack_data)
+        self.ensure_row_focused()
         self._set_final_count(pack_data)
         self._show_rows(rows)
 
