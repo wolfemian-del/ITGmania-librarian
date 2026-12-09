@@ -523,12 +523,38 @@ class LibraryTree:
         self.refresh_tree()
 
     def refresh_tree(self):
-        """Rebuild the tree from the filtered rows and pack data."""
+        """Rebuild the tree from the filtered rows and pack data.
+
+        A rebuild can drop the focused row's identity — the first
+        load after starting in tree mode, a filter that hides it, or
+        late pack data replacing a placeholder series — so re-seed
+        item focus afterwards rather than leaving Enter dead while
+        the tree stays active (issue #352, panel review).
+        """
         rows = self._filter.filter_rows()
         pack_data = self._pack_data() or {}
         self._rebuild(rows, pack_data)
+        self.ensure_row_focused()
         self._set_final_count(pack_data)
         self._show_rows(rows)
+
+    def ensure_row_focused(self):
+        """Focus the first row when no tree row has item focus.
+
+        Entering tree mode otherwise leaves keyboard focus on the
+        Treeview with no focused row, so Enter and the arrow keys
+        have nothing to act on (issue #352). An existing focused row
+        is left alone, as is an empty tree. Selection is not changed;
+        the banner header follows the newly focused row.
+        """
+        if self.tree.focus():
+            return
+        children = self.tree.get_children()
+        if not children:
+            return
+        self.tree.focus(children[0])
+        self.tree.see(children[0])
+        self._on_select()
 
     def _set_final_count(self, pack_data):
         """The footer label's settled text, once a refresh has landed.

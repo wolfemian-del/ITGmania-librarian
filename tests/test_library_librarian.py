@@ -1653,6 +1653,9 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
                 self.assertIs(root.focus_get(), table)
                 application.show_tree_view.set(True)
                 application._switch_view()
+                # A late pack-data rebuild would recreate the item
+                # ids under the assertions below; make it stale.
+                application._pack_data_generation += 1
                 self.pump_until(
                     root, lambda: self._tree_song_item(
                         application, "P2", "P2/TreeSong") is not None)
@@ -1684,11 +1687,12 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
         finally:
             root.destroy()
 
-    def test_enter_with_no_tree_row_focused_opens_nothing(self):
-        # Issue #312 / Claude's finding 3 on #329 Rev 3: after a
-        # switch from a table with a focused row, the tree has
-        # keyboard focus but no item focus, so Enter opens no song
-        # page — it must not act on the hidden table's focused row.
+    def test_switching_to_the_tree_focuses_its_first_row(self):
+        # Issue #352: after a switch from a table with a focused
+        # row, the tree previously had keyboard focus but no item
+        # focus, so Enter did nothing. The first tree row now takes
+        # item focus; Enter acts on that shown row (toggling it),
+        # never on the hidden table's focused row.
         if app.tk is None:
             self.skipTest("Tkinter is not installed")
         try:
@@ -1721,6 +1725,9 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
                 self.assertIs(root.focus_get(), table)
                 application.show_tree_view.set(True)
                 application._switch_view()
+                # A late pack-data rebuild would recreate the item
+                # ids under the assertions below; make it stale.
+                application._pack_data_generation += 1
                 self.pump_until(
                     root, lambda: self._tree_song_item(
                         application, "P2", "P2/TreeSong") is not None)
@@ -1729,11 +1736,18 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
                 self.pump_until(
                     root, lambda: root.focus_get() is application._tree.tree)
                 self.assertIs(root.focus_get(), application._tree.tree)
-                # No tree row is focused: tree.focus() is "".
-                self.assertEqual(application._tree.tree.focus(), "")
+                tree = application._tree.tree
+                first = tree.get_children()[0]
+                self.assertEqual(tree.focus(), first)
+                was_open = bool(tree.item(first, "open"))
                 root.focus_get().event_generate("<Return>", when="now")
                 for _ in range(5):
                     root.update()
+                # A late pack-data rebuild may recreate the item ids;
+                # the row identity and its toggled open state survive.
+                first = tree.get_children()[0]
+                self.assertEqual(bool(tree.item(first, "open")),
+                                 not was_open)
                 self.assertIsNone(application.song_page.window)
         finally:
             root.destroy()

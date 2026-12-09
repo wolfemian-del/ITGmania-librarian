@@ -658,6 +658,31 @@ class TreeExpandedStateTests(unittest.TestCase):
         self.assertEqual(fake.focus(), song)
         self.assertEqual(fake._seen, song)
 
+    def test_ensure_row_focused_focuses_the_first_row(self):
+        # Issue #352: entering tree mode with no focused row leaves
+        # Enter with nothing to act on, so the first row takes item
+        # focus. Selection is left alone.
+        tree, fake, _ = self._two_pack_tree()
+        series, _, _ = self._rows(fake)
+        fake.focus("")
+        tree.ensure_row_focused()
+        self.assertEqual(fake.focus(), series)
+        self.assertEqual(fake._seen, series)
+        self.assertEqual(fake.selection(), ())
+        self.assertEqual(tree.strip.title, "Series 1")
+
+    def test_ensure_row_focused_keeps_an_existing_focus(self):
+        tree, fake, _ = self._two_pack_tree()
+        _, _, song = self._rows(fake)
+        fake.focus(song)
+        tree.ensure_row_focused()
+        self.assertEqual(fake.focus(), song)
+
+    def test_ensure_row_focused_is_a_no_op_on_an_empty_tree(self):
+        tree, fake, _ = self._make([], {})
+        tree.ensure_row_focused()
+        self.assertEqual(fake.focus(), "")
+
     def test_focus_returns_to_the_same_song_when_titles_repeat(self):
         # Two songs in one pack share a title, so the label cannot
         # tell them apart: the restore matches by song folder, and
@@ -687,15 +712,26 @@ class TreeExpandedStateTests(unittest.TestCase):
         _, _, song = self._rows(fake)
         self.assertEqual(fake.selection(), (song,))
 
-    def test_focus_and_selection_are_dropped_when_the_row_is_gone(self):
+    def test_focus_reseeds_and_selection_drops_when_the_row_is_gone(self):
+        # Issue #352 panel review: a rebuild that drops the focused
+        # identity must not leave Enter dead while the tree stays
+        # active, so focus re-seeds to the first row. Selection is
+        # still dropped with its row.
         tree, fake, filt = self._two_pack_tree()
         _, _, song = self._rows(fake)
         fake.focus(song)
         fake.selection_set(song)
         filt.set_rows([row("Beta", "Song C")])
         tree.refresh_tree()
-        self.assertEqual(fake.focus(), "")
+        self.assertEqual(fake.focus(), fake.get_children("")[0])
         self.assertEqual(fake.selection(), ())
+
+    def test_a_refresh_with_no_focused_row_focuses_the_first_row(self):
+        # The startup-in-tree-mode path: the first load paints rows
+        # after the shell's focus move found an empty tree, so the
+        # refresh itself must seed item focus.
+        tree, fake, _ = self._two_pack_tree()
+        self.assertEqual(fake.focus(), fake.get_children("")[0])
 
     def test_the_strip_shows_the_focused_row_again_after_a_rebuild(self):
         # The rebuild clears the strip; restoring the focus must
