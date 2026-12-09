@@ -50,9 +50,9 @@ class DistributionUITests(unittest.TestCase):
         # The panel component, wired to the app the way _build wires it.
         panel = object.__new__(dp.DistributionPanel)
         panel._button = Mock()
-        panel.search_var = instance.search_var
-        panel.diff_var = instance.diff_var
-        panel.favorites_var = instance.favorites_var
+        panel._get_search_text = instance.search_var.get
+        panel._get_difficulty = instance.diff_var.get
+        panel._get_favorites_only = instance.favorites_var.get
         panel.show_distribution_panel = instance.show_distribution_panel
         panel.distribution_metric = instance.distribution_metric
         panel._filter_rows = Mock(return_value=[])
@@ -168,8 +168,9 @@ class DistributionUITests(unittest.TestCase):
             content = app.tk.Frame(root)
             panel = dp.DistributionPanel(
                 button_factory=Mock(return_value=Mock()),
-                search_var=Mock(), diff_var=Mock(),
-                favorites_var=Mock(get=Mock(return_value=False)),
+                get_search_text=Mock(return_value=""),
+                get_difficulty=Mock(return_value="All difficulties"),
+                get_favorites_only=Mock(return_value=False),
                 show_distribution_panel=Mock(get=Mock(return_value=False)),
                 distribution_metric=Mock(get=Mock(return_value="Meter")),
                 filter_rows=Mock(return_value=[]),
@@ -190,8 +191,8 @@ class DistributionUITests(unittest.TestCase):
         """Clicking the '?' bar should do nothing and not filter."""
         panel = object.__new__(dp.DistributionPanel)
         panel.distribution_metric = Mock(get=Mock(return_value="Meter"))
-        panel.diff_var = Mock(get=Mock(return_value="All difficulties"))
-        panel.search_var = Mock(get=Mock(return_value=""))
+        panel._get_difficulty = Mock(return_value="All difficulties")
+        panel._get_search_text = Mock(return_value="")
         panel._apply_chart_filter = Mock()
         panel._current_dist_bars = [data.ChartBar(0.0, 1.0, "?", "")]
 
@@ -201,7 +202,6 @@ class DistributionUITests(unittest.TestCase):
         panel._on_chart_click(event)
 
         panel._apply_chart_filter.assert_not_called()
-        panel.search_var.set.assert_not_called()
 
 
 class DistributionVisibilityTests(unittest.TestCase):
@@ -274,8 +274,9 @@ class DistributionVisibilityTests(unittest.TestCase):
         # itself leaves the panel unbuilt; a row push is only stored (proposal 0005 §5).
         show_var, save, sibling = Mock(), Mock(), Mock()
         panel = dp.DistributionPanel(
-            button_factory=Mock(), search_var=Mock(), diff_var=Mock(),
-            favorites_var=Mock(get=Mock(return_value=False)),
+            button_factory=Mock(), get_search_text=Mock(return_value=""),
+            get_difficulty=Mock(return_value="All difficulties"),
+            get_favorites_only=Mock(return_value=False),
             show_distribution_panel=show_var, distribution_metric=Mock(),
             filter_rows=Mock(), apply_chart_filter=Mock(), save_settings=save)
         panel._sibling_frame = sibling
@@ -359,9 +360,9 @@ class FullDistributionTests(unittest.TestCase):
         # filter's row filter, and filter changes go through the filter's apply_chart_filter.
         panel = object.__new__(dp.DistributionPanel)
         panel._button = Mock()
-        panel.search_var = instance.search_var
-        panel.diff_var = instance.diff_var
-        panel.favorites_var = instance.favorites_var
+        panel._get_search_text = instance.search_var.get
+        panel._get_difficulty = instance.diff_var.get
+        panel._get_favorites_only = instance.favorites_var.get
         panel.show_distribution_panel = instance.show_distribution_panel
         panel.distribution_metric = instance.distribution_metric
         panel._filter_rows = instance._filter.filter_rows
@@ -711,9 +712,9 @@ class MatplotlibMissingTests(unittest.TestCase):
         panel = object.__new__(dp.DistributionPanel)
         panel.show_distribution_panel = Mock(get=Mock(return_value=True))
         panel.distribution_metric = Mock(get=Mock(return_value="Meter"))
-        panel.diff_var = Mock(get=Mock(return_value="All difficulties"))
-        panel.favorites_var = Mock(get=Mock(return_value=False))
-        panel.search_var = Mock(get=Mock(return_value=""))
+        panel._get_difficulty = Mock(return_value="All difficulties")
+        panel._get_favorites_only = Mock(return_value=False)
+        panel._get_search_text = Mock(return_value="")
         panel._filter_rows = Mock(return_value=[])
         panel.dist_panel = Mock()
         panel.dist_banner_frame = Mock()
@@ -773,9 +774,9 @@ class ComponentCallbackTests(unittest.TestCase):
                    favorites=False, bars=None):
         panel = object.__new__(dp.DistributionPanel)
         panel.distribution_metric = Mock(get=Mock(return_value=metric))
-        panel.diff_var = Mock(get=Mock(return_value=diff))
-        panel.favorites_var = Mock(get=Mock(return_value=favorites))
-        panel.search_var = Mock(get=Mock(return_value=query))
+        panel._get_difficulty = Mock(return_value=diff)
+        panel._get_favorites_only = Mock(return_value=favorites)
+        panel._get_search_text = Mock(return_value=query)
         panel._apply_chart_filter = Mock()
         panel._current_dist_bars = bars if bars is not None else [data.ChartBar(0.0, 1.0, "11", "11")]
         return panel
@@ -812,6 +813,32 @@ class ComponentCallbackTests(unittest.TestCase):
     def test_clear_clears_favorites_with_the_chart_filters(self):
         panel = self.make_panel(query="meter:11 Smiley", diff="Hard",
                                 favorites=True)
+        panel.clear_chart_filter()
+        panel._apply_chart_filter.assert_called_once_with(
+            difficulty="All difficulties", query="Smiley", favorites=False)
+
+    def test_the_getters_are_read_live_not_captured_at_construction(self):
+        # Proposal 0031: the panel reads the filter values through the
+        # getters at the moment of use, so a change behind them is seen
+        # on the next click/Clear without reconstructing the panel —
+        # the liveness the shared variables provided.
+        state = {"query": "Smiley", "diff": "All difficulties",
+                 "favorites": False}
+        panel = dp.DistributionPanel(
+            button_factory=Mock(),
+            get_search_text=lambda: state["query"],
+            get_difficulty=lambda: state["diff"],
+            get_favorites_only=lambda: state["favorites"],
+            show_distribution_panel=Mock(get=Mock(return_value=False)),
+            distribution_metric=Mock(get=Mock(return_value="Meter")),
+            filter_rows=Mock(return_value=[]),
+            apply_chart_filter=Mock(), save_settings=Mock())
+        panel._current_dist_bars = [data.ChartBar(0.0, 1.0, "11", "11")]
+        panel._on_chart_click(Mock(ydata=0.5, xdata=0.1))
+        panel._apply_chart_filter.assert_called_once_with(
+            difficulty=None, query="Smiley meter:11")
+        panel._apply_chart_filter.reset_mock()
+        state.update(query="meter:11 Smiley", diff="Hard", favorites=True)
         panel.clear_chart_filter()
         panel._apply_chart_filter.assert_called_once_with(
             difficulty="All difficulties", query="Smiley", favorites=False)
@@ -945,9 +972,9 @@ class SingleRefreshTests(unittest.TestCase):
         instance._filter.subscribe(instance.refresh_table)
         # The panel component, wired to the app the way _build wires it.
         panel = object.__new__(dp.DistributionPanel)
-        panel.search_var = instance.search_var
-        panel.diff_var = instance.diff_var
-        panel.favorites_var = instance.favorites_var
+        panel._get_search_text = instance.search_var.get
+        panel._get_difficulty = instance.diff_var.get
+        panel._get_favorites_only = instance.favorites_var.get
         panel.show_distribution_panel = FakeVar(False)
         panel.distribution_metric = instance.distribution_metric
         panel._filter_rows = instance._filter.filter_rows
@@ -1252,10 +1279,13 @@ class LiveDistributionWiringTests(LiveWindowCase):
     def test_the_component_shares_the_apps_variables_and_was_built(self):
         application = self.make_live_app({"show_distribution": True})
         panel = application.distribution_panel
-        # The five variables are the same objects, not copies.
-        self.assertIs(panel.search_var, application.search_var)
-        self.assertIs(panel.diff_var, application.diff_var)
-        self.assertIs(panel.favorites_var, application.favorites_var)
+        # The filter getters are the app variables' own .get methods
+        # (proposal 0031; bound-method equality is an identity check),
+        # and the panel-state variables are the same objects, not copies.
+        self.assertEqual(panel._get_search_text, application.search_var.get)
+        self.assertEqual(panel._get_difficulty, application.diff_var.get)
+        self.assertEqual(panel._get_favorites_only,
+                         application.favorites_var.get)
         self.assertIs(panel.show_distribution_panel, application.show_distribution_panel)
         self.assertIs(panel.distribution_metric, application.distribution_metric)
         # build_panel actually ran: without it the component would sit inert

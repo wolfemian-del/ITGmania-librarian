@@ -279,9 +279,11 @@ Each component is built by the main window with the few things it needs.
   three widget factories, the search variable it edits, the remembered window
   geometry, a callback that reports the geometry when the window closes, and
   the display scale factor.
-- **Distribution panel** (`distribution_panel.py`): the button factory, the
-  four variables it shares with the window (the search and difficulty
-  variables, its show/hide variable, and its metric selector), a way to pull
+- **Distribution panel** (`distribution_panel.py`): the button factory, three
+  getter callbacks for the filter values it reads (the search text, the
+  difficulty pick, and Favorites only; proposal 0031), the two variables it
+  shares with the window (its show/hide variable and its metric selector),
+  a way to pull
   rows when the chart's own metric is the active filter, a callback that
   applies a chart click or Clear as one batched filter change, the settings
   save, and the display scale factor.
