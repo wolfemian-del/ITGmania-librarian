@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | Draft — for review |
+| **Status** | Accepted — approved by the owner on 2026-12-09, with the review resolutions below |
 | **Author** | Muse Spark 1.3 |
 | **Date** | 2026-12-09 |
 | **Base** | main `3ceeeb7` (merge of PR #372, tree-mode table controls) |
@@ -22,7 +22,7 @@ This alters a component boundary and a constructor contract, which is why it get
 
 `DistributionPanel.__init__` (`itgmania_library/distribution_panel.py`, 385 lines) takes ten inputs: `button_factory`, five shared Tk variables (`search_var`, `diff_var`, `favorites_var`, `show_distribution_panel`, `distribution_metric`), `filter_rows`, `apply_chart_filter`, `save_settings`, and `dpi_scale`. The shell wires it in `_build` (`library_librarian.py`), passing the app's own variables; the filter (`LibraryFilter`) holds the same search/difficulty/favorites variables and installs their traces.
 
-The three filter variables are read, never written, by the panel — 9 read sites: `clear_chart_filter` (difficulty, search, favorites), `_on_chart_click` (difficulty, search), `_metric_filter_present` (difficulty, search), and `show_rows` (difficulty, search, favorites, for the banner). The other two variables are different in kind: `show_distribution_panel` is written by `set_visible` and bound by the View menu checkbutton, and `distribution_metric` is bound by the panel's own Meter/Difficulty/BPM radiobuttons. Rows already arrive live two ways: pushed through `show_rows(visible_rows)` by the table and the tree (cached as `_last_visible_rows` for redraws on metric/visibility changes), and pulled through `filter_rows(ignore_metric=…)` when the chart's own metric is the active filter.
+The three filter variables are read, never written, by the panel — 10 reads across four methods: `clear_chart_filter` (difficulty, search, favorites), `_on_chart_click` (difficulty, search), `_metric_filter_present` (difficulty, search), and `show_rows` (difficulty, search, favorites, for the banner). The other two variables are different in kind: `show_distribution_panel` is written by `set_visible` and bound by the View menu checkbutton, and `distribution_metric` is bound by the panel's own Meter/Difficulty/BPM radiobuttons. Rows already arrive live two ways: pushed through `show_rows(visible_rows)` by the table and the tree (cached as `_last_visible_rows` for redraws on metric/visibility changes), and pulled through `filter_rows(ignore_metric=…)` when the chart's own metric is the active filter.
 
 Construction sites outside the shell: three in tests (`tests/test_library_filter.py`, `tests/test_ui_distribution.py` ×2), plus bare-instance tests that set the variable attributes directly. `docs/ARCHITECTURE.md`'s constructor list for the panel is already stale — it says four shared variables, missing `favorites_var` from Proposal 0030.
 
@@ -53,7 +53,7 @@ The constructor contract becomes ten inputs, three renamed in kind:
 9. `save_settings` — unchanged.
 10. `dpi_scale` — unchanged.
 
-Inside the panel, the nine read sites call the getters where they now call `.get()` on the variables; nothing else moves. The module docstring and class docstring are rewritten to describe the new contract, the shell's wiring comment likewise, and `docs/ARCHITECTURE.md`'s panel entry is corrected to the new input list (fixing the stale four-variable count in the same pass).
+Inside the panel, the ten reads call the getters where they now call `.get()` on the variables; nothing else moves. The module docstring and class docstring are rewritten to describe the new contract, the shell's wiring comment likewise, and `docs/ARCHITECTURE.md`'s panel entry is corrected to the new input list (fixing the stale four-variable count in the same pass).
 
 Legibility test: the distribution panel is the chart beside the table; it is given a button factory, three getters for the filter values it reads, its own show/metric variables, a row pull and a batched filter-change callback, the settings save, and the display scale. That sentence is writable and complete, which is the boundary working as intended.
 
@@ -73,7 +73,11 @@ Legibility test: the distribution panel is the chart beside the table; it is giv
 - Mutation check: a getter captured by value at construction (the stale-read failure this design must not introduce) fails the liveness pin.
 - Full suite under Xvfb; no README change (no behaviour change), CHANGELOG only if the implementation PR judges it user-visible — it is not.
 
-## 7. Open Questions for Reviewers
+## Review resolutions
+
+Grok approved at head `69c2a62` (CI 8/8 green; Greptile 4/5): Q1 three named getters and Q2 the panel-state distinction holds, both as recommended. Grok and Greptile both flagged the proposal's read count — 10 filter-variable reads across the four methods, not 9 — corrected in this acceptance commit.
+
+## 7. Open Questions — Resolved
 
 - **Q1.** Three named getters (recommended) versus one `get_filter_state` callback — is the narrower per-value contract worth two extra constructor inputs?
 - **Q2.** Keeping `show_distribution_panel` and `distribution_metric` as shared variables (recommended) versus converting them too for uniformity — does the panel-state/filter-state distinction hold?
