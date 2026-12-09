@@ -2,9 +2,10 @@
 
 The component owns the panel end to end — its widgets, the chart, the
 click and Clear handlers, and the visibility funnel. Everything it
-needs from the main window arrives through its constructor: the five
-shared Tk variables (the app creates them from saved settings and
-keeps saving them), a way to pull rows when the chart's own metric is
+needs from the main window arrives through its constructor: three
+getter callbacks for the filter values it reads (proposal 0031), its
+own show/metric variables (the app creates them from saved settings
+and keeps saving them), a way to pull rows when the chart's own metric is
 the active filter, a callback that applies a chart filter change as
 one batched update, and the app's settings save. The pure chart
 arithmetic lives in library_distribution.py; this module is the Tk side.
@@ -71,9 +72,9 @@ class DistributionPanel:
     """The distribution chart panel and its filter interactions.
 
     button_factory:           makes a themed button (LibraryApp._button)
-    search_var:               the search box's variable (shared with the app)
-    diff_var:                 the difficulty dropdown's variable (shared with the app)
-    favorites_var:            the Favorites only variable (shared with the app)
+    get_search_text:          returns the search box's current text
+    get_difficulty:           returns the difficulty dropdown's current pick
+    get_favorites_only:       returns whether Favorites only is on
     show_distribution_panel:  the View menu's show/hide variable (shared with the app)
     distribution_metric:      the Meter/Difficulty/BPM selector variable (shared with the app)
     filter_rows:              the app's row filter; called with ignore_metric=<metric>
@@ -88,13 +89,14 @@ class DistributionPanel:
     # have no window to measure, so they read canonical units as-is.
     _dpi_scale = 1.0
 
-    def __init__(self, button_factory, search_var, diff_var, favorites_var,
+    def __init__(self, button_factory, get_search_text, get_difficulty,
+                 get_favorites_only,
                  show_distribution_panel, distribution_metric, filter_rows,
                  apply_chart_filter, save_settings, dpi_scale=1.0):
         self._button = button_factory
-        self.search_var = search_var
-        self.diff_var = diff_var
-        self.favorites_var = favorites_var
+        self._get_search_text = get_search_text
+        self._get_difficulty = get_difficulty
+        self._get_favorites_only = get_favorites_only
         self.show_distribution_panel = show_distribution_panel
         self.distribution_metric = distribution_metric
         self._filter_rows = filter_rows
@@ -245,8 +247,8 @@ class DistributionPanel:
         only (Proposal 0030): the banner names all of them, so Clear
         clears all of them, as one batched update.
         """
-        decision = chart_clear_decision(self.diff_var.get(), self.search_var.get())
-        favorites = False if self.favorites_var.get() else None
+        decision = chart_clear_decision(self._get_difficulty(), self._get_search_text())
+        favorites = False if self._get_favorites_only() else None
         if decision is None and favorites is None:
             return
         new_difficulty, new_query = decision if decision else (None, None)
@@ -260,15 +262,16 @@ class DistributionPanel:
             # Blank space, a '?' row or a row with nothing to filter to is not clickable.
             return
         new_difficulty, new_query = chart_click_decision(
-            self.distribution_metric.get(), clicked.token, self.diff_var.get(), self.search_var.get())
+            self.distribution_metric.get(), clicked.token,
+            self._get_difficulty(), self._get_search_text())
         self._apply_chart_filter(difficulty=new_difficulty, query=new_query)
 
     def _metric_filter_present(self, metric):
         """Whether the table is currently filtered by this chart's own metric."""
-        if metric == "Difficulty" and self.diff_var.get() != "All difficulties":
+        if metric == "Difficulty" and self._get_difficulty() != "All difficulties":
             return True
         field = CHART_FILTER_FIELDS[metric]
-        directives = parse_search_query(self.search_var.get()).get("directives", [])
+        directives = parse_search_query(self._get_search_text()).get("directives", [])
         return any(directive_field == field for directive_field, _ in directives)
 
     def _distribution_rows(self, metric):
@@ -288,8 +291,8 @@ class DistributionPanel:
         # Update active filter banner (every filter narrowing the
         # chart that the banner names: the chart filters, not just
         # this chart's, and Favorites only — Proposal 0030).
-        active_filters = get_active_chart_filters(self.diff_var.get(), self.search_var.get())
-        if self.favorites_var.get():
+        active_filters = get_active_chart_filters(self._get_difficulty(), self._get_search_text())
+        if self._get_favorites_only():
             active_filters = [*active_filters, ("Favorites", "only")]
         if active_filters:
             banner = " · ".join(f"{name} {value}" for name, value in active_filters)

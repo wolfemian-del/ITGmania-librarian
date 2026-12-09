@@ -260,9 +260,10 @@ class FilterWiringGuardTests(unittest.TestCase):
         instance = self.make_app_and_filter()
         filt = instance._filter
         panel = dp.DistributionPanel(
-            button_factory=Mock(), search_var=instance.search_var,
-            diff_var=instance.diff_var,
-            favorites_var=instance.favorites_var,
+            button_factory=Mock(),
+            get_search_text=instance.search_var.get,
+            get_difficulty=instance.diff_var.get,
+            get_favorites_only=instance.favorites_var.get,
             show_distribution_panel=Mock(get=Mock(return_value=False)),
             distribution_metric=Mock(get=Mock(return_value="Meter")),
             filter_rows=filt.filter_rows,
@@ -272,6 +273,12 @@ class FilterWiringGuardTests(unittest.TestCase):
         # compares __func__ and __self__, so this is an identity check).
         self.assertEqual(panel._filter_rows, filt.filter_rows)
         self.assertEqual(panel._apply_chart_filter, filt.apply_chart_filter)
+        # The filter getters are the app variables' own .get methods
+        # (proposal 0031), so the panel reads live values.
+        self.assertEqual(panel._get_search_text, instance.search_var.get)
+        self.assertEqual(panel._get_difficulty, instance.diff_var.get)
+        self.assertEqual(panel._get_favorites_only,
+                         instance.favorites_var.get)
         # A chart click through the panel lands on the filter: the
         # difficulty is set and the table refreshes exactly once.
         filt.set_rows(list(ROWS))

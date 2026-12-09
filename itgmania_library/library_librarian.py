@@ -666,16 +666,17 @@ class LibraryApp:
             self.scored_var, self.favorites_var,
             self.search_entry, self.pack_filter, self.type_filter, self.diff_filter, self.root)
         # The distribution panel component (distribution_panel.py): it owns the chart panel
-        # beside the table. The five variables stay the app's own (the View menu binds one,
+        # beside the table. It reads the filter values through getter callbacks (proposal
+        # 0031); its show/metric variables stay the app's own (the View menu binds one,
         # the settings save reads two), row pulls go through the filter, and the panel's
         # click/Clear changes come back through the filter's apply_chart_filter so they
         # batch into one refresh. Its widgets are built by build_panel, below, once their
         # parent exists.
         self.distribution_panel = DistributionPanel(
             button_factory=self._button,
-            search_var=self.search_var,
-            diff_var=self.diff_var,
-            favorites_var=self.favorites_var,
+            get_search_text=self.search_var.get,
+            get_difficulty=self.diff_var.get,
+            get_favorites_only=self.favorites_var.get,
             show_distribution_panel=self.show_distribution_panel,
             distribution_metric=self.distribution_metric,
             filter_rows=self._filter.filter_rows,

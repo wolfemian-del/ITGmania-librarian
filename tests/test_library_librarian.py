@@ -396,9 +396,9 @@ class LibrarySnapshotTests(unittest.TestCase):
         # The panel component, wired to the app the way _build wires it; the Clear
         # itself is the component's since the split (proposal 0005, step 3).
         panel = object.__new__(dp.DistributionPanel)
-        panel.diff_var = instance.diff_var
-        panel.favorites_var = instance.favorites_var
-        panel.search_var = instance.search_var
+        panel._get_difficulty = instance.diff_var.get
+        panel._get_favorites_only = instance.favorites_var.get
+        panel._get_search_text = instance.search_var.get
         panel._apply_chart_filter = instance._filter.apply_chart_filter
         instance.distribution_panel = panel
 
