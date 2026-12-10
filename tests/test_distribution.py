@@ -656,8 +656,10 @@ class ChartClickLogicTests(unittest.TestCase):
     def test_active_difficulty_value_is_a_tuple_in_display_order(self):
         self.assertEqual(
             search.get_active_chart_filters(
-                frozenset({"Challenge", "Hard"}), ""),
-            [("Difficulty", ("Hard", "Challenge"))])
+                frozenset({"Challenge", "Beginner", "Hard", "Zed",
+                           "Easy"}), ""),
+            [("Difficulty",
+              ("Beginner", "Easy", "Hard", "Challenge", "Zed"))])
         with self.assertRaises(TypeError):
             search.get_active_chart_filters("Hard", "")
 

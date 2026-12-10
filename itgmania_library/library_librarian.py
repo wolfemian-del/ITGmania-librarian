@@ -54,6 +54,7 @@ from itgmania_library.course_builder import CourseBuilder
 from itgmania_library.data_paths_dialog import DataPathsDialog
 from itgmania_library.library_filter import (
     LibraryFilter,
+    checked_picks,
     compute_choices,
     difficulty_key,
     picks_for_settings,
@@ -1045,6 +1046,8 @@ class LibraryApp:
         choices. Difficulty picks match choices by key and display
         the choice spelling.
         """
+        picks = checked_picks(
+            picks, "difficulty" if difficulty else "filter")
         if not picks:
             return all_label
         if difficulty:

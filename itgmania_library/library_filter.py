@@ -46,7 +46,7 @@ def difficulty_key(name) -> str:
     return str(name or "").strip().casefold()
 
 
-def _checked_picks(picks, name: str) -> frozenset:
+def checked_picks(picks, name: str) -> frozenset:
     """A pick set as a frozenset, refusing a bare string.
 
     A leftover string where a set belongs would otherwise become a set
@@ -126,6 +126,7 @@ def picks_for_settings(picks, difficulty: bool = False) -> list:
     difficulty_sort_key for Difficulty, each with the raw string as
     tiebreak), so a save before the library loads writes the picks
     back unchanged and the file does not reshuffle between runs."""
+    picks = checked_picks(picks, "difficulty" if difficulty else "filter")
     if difficulty:
         return sorted(picks, key=lambda v: (difficulty_sort_key(v), v))
     return sorted(picks, key=lambda v: (v.casefold(), v))
@@ -159,9 +160,9 @@ class LibraryFilter:
         self.search_var = search_var
         self.scored_var = scored_var
         self.favorites_var = favorites_var
-        self._pack_picks = _checked_picks(pack_picks, "pack")
-        self._type_picks = _checked_picks(type_picks, "type")
-        self._difficulty_picks = _checked_picks(difficulty_picks, "difficulty")
+        self._pack_picks = checked_picks(pack_picks, "pack")
+        self._type_picks = checked_picks(type_picks, "type")
+        self._difficulty_picks = checked_picks(difficulty_picks, "difficulty")
         self.search_entry = search_entry
         self.root = root
         # The rows the filter filters, and the table refresh it notifies.
@@ -199,15 +200,18 @@ class LibraryFilter:
         Never a truthiness test: frozenset() clears a set that None
         would leave alone. A str argument raises TypeError. Refreshes
         through the refresh-unless-batching path, and does not notify
-        when nothing changed.
+        when nothing changed. Difficulty callers pass canonical names
+        (the choice spelling), as the combobox and chart click do;
+        membership compares by key, but the stored spelling is what
+        settings write until a load prune canonicalises it.
         """
         updates = {}
         if pack is not None:
-            updates["_pack_picks"] = _checked_picks(pack, "pack")
+            updates["_pack_picks"] = checked_picks(pack, "pack")
         if type is not None:
-            updates["_type_picks"] = _checked_picks(type, "type")
+            updates["_type_picks"] = checked_picks(type, "type")
         if difficulty is not None:
-            updates["_difficulty_picks"] = _checked_picks(
+            updates["_difficulty_picks"] = checked_picks(
                 difficulty, "difficulty")
         changed = False
         for attribute, picks in updates.items():
@@ -400,7 +404,7 @@ class LibraryFilter:
             return
         if difficulty is not None:
             # Checked before the batch so a bad value writes nothing.
-            difficulty = _checked_picks(difficulty, "difficulty")
+            difficulty = checked_picks(difficulty, "difficulty")
         with self.batch():
             if difficulty is not None:
                 self.set_picks(difficulty=difficulty)

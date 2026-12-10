@@ -60,6 +60,7 @@ from itgmania_library.library_distribution import (
     chart_click_decision,
     distribution_summary_stats,
 )
+from itgmania_library.library_filter import checked_picks
 from itgmania_library.library_geometry import scale_pixels
 from itgmania_library.library_search import (
     CHART_FILTER_FIELDS,
@@ -249,11 +250,7 @@ class DistributionPanel:
         matching by substring in the panel's membership tests
         (proposal 0032).
         """
-        picks = self._get_difficulty()
-        if isinstance(picks, str):
-            raise TypeError(
-                "difficulty picks must be a set of names, not a string")
-        return frozenset(picks)
+        return checked_picks(self._get_difficulty(), "difficulty")
 
     def clear_chart_filter(self):
         """Remove every filter the banner names.
@@ -316,7 +313,9 @@ class DistributionPanel:
                 f"{name} {', '.join(value) if isinstance(value, tuple) else value}"
                 for name, value in active_filters)
             self.dist_banner_label.configure(text=f"Filtered by: {banner}")
-            self.dist_banner_frame.pack(fill="x", pady=(0, scale_pixels(6, self._dpi_scale)), before=self.dist_chart_frame)
+            self.dist_banner_frame.pack(
+                fill="x", pady=(0, scale_pixels(6, self._dpi_scale)),
+                before=self.dist_chart_frame)
         else:
             self.dist_banner_frame.pack_forget()
 

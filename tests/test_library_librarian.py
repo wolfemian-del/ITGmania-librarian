@@ -1174,6 +1174,29 @@ class LiveFilterPersistenceTests(unittest.TestCase):
         self.assertEqual(application.diff_var.get(), "Challenge")
         self.assertEqual(len(application._table.tree.get_children()), 1)
 
+    def test_multi_pick_settings_round_trip_in_deterministic_order(self):
+        # Hand-edited multi-pick lists seed both picks; the next save
+        # rewrites them in the deterministic settings order.
+        settings_path = self.prepare_library(
+            {"filter_pack": ["P2", "P1"],
+             "filter_difficulty": ["Challenge", "Easy"]},
+            [("One", "P1", "dance-single", "Easy"),
+             ("Two", "P2", "dance-single", "Challenge"),
+             ("Three", "P3", "dance-single", "Hard")],
+        )
+        root = self.make_root()
+        application = self.construct(root, settings_path)
+        self.pump_until(root, lambda: len(application._loader.rows) == 3)
+        self.assertEqual(application._filter.pack_picks(),
+                         frozenset({"P1", "P2"}))
+        self.assertEqual(application._filter.difficulty_picks(),
+                         frozenset({"Easy", "Challenge"}))
+        application._save_settings()
+        saved = json.loads(settings_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["filter_pack"], ["P1", "P2"])
+        self.assertEqual(saved["filter_difficulty"],
+                         ["Easy", "Challenge"])
+
     def test_non_string_saved_filters_fall_back_at_startup(self):
         # Proposal 0032 inverts the old pin: a list is now the saved
         # shape, so ["Hard"] seeds the pick; a wholly non-list,

@@ -1,4 +1,9 @@
+import json
+import os
+import subprocess
+import sys
 import unittest
+from pathlib import Path
 from unittest.mock import Mock
 
 from itgmania_library import distribution_panel as dp
@@ -440,6 +445,10 @@ class PickSetTests(unittest.TestCase):
         filt.set_picks(pack=frozenset({"Pack1", "Pack2"}))
         self.assertEqual(self.titles(filt.filter_rows()),
                          ["Song A", "Song B", "Song C"])
+        # AND across dropdowns: pack picks plus a type pick keep
+        # only the row matching both criteria.
+        filt.set_picks(type=frozenset({"dance-double"}))
+        self.assertEqual(self.titles(filt.filter_rows()), ["Song B"])
         filt.set_picks(difficulty=frozenset({"Hard", "Challenge"}),
                        type=frozenset({"dance-single"}))
         self.assertEqual(self.titles(filt.filter_rows()),
@@ -544,12 +553,46 @@ class PickSetTests(unittest.TestCase):
         self.assertEqual(write(frozenset({"Hard"}), difficulty=True),
                          ["Hard"])
         self.assertEqual(write(frozenset()), [])
+        with self.assertRaises(TypeError):
+            write("Hard", difficulty=True)
+        with self.assertRaises(TypeError):
+            write(frozenset({42}))
+
+    def test_picks_for_settings_same_across_hash_seeds(self):
+        # A list(set) implementation can pass in one process by luck;
+        # two hash seeds make the order deterministic or fail.
+        script = (
+            "import json;"
+            "from itgmania_library.library_filter import picks_for_settings;"
+            "print(json.dumps(["
+            "picks_for_settings(frozenset("
+            "{'b', 'A', 'a', 'Pack', 'pack', 'PACK'})),"
+            "picks_for_settings(frozenset("
+            "{'Challenge', 'Hard', 'Easy'}), difficulty=True)]))"
+        )
+        outputs = []
+        for seed in ("1", "2"):
+            env = {**os.environ, "PYTHONHASHSEED": seed}
+            result = subprocess.run(
+                [sys.executable, "-c", script],
+                cwd=Path(__file__).resolve().parents[1],
+                env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            outputs.append(result.stdout.strip())
+        self.assertEqual(outputs[0], outputs[1])
+        self.assertEqual(
+            json.loads(outputs[0]),
+            [["A", "a", "b", "PACK", "Pack", "pack"],
+             ["Easy", "Hard", "Challenge"]])
 
     def test_a_string_getter_raises_in_the_panel(self):
         panel = object.__new__(dp.DistributionPanel)
         panel._get_difficulty = Mock(return_value="All difficulties")
         panel._get_search_text = Mock(return_value="")
         panel._get_favorites_only = Mock(return_value=False)
+        with self.assertRaises(TypeError):
+            panel.clear_chart_filter()
+        panel._get_difficulty = Mock(return_value=frozenset({42}))
         with self.assertRaises(TypeError):
             panel.clear_chart_filter()
 
@@ -565,6 +608,10 @@ class PickSetTests(unittest.TestCase):
             display(frozenset({"hard"}), ["Hard"], "All difficulties",
                     difficulty=True),
             "Hard")
+        with self.assertRaises(TypeError):
+            display("Pack1", ["Pack1"], "All packs")
+        with self.assertRaises(TypeError):
+            display(frozenset({42}), ["Pack1"], "All packs")
 
     def test_combo_selection_replaces_the_set_and_saves(self):
         instance = FilterWiringGuardTests.make_app_and_filter()

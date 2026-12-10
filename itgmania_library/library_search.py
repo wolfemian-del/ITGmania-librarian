@@ -627,6 +627,7 @@ def get_active_chart_filters(difficulty_picks, search_query: str) -> list:
             active.append((metric, " ".join(values[metric])))
     return active
 
+
 __all__ = [
     "CHART_FILTER_FIELDS",
     "NUMERIC_SEARCH_FIELDS",

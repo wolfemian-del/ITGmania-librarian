@@ -107,6 +107,26 @@ class DistributionUITests(unittest.TestCase):
         instance.search_var.set.assert_called_with("meter:11")
         instance.refresh_table.assert_called_once()
 
+    def test_chart_click_and_clear_do_not_save_settings(self):
+        # Proposal 0006 Q2 at the panel handler: a chart click (and
+        # Clear) changes the filter but never saves; the next
+        # unrelated save captures it.
+        panel = object.__new__(dp.DistributionPanel)
+        panel.distribution_metric = Mock(
+            get=Mock(return_value="Difficulty"))
+        panel._get_difficulty = Mock(return_value=frozenset({"Hard"}))
+        panel._get_search_text = Mock(return_value="")
+        panel._get_favorites_only = Mock(return_value=False)
+        panel._apply_chart_filter = Mock()
+        panel._save_settings = Mock()
+        panel._current_dist_bars = [data.ChartBar(0.0, 1.0, "Easy", "Easy")]
+
+        panel._on_chart_click(Mock(xdata=0.1, ydata=0.5))
+        panel.clear_chart_filter()
+
+        self.assertEqual(panel._apply_chart_filter.call_count, 2)
+        panel._save_settings.assert_not_called()
+
     def test_live_tk_distribution_ui(self):
         """Test full live Tkinter UI; skipped when Tk or a display is not available."""
         if app.tk is None:
