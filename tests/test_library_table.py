@@ -69,9 +69,8 @@ def make_filter(rows=()):
     """A real LibraryFilter on _ValueVars, holding the given rows."""
     search_var = _ValueVar("")
     filt = LibraryFilter(
-        search_var, _ValueVar("All packs"), _ValueVar("All types"),
-        _ValueVar("All difficulties"), _ValueVar(False), _ValueVar(False),
-        Mock(), Mock(), Mock(), Mock(), Mock())
+        search_var, _ValueVar(False), _ValueVar(False),
+        frozenset(), frozenset(), frozenset(), Mock(), Mock())
     filt.set_rows(list(rows))
     return filt
 
@@ -1025,6 +1024,10 @@ class RebindingHazardTests(unittest.TestCase):
         instance.pack_var = Mock(get=Mock(return_value="All packs"))
         instance.type_var = Mock(get=Mock(return_value="All types"))
         instance.diff_var = Mock(get=Mock(return_value="All difficulties"))
+        instance._filter = Mock(
+            pack_picks=Mock(return_value=frozenset()),
+            type_picks=Mock(return_value=frozenset()),
+            difficulty_picks=Mock(return_value=frozenset()))
         instance.course_geometry = None
         instance.advanced_search_geometry = None
         instance.song_page_geometry = None
@@ -1148,7 +1151,7 @@ class TableWiringGuardTests(unittest.TestCase):
                         ("Pack2", "dance-single", "Hard"))
         show_rows = Mock()
         table, tree = make_table(rows=rows, show_rows=show_rows)
-        table._filter.pack_var.set("Pack2")
+        table._filter.set_picks(pack=frozenset({"Pack2"}))
         # The pack pick refreshes through the subscription; reset the
         # count so the explicit refresh below is the one pinned.
         show_rows.reset_mock()
@@ -2125,7 +2128,7 @@ class DiffFilterTests(unittest.TestCase):
         before = list(tree._order)
 
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.pack_var.set("B")
+            table._filter.set_picks(pack=frozenset({"B"}))
 
         self.assertEqual(tree.shown_rows(table), [rows[1]])
         self.assertEqual(tree._order, [before[1]])
@@ -2375,7 +2378,7 @@ class DiffChangedKeysTests(unittest.TestCase):
         calls = []
         with patch.object(table_module, "_display_tuple",
                          self._counting_display_tuple(calls)):
-            table._filter.pack_var.set("All packs")
+            table._filter.set_picks(pack=frozenset())
         self.assertEqual(len(calls), 0)
         title_index = list(app.HEADERS).index("Title")
         self.assertEqual(
@@ -2632,7 +2635,7 @@ class DetachDifferentialTests(unittest.TestCase):
         before_values = tree.shown_values()
 
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("Easy")
+            table._filter.set_picks(difficulty=frozenset({"Easy"}))
         self.assertEqual(tree.shown_rows(table),
                          [rows[1], rows[3], rows[5]])
         self.assertEqual(table._tree_item_detached,
@@ -2640,7 +2643,7 @@ class DetachDifferentialTests(unittest.TestCase):
                           before_items[4]})
         inserts = len(tree.insert_calls)
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("All difficulties")
+            table._filter.set_picks(difficulty=frozenset())
 
         self.assertEqual(tree._order, before_items)
         self.assertEqual(tree.shown_values(), before_values)
@@ -2655,16 +2658,16 @@ class DetachDifferentialTests(unittest.TestCase):
         inserts = len(tree.insert_calls)
 
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("Easy")
+            table._filter.set_picks(difficulty=frozenset({"Easy"}))
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("Hard")
+            table._filter.set_picks(difficulty=frozenset({"Hard"}))
         self.assertEqual(tree.shown_rows(table),
                          [rows[0], rows[2], rows[4]])
         self.assertEqual(table._tree_item_detached,
                          {before_items[1], before_items[3],
                           before_items[5]})
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("All difficulties")
+            table._filter.set_picks(difficulty=frozenset())
 
         self.assertEqual(tree._order, before_items)
         self.assertEqual(table._tree_item_detached, set())
@@ -2700,14 +2703,14 @@ class DetachDeleteVsDetachTests(unittest.TestCase):
         inserts = len(tree.insert_calls)
 
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("Easy")
+            table._filter.set_picks(difficulty=frozenset({"Easy"}))
         self.assertEqual(tree.shown_rows(table), [rows[1]])
         self.assertIn(before[0], tree._items)
         self.assertIn(before[2], tree._items)
         self.assertEqual(table._tree_item_detached,
                          {before[0], before[2]})
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("All difficulties")
+            table._filter.set_picks(difficulty=frozenset())
 
         self.assertEqual(tree._order, before)
         self.assertEqual(len(tree.insert_calls), inserts)
@@ -2752,7 +2755,7 @@ class DetachSelectionTests(unittest.TestCase):
                       tree.item(before[0], "tags"))
 
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("Easy")
+            table._filter.set_picks(difficulty=frozenset({"Easy"}))
 
         self.assertEqual(tree.selection(), ())
         self.assertEqual(table._tree_tint.items, set())
@@ -2764,7 +2767,7 @@ class DetachSelectionTests(unittest.TestCase):
         self.assertNotIn(row_tints.SELECTED_ROW_TAG,
                          tree.item(before[0], "tags"))
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("All difficulties")
+            table._filter.set_picks(difficulty=frozenset())
 
         # The same item id comes back, but unselected: the selection
         # was dropped at detach, not remembered — and the white tag
@@ -2794,7 +2797,7 @@ class DetachSelectionTests(unittest.TestCase):
         # Narrow to Hard with a zero budget: the walk places one item
         # and schedules a continuation — the walk is now in flight.
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 0):
-            table._filter.diff_var.set("Hard")
+            table._filter.set_picks(difficulty=frozenset({"Hard"}))
         continuation = table._parent.after.call_args.args[1]
         # Select the victim mid-walk, the way a user click would (real
         # Tk fires <<TreeviewSelect>>; the fake has no event dispatch,
@@ -2815,13 +2818,13 @@ class DetachSelectionTests(unittest.TestCase):
         # Narrow to Easy: the victim is detached. forget() takes the
         # tag off, and the tracker drops it with the detach.
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("Easy")
+            table._filter.set_picks(difficulty=frozenset({"Easy"}))
         self.assertIn(victim, table._tree_item_detached)
         self.assertNotIn(row_tints.SELECTED_ROW_TAG,
                          tree.item(victim, "tags"))
         # Widen to All: the victim comes back unselected and untagged.
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("All difficulties")
+            table._filter.set_picks(difficulty=frozenset())
         self.assertIn(victim, tree.get_children())
         self.assertNotIn(victim, tree.selection())
         self.assertNotIn(row_tints.SELECTED_ROW_TAG,
@@ -2843,7 +2846,7 @@ class DetachSelectionTests(unittest.TestCase):
         # Narrow to Hard with a zero budget: the walk places one item
         # and schedules a continuation — the walk is now in flight.
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 0):
-            table._filter.diff_var.set("Hard")
+            table._filter.set_picks(difficulty=frozenset({"Hard"}))
         continuation = table._parent.after.call_args.args[1]
         # Select the victim mid-walk, the way a user click would (real
         # Tk fires <<TreeviewSelect>>; the fake has no event dispatch,
@@ -2952,7 +2955,7 @@ class DetachSelectionTests(unittest.TestCase):
         inserts = len(tree.insert_calls)
 
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("Easy")
+            table._filter.set_picks(difficulty=frozenset({"Easy"}))
         # The colliding song's rows are gone from the tree entirely
         # (deleted as a block, D8), not detached — and the survivor
         # is visible, so nothing is detached at all.
@@ -2961,7 +2964,7 @@ class DetachSelectionTests(unittest.TestCase):
         self.assertNotIn(before[1], tree._items)
         self.assertEqual(table._tree_item_detached, set())
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("All difficulties")
+            table._filter.set_picks(difficulty=frozenset())
 
         # The colliding song comes back as fresh items; the survivor
         # keeps its item id.
@@ -3017,7 +3020,7 @@ class DetachFocusTests(unittest.TestCase):
         tree.focus(before[0])
 
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("Easy")
+            table._filter.set_picks(difficulty=frozenset({"Easy"}))
         # Focus moves to the first visible row, not to the detached
         # one — and Enter on that visible row opens it, which the
         # openable-again test below covers.
@@ -3031,9 +3034,9 @@ class DetachFocusTests(unittest.TestCase):
         tree.focus(before[0])
 
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("Easy")
+            table._filter.set_picks(difficulty=frozenset({"Easy"}))
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("All difficulties")
+            table._filter.set_picks(difficulty=frozenset())
         tree.focus(before[0])
         open_row = Mock()
         table._on_open_row = open_row
@@ -3046,7 +3049,7 @@ class DetachFocusTests(unittest.TestCase):
         before = list(tree._order)
 
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("Easy")
+            table._filter.set_picks(difficulty=frozenset({"Easy"}))
         # The focus gate: even if a stale focus lands on a detached
         # item, Enter must not open it.
         tree.focus(before[0])
@@ -3069,7 +3072,7 @@ class DetachOnlyDetachedTests(unittest.TestCase):
         tree.focus(before[0])
 
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("Challenge")
+            table._filter.set_picks(difficulty=frozenset({"Challenge"}))
         self.assertEqual(tree.shown_rows(table), [])
         self.assertEqual(tree.get_children(), ())
         self.assertEqual(table._tree_item_detached, set(before))
@@ -3083,7 +3086,7 @@ class DetachOnlyDetachedTests(unittest.TestCase):
         table._invoke_open_row()
         open_row.assert_not_called()
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("All difficulties")
+            table._filter.set_picks(difficulty=frozenset())
 
         self.assertEqual(tree._order, before)
         self.assertEqual(table._tree_item_detached, set())
@@ -3102,7 +3105,7 @@ class DetachSyncLoadTests(unittest.TestCase):
         before = list(tree._order)
 
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("Easy")
+            table._filter.set_picks(difficulty=frozenset({"Easy"}))
         instance = object.__new__(app.LibraryApp)
         instance._table = table
         instance._filter = table._filter
@@ -3121,7 +3124,7 @@ class DetachSyncLoadTests(unittest.TestCase):
             instance._on_library_changed(rows, preserve_selection=True,
                                          changed_keys=changed)
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("All difficulties")
+            table._filter.set_picks(difficulty=frozenset())
 
         self.assertEqual(tree._order, before)
         shown = tree.shown_values()
@@ -3137,7 +3140,7 @@ class DetachSyncLoadTests(unittest.TestCase):
         before = list(tree._order)
 
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("Easy")
+            table._filter.set_picks(difficulty=frozenset({"Easy"}))
         # A fresh load: P01 is gone, the survivors are fresh dicts
         # with a changed Meter on P00.
         fresh = [dict(rows[0], Meter=12), rows[2], rows[3]]
@@ -3151,7 +3154,7 @@ class DetachSyncLoadTests(unittest.TestCase):
         self.assertEqual(table._tree_item_rows[before[0]], fresh[0])
         self.assertIs(table._tree_item_rows[before[0]], fresh[0])
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("All difficulties")
+            table._filter.set_picks(difficulty=frozenset())
 
         self.assertEqual(tree._order, [before[0], before[2], before[3]])
         self.assertIs(table._tree_item_rows[before[0]], fresh[0])
@@ -3165,7 +3168,7 @@ class DetachSyncLoadTests(unittest.TestCase):
         before = list(tree._order)
 
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("Easy")
+            table._filter.set_picks(difficulty=frozenset({"Easy"}))
         writes = []
         real_item = tree.item
 
@@ -3176,16 +3179,16 @@ class DetachSyncLoadTests(unittest.TestCase):
 
         with patch.object(tree, "item", counting_item), patch.object(
                 table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("All difficulties")
+            table._filter.set_picks(difficulty=frozenset())
         self.assertEqual(writes, [])
 
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("Easy")
+            table._filter.set_picks(difficulty=frozenset({"Easy"}))
         rows[0]["Grade"] = "AA"
         writes.clear()
         with patch.object(tree, "item", counting_item), patch.object(
                 table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("All difficulties")
+            table._filter.set_picks(difficulty=frozenset())
         self.assertEqual(writes, [before[0]])
         shown = tree.shown_values()
         self.assertEqual(shown[0][HEADERS.index("Grade")],
@@ -3205,11 +3208,11 @@ class DetachSyncLoadTests(unittest.TestCase):
         before = list(tree._order)
 
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("Easy")
+            table._filter.set_picks(difficulty=frozenset({"Easy"}))
         table._tree_item_rows[before[0]] = dict(rows[0], Meter=99)
 
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("All difficulties")
+            table._filter.set_picks(difficulty=frozenset())
 
         self.assertIs(table._tree_item_rows[before[0]], rows[0])
         shown = tree.shown_values()
@@ -3270,7 +3273,7 @@ class DetachCancellationTests(unittest.TestCase):
         rows = detach_spec_rows(61, easy_indices=set(range(51, 61)))
         table, tree = load_detach_table(rows)
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("Easy")
+            table._filter.set_picks(difficulty=frozenset({"Easy"}))
         return table, tree, rows
 
     def _cancel_and_supersede(self):
@@ -3278,7 +3281,7 @@ class DetachCancellationTests(unittest.TestCase):
         moves_before = len(tree.move_calls)
         set_children_before = len(tree.set_children_calls)
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 0):
-            table._filter.diff_var.set("All difficulties")
+            table._filter.set_picks(difficulty=frozenset())
         # The widen stopped after one reattach and scheduled a
         # continuation; a superseding refresh narrows to Hard instead
         # of finishing the widen. The stale continuation is for the
@@ -3290,7 +3293,7 @@ class DetachCancellationTests(unittest.TestCase):
                           table._tree_item_rows.items() if row is rows[0])
         continuation = table._parent.after.call_args.args[1]
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("Hard")
+            table._filter.set_picks(difficulty=frozenset({"Hard"}))
         children = list(tree.get_children())
         order = list(table._tree_item_order)
         detached = set(table._tree_item_detached)
@@ -3326,7 +3329,7 @@ class DetachTriggerTests(unittest.TestCase):
         before = (len(tree.set_children_calls), len(tree.move_calls),
                   len(tree.index_calls), len(tree.insert_calls))
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("All difficulties")
+            table._filter.set_picks(difficulty=frozenset())
         after = (len(tree.set_children_calls), len(tree.move_calls),
                  len(tree.index_calls), len(tree.insert_calls))
         return tuple(b - a for a, b in zip(before, after))
@@ -3335,7 +3338,7 @@ class DetachTriggerTests(unittest.TestCase):
         rows = detach_spec_rows(120, easy_indices=set(range(1, 120, 2)))
         table, tree = load_detach_table(rows)
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("Easy")
+            table._filter.set_picks(difficulty=frozenset({"Easy"}))
         tree.set_children_calls.clear()
         tree.move_calls.clear()
         tree.index_calls.clear()
@@ -3352,7 +3355,7 @@ class DetachTriggerTests(unittest.TestCase):
         rows = detach_spec_rows(110, easy_indices=set(range(10)))
         table, tree = load_detach_table(rows)
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("Easy")
+            table._filter.set_picks(difficulty=frozenset({"Easy"}))
 
         set_children, moves, index_reads, inserts = \
             self.widen_and_count(table, tree)
@@ -3366,7 +3369,7 @@ class DetachTriggerTests(unittest.TestCase):
         table, tree = load_detach_table(rows)
         before = list(tree._order)
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("Easy")
+            table._filter.set_picks(difficulty=frozenset({"Easy"}))
         moves_before = len(tree.move_calls)
 
         set_children, moves, index_reads, inserts = \
@@ -3385,7 +3388,7 @@ class DetachTriggerTests(unittest.TestCase):
         rows = detach_spec_rows(60, easy_indices=set(range(50, 60)))
         table, tree = load_detach_table(rows)
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("Easy")
+            table._filter.set_picks(difficulty=frozenset({"Easy"}))
 
         set_children, moves, index_reads, inserts = \
             self.widen_and_count(table, tree)
@@ -3400,7 +3403,7 @@ class DetachTriggerTests(unittest.TestCase):
         rows = detach_spec_rows(61, easy_indices=set(range(51, 61)))
         table, tree = load_detach_table(rows)
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("Easy")
+            table._filter.set_picks(difficulty=frozenset({"Easy"}))
 
         set_children, moves, index_reads, inserts = \
             self.widen_and_count(table, tree)
@@ -3423,7 +3426,7 @@ class DetachResetTests(unittest.TestCase):
         table._tree_tint.note_selected(before[1])
         tree.focus(before[1])
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("Easy")
+            table._filter.set_picks(difficulty=frozenset({"Easy"}))
 
         table.reset_table_state()
 
@@ -3447,12 +3450,12 @@ class DetachCountLabelTests(unittest.TestCase):
         rows = detach_spec_rows(110, easy_indices=set(range(10)))
         table, tree = load_detach_table(rows)
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
-            table._filter.diff_var.set("Easy")
+            table._filter.set_picks(difficulty=frozenset({"Easy"}))
         table.count_label.set.reset_mock()
         # A zero budget stops after the first position, so the
         # "Loading…" label is visible mid-walk.
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 0):
-            table._filter.diff_var.set("All difficulties")
+            table._filter.set_picks(difficulty=frozenset())
         table.count_label.set.assert_called_with("Loading 1 of 110 charts…")
         continuation = table._parent.after.call_args.args[1]
         with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):

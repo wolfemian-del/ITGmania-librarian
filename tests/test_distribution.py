@@ -200,7 +200,7 @@ class DistributionTests(unittest.TestCase):
             {"Difficulty": "challenge"},  # case-insensitive
             {"Difficulty": "Hard"},
         ]
-        dist = data.aggregate_difficulty_distribution(rows, active_val="Challenge")
+        dist = data.aggregate_difficulty_distribution(rows, active_keys=frozenset({"challenge"}))
         counts = {item[0]: item[1] for item in dist}
         actives = {item[0]: item[3] for item in dist}
 
@@ -362,20 +362,17 @@ class DistributionTests(unittest.TestCase):
             {"Difficulty": ""},
         ]
         filter_ = LibraryFilter(
-            _StandInVar(""), _StandInVar("All packs"),
-            _StandInVar("All types"),
-            _StandInVar("All difficulties"), _StandInVar(False),
-            _StandInVar(False),
-            _StandInEntry(), None, None, None, None)
+            _StandInVar(""), _StandInVar(False), _StandInVar(False),
+            frozenset(), frozenset(), frozenset(),
+            _StandInEntry(), None)
         filter_.set_rows(rows)
         for label, count, token, _ in data.aggregate_difficulty_distribution(rows):
             difficulty, query = data.chart_click_decision(
-                "Difficulty", token, "All difficulties", "")
+                "Difficulty", token, frozenset(), "")
             filter_.apply_chart_filter(difficulty=difficulty, query=query)
             self.assertEqual(
                 len(filter_.filter_rows()), count, f"bar {label}")
-            filter_.apply_chart_filter(
-                difficulty="All difficulties", query="")
+            filter_.apply_chart_filter(difficulty=frozenset(), query="")
 
     def test_replace_search_directive_with_several_values(self):
         res = search.replace_search_directive("Smiley bpm:150 meter:11", "bpm", (">=120", "<140"))
@@ -422,20 +419,21 @@ class DistributionTests(unittest.TestCase):
 
     def test_get_active_chart_filters_lists_every_active_chart_filter(self):
         self.assertEqual(
-            search.get_active_chart_filters("Hard", "Smiley meter:11 bpm:>=120 bpm:<140"),
-            [("Difficulty", "Hard"), ("Meter", "11"), ("BPM", ">=120 <140")],
+            search.get_active_chart_filters(
+                frozenset({"Hard"}), "Smiley meter:11 bpm:>=120 bpm:<140"),
+            [("Difficulty", ("Hard",)), ("Meter", "11"), ("BPM", ">=120 <140")],
         )
-        # A diff: directive counts when the dropdown is not set.
+        # A diff: directive counts when no difficulty is picked.
         self.assertEqual(
-            search.get_active_chart_filters("All difficulties", "diff:Challenge"),
-            [("Difficulty", "Challenge")],
+            search.get_active_chart_filters(frozenset(), "diff:Challenge"),
+            [("Difficulty", ("Challenge",))],
         )
-        # The dropdown wins over a diff: directive; empty values (half-typed "bpm:") are ignored.
+        # The pick set wins over a diff: directive; empty values (half-typed "bpm:") are ignored.
         self.assertEqual(
-            search.get_active_chart_filters("Hard", "diff:Challenge bpm:"),
-            [("Difficulty", "Hard")],
+            search.get_active_chart_filters(frozenset({"Hard"}), "diff:Challenge bpm:"),
+            [("Difficulty", ("Hard",))],
         )
-        self.assertEqual(search.get_active_chart_filters("All difficulties", "Smiley"), [])
+        self.assertEqual(search.get_active_chart_filters(frozenset(), "Smiley"), [])
 
     def test_distribution_summary_stats(self):
         rows = [
@@ -593,61 +591,108 @@ class ChartClickLogicTests(unittest.TestCase):
 
     def test_click_decision_meter_set_and_toggle_off(self):
         self.assertEqual(
-            data.chart_click_decision("Meter", "11", "All difficulties", "Smiley"),
+            data.chart_click_decision("Meter", "11", frozenset(), "Smiley"),
             (None, "Smiley meter:11"))
         self.assertEqual(
-            data.chart_click_decision("Meter", "11", "All difficulties", "Smiley meter:11"),
+            data.chart_click_decision("Meter", "11", frozenset(), "Smiley meter:11"),
             (None, "Smiley"))
         # A hand-typed equivalent filter still toggles off.
         self.assertEqual(
-            data.chart_click_decision("Meter", "11", "All difficulties", "Smiley meter:11.0"),
+            data.chart_click_decision("Meter", "11", frozenset(), "Smiley meter:11.0"),
             (None, "Smiley"))
 
-    def test_click_decision_difficulty_writes_the_dropdown(self):
-        # Setting a difficulty writes only the dropdown; the query is untouched.
+    def test_click_decision_difficulty_writes_the_pick_set(self):
+        # Setting a difficulty writes only the pick set; the query is untouched.
         self.assertEqual(
-            data.chart_click_decision("Difficulty", "Hard", "All difficulties", "Smiley"),
-            ("Hard", None))
-        # A redundant diff directive is removed, and only then is the query written.
+            data.chart_click_decision("Difficulty", "Hard", frozenset(), "Smiley"),
+            (frozenset({"Hard"}), None))
+        # Any diff directive is removed, and only then is the query written.
         self.assertEqual(
-            data.chart_click_decision("Difficulty", "Hard", "All difficulties", "Smiley diff:easy"),
-            ("Hard", "Smiley"))
+            data.chart_click_decision("Difficulty", "Hard", frozenset(), "Smiley diff:easy"),
+            (frozenset({"Hard"}), "Smiley"))
         # Clicking the active difficulty toggles it off.
         self.assertEqual(
-            data.chart_click_decision("Difficulty", "Hard", "Hard", "Smiley"),
-            ("All difficulties", None))
+            data.chart_click_decision("Difficulty", "Hard", frozenset({"Hard"}), "Smiley"),
+            (frozenset(), None))
         self.assertEqual(
-            data.chart_click_decision("Difficulty", "Hard", "All difficulties", "Smiley diff:hard"),
-            ("All difficulties", "Smiley"))
+            data.chart_click_decision("Difficulty", "Hard", frozenset(), "Smiley diff:hard"),
+            (frozenset(), "Smiley"))
 
     def test_click_decision_bpm_pair_set_and_toggle_off(self):
         token = (">=120", "<140")
         self.assertEqual(
-            data.chart_click_decision("BPM", token, "All difficulties", "Smiley bpm:150"),
+            data.chart_click_decision("BPM", token, frozenset(), "Smiley bpm:150"),
             (None, "Smiley bpm:>=120 bpm:<140"))
         self.assertEqual(
-            data.chart_click_decision("BPM", token, "All difficulties", "Smiley bpm:>=120 bpm:<140"),
+            data.chart_click_decision("BPM", token, frozenset(), "Smiley bpm:>=120 bpm:<140"),
             (None, "Smiley"))
+
+    def test_stage1_bar_click_replaces_or_clears_a_multi_pick_set(self):
+        # Proposal 0032 stage 1: toggling is stage 2. With several
+        # difficulties picked (hand-edited settings), a click on an
+        # unpicked bar replaces the set and a click on a picked bar
+        # clears it, exactly the single-pick behaviour.
+        picks = frozenset({"Hard", "Challenge"})
+        self.assertEqual(
+            data.chart_click_decision("Difficulty", "Easy", picks, "Smiley"),
+            (frozenset({"Easy"}), None))
+        self.assertEqual(
+            data.chart_click_decision("Difficulty", "Hard", picks, "Smiley"),
+            (frozenset(), None))
+
+    def test_directive_only_click_replaces_or_clears(self):
+        # The diff:-only rule: a different bar replaces the directive
+        # with that pick; the directive's own bar clears it. A
+        # substring directive (diff:ch) is not its own bar.
+        self.assertEqual(
+            data.chart_click_decision(
+                "Difficulty", "Challenge", frozenset(), "diff:ch"),
+            (frozenset({"Challenge"}), ""))
+        self.assertEqual(
+            data.chart_click_decision(
+                "Difficulty", "Hard", frozenset(), "diff:hard"),
+            (frozenset(), ""))
+
+    def test_active_difficulty_value_is_a_tuple_in_display_order(self):
+        self.assertEqual(
+            search.get_active_chart_filters(
+                frozenset({"Challenge", "Beginner", "Hard", "Zed",
+                           "Easy"}), ""),
+            [("Difficulty",
+              ("Beginner", "Easy", "Hard", "Challenge", "Zed"))])
+        with self.assertRaises(TypeError):
+            search.get_active_chart_filters("Hard", "")
+
+    def test_aggregate_highlights_every_picked_bar(self):
+        rows = [{"Difficulty": "Hard"}, {"Difficulty": "Challenge"},
+                {"Difficulty": "Easy"}]
+        items = data.aggregate_difficulty_distribution(
+            rows, active_keys=frozenset({"hard", "challenge"}))
+        self.assertEqual(
+            [label for label, _c, _t, active in items if active],
+            ["Hard", "Challenge"])
+        with self.assertRaises(TypeError):
+            data.aggregate_difficulty_distribution(rows, active_keys="hard")
 
     def test_clear_decision(self):
         # Nothing active: the complete no-op.
-        self.assertIsNone(data.chart_clear_decision("All difficulties", "Smiley"))
+        self.assertIsNone(data.chart_clear_decision(frozenset(), "Smiley"))
         # Difficulty and query filters together.
         self.assertEqual(
-            data.chart_clear_decision("Hard", "Smiley meter:11"),
-            ("All difficulties", "Smiley"))
-        # Query filters only: the dropdown is not written.
+            data.chart_clear_decision(frozenset({"Hard"}), "Smiley meter:11"),
+            (frozenset(), "Smiley"))
+        # Query filters only: the pick set is not written.
         self.assertEqual(
-            data.chart_clear_decision("All difficulties", "Smiley meter:11 bpm:>=120 bpm:<140"),
+            data.chart_clear_decision(frozenset(), "Smiley meter:11 bpm:>=120 bpm:<140"),
             (None, "Smiley"))
         # Difficulty active through a directive is reset the same way.
         self.assertEqual(
-            data.chart_clear_decision("All difficulties", "Smiley diff:hard meter:11"),
-            ("All difficulties", "Smiley"))
-        # The dropdown alone: the query is still written, with its (unchanged) stripped text.
+            data.chart_clear_decision(frozenset(), "Smiley diff:hard meter:11"),
+            (frozenset(), "Smiley"))
+        # The pick set alone: the query is still written, with its (unchanged) stripped text.
         self.assertEqual(
-            data.chart_clear_decision("Hard", "Smiley"),
-            ("All difficulties", "Smiley"))
+            data.chart_clear_decision(frozenset({"Hard"}), "Smiley"),
+            (frozenset(), "Smiley"))
 
 
 @unittest.skipUnless(importlib.util.find_spec("matplotlib"), "matplotlib is not installed")

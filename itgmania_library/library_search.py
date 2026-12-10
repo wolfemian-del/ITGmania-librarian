@@ -37,6 +37,7 @@ import math
 import shlex
 
 from itgmania_library.library_constants import (
+    DIFFICULTY_ORDER,
     GRADE_NAMES,
     GRADE_RANK,
     RADAR_COUNT_FIELDS,
@@ -586,13 +587,21 @@ def replace_search_directive(query: str, directive_prefix: str, new_value: str |
 CHART_FILTER_FIELDS = {"Difficulty": "difficulty", "Meter": "meter", "BPM": "bpm"}
 
 
-def get_active_chart_filters(diff_filter: str, search_query: str) -> list[tuple[str, str]]:
+def get_active_chart_filters(difficulty_picks, search_query: str) -> list:
     """Return [(metric_name, active_value), ...] for every chart metric currently filtering the table.
 
-    Order is Difficulty, Meter, BPM. The difficulty combobox takes precedence over a diff: directive.
-    When a field has several directives (bpm:>=120 bpm:<140) their values are joined with spaces,
-    which is the same text filter_token_text gives for a BPM bar.
+    Order is Difficulty, Meter, BPM. The difficulty pick set takes
+    precedence over a diff: directive. The Difficulty value is
+    structured, never banner text (proposal 0032): the picks as a
+    tuple in display order, or — when the active difficulty comes
+    only from a diff: directive — a one-element tuple of the
+    directive's text. Meter and BPM values stay strings; when a
+    field has several directives (bpm:>=120 bpm:<140) their values
+    are joined with spaces, which is the same text filter_token_text
+    gives for a BPM bar. A str difficulty_picks raises TypeError.
     """
+    if isinstance(difficulty_picks, str):
+        raise TypeError("difficulty picks must be a set of names, not a string")
     values: dict[str, list[str]] = {metric: [] for metric in CHART_FILTER_FIELDS}
     metric_by_field = {field: metric for metric, field in CHART_FILTER_FIELDS.items()}
     for field, val in parse_search_query(search_query).get("directives", []):
@@ -600,10 +609,19 @@ def get_active_chart_filters(diff_filter: str, search_query: str) -> list[tuple[
             values[metric_by_field[field]].append(val)
 
     active = []
-    if diff_filter and diff_filter != "All difficulties":
-        active.append(("Difficulty", diff_filter))
+    if difficulty_picks:
+        # Display order without importing the formatter: the known
+        # difficulties in DIFFICULTY_ORDER, the rest after, by name.
+        rank = {name.casefold(): index
+                for index, name in enumerate(DIFFICULTY_ORDER)}
+        ordered = sorted(
+            difficulty_picks,
+            key=lambda name: (rank.get(name.strip().casefold(),
+                                       len(DIFFICULTY_ORDER)),
+                              name.strip().casefold(), name))
+        active.append(("Difficulty", tuple(ordered)))
     elif values["Difficulty"]:
-        active.append(("Difficulty", " ".join(values["Difficulty"])))
+        active.append(("Difficulty", (" ".join(values["Difficulty"]),)))
     for metric in ("Meter", "BPM"):
         if values[metric]:
             active.append((metric, " ".join(values[metric])))

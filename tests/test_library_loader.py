@@ -2024,10 +2024,15 @@ class LoaderFilterPersistenceTests(unittest.TestCase):
         # The real filter, built from the app's variables the way _build
         # builds it; it installs the variable traces itself.
         instance._filter = app.LibraryFilter(
-            instance.search_var, instance.pack_var, instance.type_var,
-            instance.diff_var, instance.scored_var, instance.favorites_var,
-            instance.search_entry, instance.pack_filter,
-            instance.type_filter, instance.diff_filter, instance.root)
+            instance.search_var, instance.scored_var,
+            instance.favorites_var,
+            app.read_saved_picks(instance.pack_var.get(), "All packs"),
+            app.read_saved_picks(instance.type_var.get(), "All types"),
+            app.read_saved_picks(instance.diff_var.get(),
+                                 "All difficulties"),
+            instance.search_entry, instance.root)
+        instance._filter_choices = ([], [], [])
+        instance._filter.subscribe(instance._sync_filter_combos)
         instance._filter.subscribe(instance.refresh_table)
         instance.course_builder = None
         return instance
@@ -2107,7 +2112,7 @@ class LoaderFilterPersistenceTests(unittest.TestCase):
         loaded = make_loader(app=instance)
         first = self.rows(("Pack1", "dance-single", "Hard"), ("Pack2", "dance-single", "Hard"))
         loaded._loaded(first, len(first), from_cache=True, refreshed_at="2026-01-01T00:00:00")
-        instance.pack_var.set("Pack2")
+        instance._filter.set_picks(pack=frozenset({"Pack2"}))
 
         second = self.rows(("Pack2", "dance-single", "Hard"), ("Pack3", "dance-single", "Hard"))
         loaded._loaded(second, len(second), from_cache=True, refreshed_at="2026-01-01T00:00:00")
@@ -2124,12 +2129,13 @@ class LoaderFilterPersistenceTests(unittest.TestCase):
             settings_path = Path(directory) / "settings.json"
             settings_path.write_text(json.dumps({"filter_pack": "Gone Pack"}), encoding="utf-8")
             instance = self.make_loaded_instance()
-            # Seed the variable from the real settings file through the
-            # real reader, the way __init__ seeds it at startup.
+            # Seed the pick set from the real settings file through
+            # the real reader, the way __init__ seeds it at startup.
             instance.settings_path = settings_path
             instance._settings_store = stores.SettingsStore(settings_path)
             seeded = instance._settings_store.load()
-            instance.pack_var.set(seeded.get("filter_pack", "All packs"))
+            instance._filter.set_picks(pack=app.read_saved_picks(
+                seeded.get("filter_pack"), "All packs"))
             rows = self.rows(("Pack1", "dance-single", "Hard"))
             loaded = make_loader(app=instance)
             loaded._loaded(rows, len(rows), from_cache=True, refreshed_at="2026-01-01T00:00:00")
@@ -2139,7 +2145,7 @@ class LoaderFilterPersistenceTests(unittest.TestCase):
             instance._save_settings()
 
             saved = json.loads(settings_path.read_text(encoding="utf-8"))
-        self.assertEqual(saved["filter_pack"], "All packs")
+        self.assertEqual(saved["filter_pack"], [])
 
     def test_seeded_value_survives_a_startup_that_never_loads(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2188,10 +2194,15 @@ class LoadDeliversRowsTests(unittest.TestCase):
         instance.type_filter = Mock()
         instance.diff_filter = Mock()
         instance._filter = app.LibraryFilter(
-            instance.search_var, instance.pack_var, instance.type_var,
-            instance.diff_var, instance.scored_var, instance.favorites_var,
-            instance.search_entry, instance.pack_filter,
-            instance.type_filter, instance.diff_filter, instance.root)
+            instance.search_var, instance.scored_var,
+            instance.favorites_var,
+            app.read_saved_picks(instance.pack_var.get(), "All packs"),
+            app.read_saved_picks(instance.type_var.get(), "All types"),
+            app.read_saved_picks(instance.diff_var.get(),
+                                 "All difficulties"),
+            instance.search_entry, instance.root)
+        instance._filter_choices = ([], [], [])
+        instance._filter.subscribe(instance._sync_filter_combos)
         instance.distribution_panel = Mock()
         instance.rows = [
             {"Title": "Song A", "Pack": "Pack1", "Type": "dance-single",
@@ -2287,18 +2298,20 @@ class LoadBatchesFilterChangesTests(unittest.TestCase):
         instance.search_entry = Mock()
         instance.root = Mock()
         instance._filter = app.LibraryFilter(
-            instance.search_var, instance.pack_var, instance.type_var,
-            instance.diff_var, instance.scored_var, instance.favorites_var,
-            instance.search_entry, instance.pack_filter,
-            instance.type_filter, instance.diff_filter, instance.root)
+            instance.search_var, instance.scored_var,
+            instance.favorites_var,
+            app.read_saved_picks(instance.pack_var.get(), "All packs"),
+            app.read_saved_picks(instance.type_var.get(), "All types"),
+            app.read_saved_picks(instance.diff_var.get(),
+                                 "All difficulties"),
+            instance.search_entry, instance.root)
+        instance._filter_choices = ([], [], [])
+        instance._filter.subscribe(instance._sync_filter_combos)
         instance._filter.subscribe(instance.refresh_table)
         instance.course_builder = None  # declared in __init__ since the split; this fake predates it
-        # Tk would run the write traces on each set; simulate them the way
-        # the long-standing _loaded pinning test does.
-        refresh = instance._filter._refresh_unless_batching
-        instance.diff_var.set.side_effect = lambda *args: refresh()
-        instance.pack_var.set.side_effect = lambda *args: refresh()
-        instance.type_var.set.side_effect = lambda *args: refresh()
+        # The combobox display variables carry no traces now
+        # (proposal 0032); the batch exit's one notification syncs
+        # them and refreshes the table.
         loaded = make_loader(app=instance)
 
         rows = [

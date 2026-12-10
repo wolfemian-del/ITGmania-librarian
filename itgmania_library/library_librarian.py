@@ -52,7 +52,14 @@ from itgmania_library import theme
 from itgmania_library.advanced_search import AdvancedSearch
 from itgmania_library.course_builder import CourseBuilder
 from itgmania_library.data_paths_dialog import DataPathsDialog
-from itgmania_library.library_filter import LibraryFilter
+from itgmania_library.library_filter import (
+    LibraryFilter,
+    checked_picks,
+    compute_choices,
+    difficulty_key,
+    picks_for_settings,
+    read_saved_picks,
+)
 from itgmania_library.library_loader import LibraryLoader
 from itgmania_library.library_media import (
     SongPreviewPlayer,
@@ -363,12 +370,26 @@ class LibraryApp:
         self.install_songs_var = tk.StringVar(value=self.saved_settings.get(
             "install_songs_dir", ""))
         self.search_var = tk.StringVar()
-        saved_pack = self.saved_settings.get("filter_pack")
-        self.pack_var = tk.StringVar(value=saved_pack if isinstance(saved_pack, str) else "All packs")
-        saved_type = self.saved_settings.get("filter_type")
-        self.type_var = tk.StringVar(value=saved_type if isinstance(saved_type, str) else "All types")
-        saved_difficulty = self.saved_settings.get("filter_difficulty")
-        self.diff_var = tk.StringVar(value=saved_difficulty if isinstance(saved_difficulty, str) else "All difficulties")
+        # The dropdown pick sets (proposal 0032), read from settings
+        # here and handed to the filter in _build; the filter owns
+        # them from then on. Stage 1 keeps the comboboxes behind a
+        # small adapter: pack_var/type_var/diff_var are only what the
+        # comboboxes display (one value: the first pick, or the
+        # "All …" label when the set is empty).
+        self._initial_pack_picks = read_saved_picks(
+            self.saved_settings.get("filter_pack"), "All packs")
+        self._initial_type_picks = read_saved_picks(
+            self.saved_settings.get("filter_type"), "All types")
+        self._initial_difficulty_picks = read_saved_picks(
+            self.saved_settings.get("filter_difficulty"),
+            "All difficulties")
+        self.pack_var = tk.StringVar(value=self._combo_display(
+            self._initial_pack_picks, [], "All packs"))
+        self.type_var = tk.StringVar(value=self._combo_display(
+            self._initial_type_picks, [], "All types"))
+        self.diff_var = tk.StringVar(value=self._combo_display(
+            self._initial_difficulty_picks, [], "All difficulties",
+            difficulty=True))
         self.scored_var = tk.BooleanVar(value=False)
         # Favorites only (Proposal 0030) is a session lens like Scored
         # only: it starts off and is not persisted.
@@ -427,6 +448,9 @@ class LibraryApp:
         self.pack_filter = None
         self.type_filter = None
         self.diff_filter = None
+        # The dropdown choice lists from the last load (proposal
+        # 0032), for the combobox adapter's display order.
+        self._filter_choices = ([], [], [])
         self.dist_button = None
         self.content_frame = None
         # The profile selector (proposal 0027, D3), built in _build:
@@ -639,10 +663,17 @@ class LibraryApp:
         self.type_filter.pack(side="left", padx=scale_pixels(4, self._dpi_scale))
         self.diff_filter = self._combo(bar, self.diff_var, ["All difficulties"])
         self.diff_filter.pack(side="left", padx=scale_pixels(4, self._dpi_scale))
-        # A pick in any filter dropdown saves the settings at once (proposal
-        # 0006); _save_settings accepts the event the binding passes.
-        for combo in (self.pack_filter, self.type_filter, self.diff_filter):
-            combo.bind("<<ComboboxSelected>>", self._save_settings)
+        # A pick in any filter dropdown replaces that pick set and
+        # saves the settings at once (proposals 0006, 0032 stage 1).
+        self.pack_filter.bind(
+            "<<ComboboxSelected>>",
+            lambda _event: self._on_filter_combo_selected("pack"))
+        self.type_filter.bind(
+            "<<ComboboxSelected>>",
+            lambda _event: self._on_filter_combo_selected("type"))
+        self.diff_filter.bind(
+            "<<ComboboxSelected>>",
+            lambda _event: self._on_filter_combo_selected("difficulty"))
         tk.Checkbutton(bar, text="Scored only", variable=self.scored_var, bg=theme.BG_WINDOW, fg=theme.TEXT_LABEL,
                        activebackground=theme.BG_WINDOW, activeforeground=theme.TEXT_ON_ACCENT, selectcolor=theme.BG_INPUT,
                        font=theme.FONT_BODY).pack(side="left", padx=scale_pixels(9, self._dpi_scale))
@@ -662,9 +693,14 @@ class LibraryApp:
         # widgets it takes exist. It installs the variable traces itself; the app
         # subscribes the table refresh to its change notification.
         self._filter = LibraryFilter(
-            self.search_var, self.pack_var, self.type_var, self.diff_var,
-            self.scored_var, self.favorites_var,
-            self.search_entry, self.pack_filter, self.type_filter, self.diff_filter, self.root)
+            self.search_var, self.scored_var, self.favorites_var,
+            self._initial_pack_picks, self._initial_type_picks,
+            self._initial_difficulty_picks,
+            self.search_entry, self.root)
+        # The combobox adapter follows the pick sets silently: a
+        # chart click or a load prune updates what the comboboxes
+        # display without firing their selection handlers.
+        self._filter.subscribe(self._sync_filter_combos)
         # The distribution panel component (distribution_panel.py): it owns the chart panel
         # beside the table. It reads the filter values through getter callbacks (proposal
         # 0031); its show/metric variables stay the app's own (the View menu binds one,
@@ -675,7 +711,7 @@ class LibraryApp:
         self.distribution_panel = DistributionPanel(
             button_factory=self._button,
             get_search_text=self.search_var.get,
-            get_difficulty=self.diff_var.get,
+            get_difficulty=self._filter.difficulty_picks,
             get_favorites_only=self.favorites_var.get,
             show_distribution_panel=self.show_distribution_panel,
             distribution_metric=self.distribution_metric,
@@ -999,6 +1035,63 @@ class LibraryApp:
         """
         return self.install_songs_var.get()
 
+    @staticmethod
+    def _combo_display(picks, choices, all_label, difficulty=False):
+        """What a stage 1 combobox displays for a pick set (proposal 0032).
+
+        The "All …" label for an empty set; otherwise the first pick
+        in choice order (a multi-element set from a hand-edited
+        settings file displays that one value), falling back to the
+        deterministic settings order before a load has supplied
+        choices. Difficulty picks match choices by key and display
+        the choice spelling.
+        """
+        picks = checked_picks(
+            picks, "difficulty" if difficulty else "filter")
+        if not picks:
+            return all_label
+        if difficulty:
+            by_key = {difficulty_key(pick): pick for pick in picks}
+            for choice in choices:
+                if difficulty_key(choice) in by_key:
+                    return choice
+        else:
+            for choice in choices:
+                if choice in picks:
+                    return choice
+        return picks_for_settings(picks, difficulty=difficulty)[0]
+
+    def _sync_filter_combos(self):
+        """Show the filter's pick sets in the comboboxes, silently.
+
+        Subscribed to the filter: a chart click, a load prune or a
+        combobox selection itself lands here. Setting the display
+        variables fires no selection handler, so this never writes
+        back into the filter or saves.
+        """
+        if self._filter is None:
+            return
+        packs, types, difficulties = self._filter_choices
+        self.pack_var.set(self._combo_display(
+            self._filter.pack_picks(), packs, "All packs"))
+        self.type_var.set(self._combo_display(
+            self._filter.type_picks(), types, "All types"))
+        self.diff_var.set(self._combo_display(
+            self._filter.difficulty_picks(), difficulties,
+            "All difficulties", difficulty=True))
+
+    def _on_filter_combo_selected(self, which):
+        """A combobox pick replaces that dropdown's pick set (stage 1)
+        and saves at once, as a dropdown pick always has (0006)."""
+        displays = {"pack": (self.pack_var, "All packs"),
+                    "type": (self.type_var, "All types"),
+                    "difficulty": (self.diff_var, "All difficulties")}
+        var, all_label = displays[which]
+        value = var.get()
+        picks = frozenset() if value == all_label else frozenset({value})
+        self._filter.set_picks(**{which: picks})
+        self._save_settings()
+
     def _save_settings(self, _event=None):
         """Save the settings file; return "" or the save error text.
 
@@ -1027,9 +1120,10 @@ class LibraryApp:
             "show_distribution": self.show_distribution_panel.get(),
             "show_tree_view": self._tree_view_active(),
             "distribution_metric": self.distribution_metric.get(),
-            "filter_pack": self.pack_var.get(),
-            "filter_type": self.type_var.get(),
-            "filter_difficulty": self.diff_var.get(),
+            "filter_pack": picks_for_settings(self._filter.pack_picks()),
+            "filter_type": picks_for_settings(self._filter.type_picks()),
+            "filter_difficulty": picks_for_settings(
+                self._filter.difficulty_picks(), difficulty=True),
         }
         # The course window's geometry joins the file only once the user has
         # actually placed the window (issue #25); a settings file that predates
@@ -1673,9 +1767,18 @@ class LibraryApp:
                 self._table.refresh_table(preserve_selection=True,
                                           changed_keys=changed_keys)
             return
+        choices = compute_choices(rows)
+        self._filter_choices = choices
+        for combo, label, values in (
+                (getattr(self, "pack_filter", None), "All packs", choices[0]),
+                (getattr(self, "type_filter", None), "All types", choices[1]),
+                (getattr(self, "diff_filter", None), "All difficulties",
+                 choices[2])):
+            if combo is not None:
+                combo.configure(values=[label] + values)
         with self._filter.batch():
             self._filter.set_rows(rows)
-            self._filter.set_choices(rows)
+            self._filter.prune_picks(choices)
             # A load may have changed the packs, so the Pack.ini data
             # is re-read (Proposal 0025, D8): the read runs on the
             # worker thread, so it is unconditional now — in flat mode
