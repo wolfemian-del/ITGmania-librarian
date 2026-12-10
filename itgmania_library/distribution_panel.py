@@ -73,15 +73,17 @@ class DistributionPanel:
 
     button_factory:           makes a themed button (LibraryApp._button)
     get_search_text:          returns the search box's current text
-    get_difficulty:           returns the difficulty dropdown's current pick
+    get_difficulty:           returns the difficulty pick set (a frozenset
+                              of difficulty names, empty unfiltered)
     get_favorites_only:       returns whether Favorites only is on
     show_distribution_panel:  the View menu's show/hide variable (shared with the app)
     distribution_metric:      the Meter/Difficulty/BPM selector variable (shared with the app)
     filter_rows:              the app's row filter; called with ignore_metric=<metric>
                               when the chart's own metric is the active filter
     apply_chart_filter:       applies a (difficulty, query, favorites)
-                              change as one batched update; a value of
-                              None is not written
+                              change as one batched update; difficulty
+                              is a pick set, and a value of None is
+                              not written
     save_settings:            the app's settings save (visibility and metric persist)
     """
 
@@ -240,6 +242,19 @@ class DistributionPanel:
         self._save_settings()
         self.show_rows(self._last_visible_rows)
 
+    def _difficulty_picks(self):
+        """The difficulty pick set, read through this one place.
+
+        A leftover string getter raises TypeError here instead of
+        matching by substring in the panel's membership tests
+        (proposal 0032).
+        """
+        picks = self._get_difficulty()
+        if isinstance(picks, str):
+            raise TypeError(
+                "difficulty picks must be a set of names, not a string")
+        return frozenset(picks)
+
     def clear_chart_filter(self):
         """Remove every filter the banner names.
 
@@ -247,7 +262,7 @@ class DistributionPanel:
         only (Proposal 0030): the banner names all of them, so Clear
         clears all of them, as one batched update.
         """
-        decision = chart_clear_decision(self._get_difficulty(), self._get_search_text())
+        decision = chart_clear_decision(self._difficulty_picks(), self._get_search_text())
         favorites = False if self._get_favorites_only() else None
         if decision is None and favorites is None:
             return
@@ -263,12 +278,12 @@ class DistributionPanel:
             return
         new_difficulty, new_query = chart_click_decision(
             self.distribution_metric.get(), clicked.token,
-            self._get_difficulty(), self._get_search_text())
+            self._difficulty_picks(), self._get_search_text())
         self._apply_chart_filter(difficulty=new_difficulty, query=new_query)
 
     def _metric_filter_present(self, metric):
         """Whether the table is currently filtered by this chart's own metric."""
-        if metric == "Difficulty" and self._get_difficulty() != "All difficulties":
+        if metric == "Difficulty" and self._difficulty_picks():
             return True
         field = CHART_FILTER_FIELDS[metric]
         directives = parse_search_query(self._get_search_text()).get("directives", [])
@@ -291,11 +306,15 @@ class DistributionPanel:
         # Update active filter banner (every filter narrowing the
         # chart that the banner names: the chart filters, not just
         # this chart's, and Favorites only — Proposal 0030).
-        active_filters = get_active_chart_filters(self._get_difficulty(), self._get_search_text())
+        active_filters = get_active_chart_filters(self._difficulty_picks(), self._get_search_text())
         if self._get_favorites_only():
             active_filters = [*active_filters, ("Favorites", "only")]
         if active_filters:
-            banner = " · ".join(f"{name} {value}" for name, value in active_filters)
+            # The Difficulty value is structured (a tuple of picks);
+            # the banner text is built here, where it is printed.
+            banner = " · ".join(
+                f"{name} {', '.join(value) if isinstance(value, tuple) else value}"
+                for name, value in active_filters)
             self.dist_banner_label.configure(text=f"Filtered by: {banner}")
             self.dist_banner_frame.pack(fill="x", pady=(0, scale_pixels(6, self._dpi_scale)), before=self.dist_chart_frame)
         else:
@@ -327,7 +346,10 @@ class DistributionPanel:
         if metric == "Meter":
             data_items = aggregate_meter_distribution(chart_rows, active_val=active_val)
         elif metric == "Difficulty":
-            data_items = aggregate_difficulty_distribution(chart_rows, active_val=active_val)
+            active_keys = frozenset(
+                name.strip().casefold() for name in active_val or ())
+            data_items = aggregate_difficulty_distribution(
+                chart_rows, active_keys=active_keys)
         else:  # BPM
             data_items = aggregate_bpm_distribution(chart_rows, active_val=active_val)
 

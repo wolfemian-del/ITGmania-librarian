@@ -1,31 +1,34 @@
 """The filter state store: which rows pass, and telling the table when
 something changed.
 
-LibraryFilter (proposal 0009 Step 5) is a state store with a
-controller's wiring. It holds the rows it filters — it is the single
-holder of the rows inside the UI, so the table and the Course Builder
-read them through here and there is no second copy to keep in step —
-and it holds the six filter variables (shared with the app, which
-builds the dropdowns that write them) and the search box. It decides
-which rows pass (filter_rows), and it tells its subscribers when
-something changed (the app's refresh_on_filter_change), so the table refreshes:
-a dropdown, scored or favorites pick refreshes at once, a search keystroke
-refreshes after a short pause (the debounce), and a batch of changes
-refreshes once when the batch ends.
+LibraryFilter (proposal 0009 Step 5; pick sets from proposal 0032) is
+a state store with a controller's wiring. It holds the rows it
+filters — it is the single holder of the rows inside the UI, so the
+table and the Course Builder read them through here and there is no
+second copy to keep in step — and it holds the three dropdown pick
+sets (packs, types, difficulties; empty means unfiltered) plus the
+search, scored and favorites variables shared with the app. It
+decides which rows pass (filter_rows), and it tells its subscribers
+when something changed (the app's refresh_on_filter_change), so the
+table refreshes: a pick, scored or favorites change refreshes at
+once, a search keystroke refreshes after a short pause (the
+debounce), and a batch of changes refreshes once when the batch ends.
 
 It does not touch the Treeview, the stores, or the status line. It
-holds the search entry and the three dropdown widgets only for the
-small jobs that need a widget: focusing and clearing the search box,
-moving the cursor after a chart-filter change, and rebuilding the
-dropdown choices from the loaded rows. It imports no Tkinter and
-works on the widgets it is handed, so a Tk-free stand-in can drive
-it in tests.
+holds the search entry only for the small jobs that need a widget:
+focusing and clearing the search box and moving the cursor after a
+chart-filter change. The dropdown controls are the shell's; they read
+the pick sets and write them through set_picks. It imports no
+Tkinter and works on the widgets it is handed, so a Tk-free stand-in
+can drive it in tests.
 """
 
 from __future__ import annotations
 
+import collections
 import contextlib
 
+from itgmania_library.library_constants import DIFFICULTY_ORDER
 from itgmania_library.library_format import difficulty_sort_key
 from itgmania_library.library_search import (
     CHART_FILTER_FIELDS,
@@ -37,41 +40,129 @@ from itgmania_library.library_search import (
 SEARCH_DEBOUNCE_MS = 200
 
 
+def difficulty_key(name) -> str:
+    """The comparison key for a difficulty name: stripped and casefolded
+    (issue #172), so "Hard", "hard" and "Hard " are one pick."""
+    return str(name or "").strip().casefold()
+
+
+def _checked_picks(picks, name: str) -> frozenset:
+    """A pick set as a frozenset, refusing a bare string.
+
+    A leftover string where a set belongs would otherwise become a set
+    of letters (or match by substring in a membership test), so it
+    raises TypeError instead (proposal 0032).
+    """
+    if isinstance(picks, str):
+        raise TypeError(f"{name} picks must be a set of names, not a string")
+    checked = frozenset(picks)
+    for pick in checked:
+        if not isinstance(pick, str):
+            raise TypeError(f"{name} picks must be strings, not {pick!r}")
+    return checked
+
+
+def compute_choices(rows):
+    """The three dropdown choice lists for the loaded rows (pure).
+
+    Returns (packs, types, difficulties), without the "All …" labels.
+    Pack and Type are exact values, casefold-sorted with the raw
+    string as tiebreak. Difficulty choices collapse by
+    stripped-casefold key — one entry per key, since "Hard", "hard"
+    and "Hard " already filter identically — with one canonical
+    display spelling: the DIFFICULTY_ORDER name when it matches, else
+    the most common raw spelling, ties by casefold (then raw, so the
+    choice is deterministic).
+    """
+    packs = sorted(
+        {str(row["Pack"]) for row in rows if row.get("Pack")},
+        key=lambda value: (value.casefold(), value))
+    types = sorted(
+        {str(row["Type"]) for row in rows if row.get("Type")},
+        key=lambda value: (value.casefold(), value))
+    spellings: dict[str, collections.Counter] = {}
+    for row in rows:
+        if row.get("Difficulty"):
+            raw = str(row["Difficulty"])
+            spellings.setdefault(difficulty_key(raw), collections.Counter())[raw] += 1
+    known = {name.casefold(): name for name in DIFFICULTY_ORDER}
+    difficulties = []
+    for key, counter in spellings.items():
+        if key in known:
+            difficulties.append(known[key])
+        else:
+            difficulties.append(sorted(
+                counter.items(),
+                key=lambda item: (-item[1], item[0].casefold(), item[0]))[0][0])
+    difficulties.sort(key=lambda value: (difficulty_sort_key(value), value))
+    return packs, types, difficulties
+
+
+def read_saved_picks(value, all_label: str) -> frozenset:
+    """A saved filter setting as a pick set (proposal 0032).
+
+    The current shape is a list of strings: non-empty string items
+    are kept, others dropped, duplicates collapse, the "All …" label
+    is dropped (other items kept), and a whitespace-only item is
+    kept (it prunes at load). A legacy single string is a one-element
+    set, except the "All …" label and the empty string, which mean
+    empty. A wholly non-list, non-string value means empty, so a
+    hand-edited or older settings file cannot break startup.
+    """
+    if isinstance(value, str):
+        if not value or value == all_label:
+            return frozenset()
+        return frozenset({value})
+    if isinstance(value, list):
+        return frozenset(
+            item for item in value
+            if isinstance(item, str) and item and item != all_label)
+    return frozenset()
+
+
+def picks_for_settings(picks, difficulty: bool = False) -> list:
+    """A pick set as the list written to settings, deterministically
+    sorted by the choices' own keys (casefold for Pack/Type,
+    difficulty_sort_key for Difficulty, each with the raw string as
+    tiebreak), so a save before the library loads writes the picks
+    back unchanged and the file does not reshuffle between runs."""
+    if difficulty:
+        return sorted(picks, key=lambda v: (difficulty_sort_key(v), v))
+    return sorted(picks, key=lambda v: (v.casefold(), v))
+
+
 class LibraryFilter:
     """Decide which rows pass, and tell the table when something changed.
 
-    search_var, pack_var, type_var, diff_var, scored_var,
-    favorites_var: the six filter variables, shared objects; the app
-        builds the dropdowns that write them, the filter reads them.
-    search_entry: the search box widget, for focus, clear, and the cursor
-        nudge after a chart-filter change.
-    pack_filter, type_filter, diff_filter: the three dropdown widgets, so
-        the dropdown reset after a load is set_choices(rows).
+    search_var, scored_var, favorites_var: the variables shared with
+        the app; the filter reads them and installs their traces.
+    pack_picks, type_picks, difficulty_picks: the initial pick sets
+        (from settings); empty means unfiltered. The filter owns
+        them from here: controls read them through the accessors and
+        write them through set_picks.
+    search_entry: the search box widget, for focus, clear, and the
+        cursor nudge after a chart-filter change.
     root: for after() scheduling of the search debounce.
 
     The filter holds the rows it filters (set via set_rows(rows)). It
     exposes set_rows(rows), library_rows(), rows_replaced(),
-    set_choices(rows), filter_rows(ignore_metric=None),
-    search_hint(), batch(), apply_chart_filter, focus_search, clear_search,
-    and subscribe(callback) — the callback is invoked when something changed,
-    so the table refreshes. The filter installs the variable traces
-    itself: a dropdown, scored or favorites pick refreshes at once, a search
-    keystroke refreshes after a short pause (the debounce).
+    pack_picks()/type_picks()/difficulty_picks(), set_picks(...),
+    prune_picks(choices), filter_rows(ignore_metric=None),
+    search_hint(), batch(), apply_chart_filter, focus_search,
+    clear_search, and subscribe(callback) — the callback is invoked
+    when something changed, so the table refreshes.
     """
 
-    def __init__(self, search_var, pack_var, type_var, diff_var, scored_var,
-                 favorites_var,
-                 search_entry, pack_filter, type_filter, diff_filter, root):
+    def __init__(self, search_var, scored_var, favorites_var,
+                 pack_picks, type_picks, difficulty_picks,
+                 search_entry, root):
         self.search_var = search_var
-        self.pack_var = pack_var
-        self.type_var = type_var
-        self.diff_var = diff_var
         self.scored_var = scored_var
         self.favorites_var = favorites_var
+        self._pack_picks = _checked_picks(pack_picks, "pack")
+        self._type_picks = _checked_picks(type_picks, "type")
+        self._difficulty_picks = _checked_picks(difficulty_picks, "difficulty")
         self.search_entry = search_entry
-        self.pack_filter = pack_filter
-        self.type_filter = type_filter
-        self.diff_filter = diff_filter
         self.root = root
         # The rows the filter filters, and the table refresh it notifies.
         self._rows: list[dict] = []
@@ -83,13 +174,48 @@ class LibraryFilter:
         # from a filter edit (visibility only, rebuild none).
         self._rows_replaced = False
         self._search_refresh_after_id = None
-        # The variable traces: a dropdown, scored or favorites pick
-        # refreshes at once, a search keystroke refreshes after a
-        # short pause.
+        # The variable traces: a scored or favorites pick refreshes at
+        # once, a search keystroke refreshes after a short pause.
+        # Pick-set changes refresh through set_picks instead.
         self.search_var.trace_add("write", lambda *_: self._schedule_search_refresh())
-        for var in (self.pack_var, self.type_var, self.diff_var,
-                    self.scored_var, self.favorites_var):
+        for var in (self.scored_var, self.favorites_var):
             var.trace_add("write", lambda *_: self._refresh_unless_batching())
+
+    def pack_picks(self) -> frozenset:
+        """The picked packs; empty means unfiltered."""
+        return self._pack_picks
+
+    def type_picks(self) -> frozenset:
+        """The picked chart types; empty means unfiltered."""
+        return self._type_picks
+
+    def difficulty_picks(self) -> frozenset:
+        """The picked difficulties; empty means unfiltered."""
+        return self._difficulty_picks
+
+    def set_picks(self, pack=None, type=None, difficulty=None):
+        """Replace pick sets; None means unchanged, empty means clear.
+
+        Never a truthiness test: frozenset() clears a set that None
+        would leave alone. A str argument raises TypeError. Refreshes
+        through the refresh-unless-batching path, and does not notify
+        when nothing changed.
+        """
+        updates = {}
+        if pack is not None:
+            updates["_pack_picks"] = _checked_picks(pack, "pack")
+        if type is not None:
+            updates["_type_picks"] = _checked_picks(type, "type")
+        if difficulty is not None:
+            updates["_difficulty_picks"] = _checked_picks(
+                difficulty, "difficulty")
+        changed = False
+        for attribute, picks in updates.items():
+            if getattr(self, attribute) != picks:
+                setattr(self, attribute, picks)
+                changed = True
+        if changed:
+            self._refresh_unless_batching()
 
     def set_rows(self, rows):
         """Hold the rows the filter filters, and refresh the table.
@@ -123,31 +249,37 @@ class LibraryFilter:
         """
         return self._rows
 
-    def set_choices(self, rows):
-        """Rebuild the dropdown choices from the loaded rows.
+    def prune_picks(self, choices):
+        """Prune each pick set to the choices still present after a load.
 
-        A choice that is no longer in the library falls back to its "All …"
-        value; one that is still there is kept. Called inside batch() by
-        the app's on_library_changed, so the table refreshes exactly once
-        for the whole reset. set_choices does not batch itself: outside a
-        batch each stale pick refreshes at once.
+        choices is compute_choices(rows). A set pruned to empty is
+        unfiltered — the multi-select form of the old "All …"
+        fallback. Difficulty picks are canonicalised to the choice
+        spelling for their key. Called inside batch() by the app's
+        on_library_changed, so the table refreshes exactly once for
+        the whole load; outside a batch a change refreshes at once.
+        A prune does not save by itself, so stale picks stay on disk
+        until a real save, as pinned before proposal 0032.
         """
-        for combo, var, label, key in (
-                (self.pack_filter, self.pack_var, "All packs", "Pack"),
-                (self.type_filter, self.type_var, "All types", "Type")):
-            values = [label] + sorted(
-                {str(r[key]) for r in rows if r[key]}, key=str.casefold)
-            combo.configure(values=values)
-            if var.get() not in values:
-                var.set(label)
-        difficulties = sorted(
-            {str(row["Difficulty"]) for row in rows if row["Difficulty"]},
-            key=difficulty_sort_key,
-        )
-        difficulty_values = ["All difficulties"] + difficulties
-        self.diff_filter.configure(values=difficulty_values)
-        if self.diff_var.get() not in difficulty_values:
-            self.diff_var.set("All difficulties")
+        packs, types, difficulties = choices
+        canonical = {difficulty_key(name): name for name in difficulties}
+        pruned = {
+            "_pack_picks": frozenset(
+                pick for pick in self._pack_picks if pick in set(packs)),
+            "_type_picks": frozenset(
+                pick for pick in self._type_picks if pick in set(types)),
+            "_difficulty_picks": frozenset(
+                canonical[difficulty_key(pick)]
+                for pick in self._difficulty_picks
+                if difficulty_key(pick) in canonical),
+        }
+        changed = False
+        for attribute, picks in pruned.items():
+            if getattr(self, attribute) != picks:
+                setattr(self, attribute, picks)
+                changed = True
+        if changed:
+            self._refresh_unless_batching()
 
     def subscribe(self, callback):
         """Register a callback invoked when something changed (the table refresh).
@@ -182,11 +314,12 @@ class LibraryFilter:
         """Return the rows that pass every filter.
 
         The pack, type, difficulty, scored, favorites and search
-        criteria all apply.
+        criteria all apply: OR within a pick set, AND across them.
 
-        ignore_metric ("Meter", "Difficulty" or "BPM") leaves out that chart's own filter, both the
-        search directive and, for Difficulty, the dropdown. The distribution chart uses this to keep
-        showing every bar after you click one.
+        ignore_metric ("Meter", "Difficulty" or "BPM") leaves out
+        that chart's own filter, both the search directive and, for
+        Difficulty, the whole pick set. The distribution chart uses
+        this to keep showing every bar after you click one.
         """
         query_text = self.search_var.get().strip()
         criteria = parse_search_query(query_text) if query_text else None
@@ -194,22 +327,23 @@ class LibraryFilter:
         if criteria and ignored_field:
             criteria = {**criteria, "directives": [
                 directive for directive in criteria["directives"] if directive[0] != ignored_field]}
-        pack, chart_type, diff = self.pack_var.get(), self.type_var.get(), self.diff_var.get()
-        if ignore_metric == "Difficulty":
-            diff = "All difficulties"
-        # The dropdown folds case and surrounding spaces, the way the
-        # distribution chart groups difficulties (issue #172), so a
-        # click on a bar shows exactly the rows the bar counts.
-        diff_key = diff.strip().casefold()
+        # The difficulty pick folds case and surrounding spaces, the
+        # way the distribution chart groups difficulties (issue
+        # #172), so a click on a bar shows exactly the rows the bar
+        # counts.
+        difficulty_keys = (
+            frozenset() if ignore_metric == "Difficulty"
+            else frozenset(difficulty_key(pick)
+                           for pick in self._difficulty_picks))
         rows = []
         for row in self._rows:
-            if pack != "All packs" and row["Pack"] != pack:
+            if self._pack_picks and row["Pack"] not in self._pack_picks:
                 continue
-            if chart_type != "All types" and row["Type"] != chart_type:
+            if self._type_picks and row["Type"] not in self._type_picks:
                 continue
-            if diff != "All difficulties":
-                row_diff = str(row["Difficulty"] or "").strip().casefold()
-                if row_diff != diff_key:
+            if difficulty_keys:
+                row_key = difficulty_key(row["Difficulty"])
+                if row_key not in difficulty_keys:
                     continue
             if self.scored_var.get() and not row["Grade"]:
                 continue
@@ -227,9 +361,9 @@ class LibraryFilter:
 
     @contextlib.contextmanager
     def batch(self):
-        """Change several filter variables, then refresh the table once.
+        """Change several filter values, then refresh the table once.
 
-        Each filter variable refreshes the table by itself when it changes (the search box after a
+        Each filter value refreshes the table by itself when it changes (the search box after a
         short delay), so one chart click that sets two of them would rebuild the table and the chart
         several times. Inside this block those automatic refreshes are skipped, and one refresh runs
         when the block ends. The depth is counted, not a flag: a batch
@@ -254,18 +388,22 @@ class LibraryFilter:
 
         The distribution panel computes the new values and calls this; a value left
         as None is not written, so the writes are exactly the ones the chart action
-        calls for. The favorites flag rides along for the panel's Clear
-        button, which names Favorites only in its banner (Proposal
-        0030) and so clears it with the chart filters. Applying a
-        change ends with the search cursor at the end of the box, as
-        a chart click or Clear always has; a call with nothing to
-        change neither refreshes nor nudges.
+        calls for. difficulty is a pick set (frozenset() clears); a
+        str raises TypeError. The favorites flag rides along for the
+        panel's Clear button, which names Favorites only in its banner
+        (Proposal 0030) and so clears it with the chart filters.
+        Applying a change ends with the search cursor at the end of
+        the box, as a chart click or Clear always has; a call with
+        nothing to change neither refreshes nor nudges.
         """
         if difficulty is None and query is None and favorites is None:
             return
+        if difficulty is not None:
+            # Checked before the batch so a bad value writes nothing.
+            difficulty = _checked_picks(difficulty, "difficulty")
         with self.batch():
             if difficulty is not None:
-                self.diff_var.set(difficulty)
+                self.set_picks(difficulty=difficulty)
             if query is not None:
                 self.search_var.set(query)
             if favorites is not None:

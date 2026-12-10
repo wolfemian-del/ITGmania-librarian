@@ -122,12 +122,12 @@ def time_filter_toggle(root, table, filt, visible_count, rows):
                            if row["Difficulty"]})
     pick = "Hard" if "Hard" in difficulties else difficulties[len(difficulties) // 2]
     started = time.perf_counter()
-    filt.diff_var.set(pick)
+    filt.set_picks(difficulty=frozenset({pick}))
     narrowed = len(filt.filter_rows())
     wait_for_settled(root, table, narrowed)
     narrow_s = time.perf_counter() - started
     started = time.perf_counter()
-    filt.diff_var.set("All difficulties")
+    filt.set_picks(difficulty=frozenset())
     wait_for_settled(root, table, visible_count)
     widen_s = time.perf_counter() - started
     return narrow_s, widen_s, narrowed, pick
@@ -218,9 +218,7 @@ def time_raw_detach_reattach(root, row_count):
 
 def _restore_filters(filt, saved):
     """Put the filter choices back (see main: the trials clear them)."""
-    filt.pack_var.set(saved[0])
-    filt.type_var.set(saved[1])
-    filt.diff_var.set(saved[2])
+    filt.set_picks(pack=saved[0], type=saved[1], difficulty=saved[2])
 
 
 def main():
@@ -232,14 +230,13 @@ def main():
     # The trials measure the full library, so a saved filter that hides
     # rows would make the startup wait time out (Greptile P2,
     # retrigger 2026-11-23): the wait expects the tree to hold the
-    # whole library, and set_choices keeps a valid saved choice. Clear
+    # whole library, and pruning keeps a valid saved choice. Clear
     # all three filters first, and put the saved choices back at every
     # exit so the driver leaves the app as it found it.
-    saved_filters = (filt.pack_var.get(), filt.type_var.get(),
-                     filt.diff_var.get())
-    filt.pack_var.set("All packs")
-    filt.type_var.set("All types")
-    filt.diff_var.set("All difficulties")
+    saved_filters = (filt.pack_picks(), filt.type_picks(),
+                     filt.difficulty_picks())
+    filt.set_picks(pack=frozenset(), type=frozenset(),
+                   difficulty=frozenset())
     # Wait for the initial load to settle completely, not just for the
     # first row (Greptile P2 #4): the first rows stream in through
     # _insert_batch, and a no-change refresh measured before the fill

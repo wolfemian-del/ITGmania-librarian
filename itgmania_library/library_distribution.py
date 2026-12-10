@@ -78,42 +78,64 @@ def chart_bar_at(bars, x, y):
     return None
 
 
-def chart_click_decision(metric: str, token, diff_filter: str, query: str):
-    """What a click on a chart bar writes: (difficulty, query), None for a variable it does not write.
+def chart_click_decision(metric: str, token, difficulty_picks, query: str):
+    """What a click on a chart bar writes: (difficulty, query), None for a value it does not write.
 
-    Difficulty clicks write the dropdown (the clicked difficulty, or "All difficulties" when the
-    click toggles the active one off) and write the query only when removing a redundant diff
-    directive changes it. Other metrics never write the dropdown and always write the query,
-    applying the bar's token or removing it when the click toggles the active filter off.
-    Whether the clicked filter is already active is read the way the window reads it today,
-    so a hand-typed equivalent ("meter:11.0", "bpm:<140 bpm:>=120") still toggles off.
+    Difficulty clicks write the pick set (stage 1 of proposal 0032:
+    the clicked difficulty alone, or the empty set when the click
+    switches the active one off) and write the query only when
+    removing a diff: directive changes it. Whether the clicked
+    difficulty is already active is membership in the pick set by
+    stripped-casefold key; when the set is empty and the active
+    difficulty comes only from a diff: directive, a click on the
+    directive's own bar clears it and a click on a different bar
+    replaces it, exactly as before proposal 0032 (diff: is a
+    substring match, so folding it into the set is not always
+    possible). Other metrics never write the pick set and always
+    write the query, applying the bar's token or removing it when
+    the click toggles the active filter off. Whether the clicked
+    filter is already active is read the way the window reads it
+    today, so a hand-typed equivalent ("meter:11.0",
+    "bpm:<140 bpm:>=120") still toggles off.
     """
-    current = dict(get_active_chart_filters(diff_filter, query)).get(metric)
-    already_active = current is not None and filter_texts_match(current, token)
     if metric == "Difficulty":
+        if isinstance(difficulty_picks, str):
+            raise TypeError(
+                "difficulty picks must be a set of names, not a string")
+        token_key = str(token).strip().casefold()
+        if difficulty_picks:
+            already_active = token_key in {
+                pick.strip().casefold() for pick in difficulty_picks}
+        else:
+            current = dict(get_active_chart_filters(
+                difficulty_picks, query)).get(metric)
+            already_active = bool(current) and filter_texts_match(
+                current[0], token)
         new_query = replace_search_directive(query, "diff", None)
-        return ("All difficulties" if already_active else token,
+        return (frozenset() if already_active else frozenset({token}),
                 new_query if new_query != query else None)
+    current = dict(get_active_chart_filters(difficulty_picks, query)).get(metric)
+    already_active = current is not None and filter_texts_match(current, token)
     return None, replace_search_directive(
         query, CHART_FILTER_FIELDS[metric], None if already_active else token)
 
 
-def chart_clear_decision(diff_filter: str, query: str):
+def chart_clear_decision(difficulty_picks, query: str):
     """What clearing every chart filter writes: (difficulty, query), or None when nothing is active.
 
     None is the complete no-op: no chart filter is active, so nothing is written and nothing
     refreshes. Otherwise the query comes back with every active chart filter's directive
     stripped (and is written even when the stripped text equals the current one), and the
-    difficulty is "All difficulties" when Difficulty is among the active filters, else None
-    (the dropdown is not written).
+    difficulty is the empty pick set when Difficulty is among the active filters, else None
+    (the pick set is not written).
     """
-    active = get_active_chart_filters(diff_filter, query)
+    active = get_active_chart_filters(difficulty_picks, query)
     if not active:
         return None
     stripped = query
     for metric, _value in active:
         stripped = replace_search_directive(stripped, CHART_FILTER_FIELDS[metric], None)
-    difficulty = "All difficulties" if any(metric == "Difficulty" for metric, _ in active) else None
+    difficulty = frozenset() if any(metric == "Difficulty" for metric, _ in active) else None
     return difficulty, stripped
 
 
@@ -172,11 +194,18 @@ def aggregate_meter_distribution(rows: list[dict], active_val: str | None = None
     return result
 
 
-def aggregate_difficulty_distribution(rows: list[dict], active_val: str | None = None) -> list[tuple[str, int, str, bool]]:
+def aggregate_difficulty_distribution(
+        rows: list[dict], active_keys=None) -> list[tuple[str, int, str, bool]]:
     """Aggregate row counts per difficulty tier in canonical DIFFICULTY_ORDER.
 
-    Returns list of (label, count, filter_token, is_active).
+    active_keys is the set of casefolded difficulty keys currently
+    picked (proposal 0032); every bar whose key is in it is active.
+    A str raises TypeError. Returns list of (label, count,
+    filter_token, is_active).
     """
+    if isinstance(active_keys, str):
+        raise TypeError("active difficulty keys must be a set, not a string")
+    active_keys = active_keys or frozenset()
     counts: dict[str, int] = {diff: 0 for diff in DIFFICULTY_ORDER}
     extra_diffs: dict[str, int] = {}
 
@@ -194,11 +223,11 @@ def aggregate_difficulty_distribution(rows: list[dict], active_val: str | None =
     result = []
     for diff in DIFFICULTY_ORDER:
         count = counts.get(diff, 0)
-        is_active = (active_val.casefold() == diff.casefold()) if active_val else False
+        is_active = diff.casefold() in active_keys
         result.append((diff, count, diff, is_active))
 
     for diff, count in extra_diffs.items():
-        is_active = (active_val.casefold() == diff.casefold()) if active_val else False
+        is_active = diff.casefold() in active_keys
         result.append((diff, count, diff, is_active))
 
     return result

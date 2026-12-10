@@ -42,16 +42,21 @@ class DistributionUITests(unittest.TestCase):
         instance.diff_filter = Mock()
         instance.root = Mock()
         instance._filter = app.LibraryFilter(
-            instance.search_var, instance.pack_var, instance.type_var,
-            instance.diff_var, instance.scored_var, instance.favorites_var,
-            instance.search_entry, instance.pack_filter,
-            instance.type_filter, instance.diff_filter, instance.root)
+            instance.search_var, instance.scored_var,
+            instance.favorites_var,
+            app.read_saved_picks(instance.pack_var.get(), "All packs"),
+            app.read_saved_picks(instance.type_var.get(), "All types"),
+            app.read_saved_picks(instance.diff_var.get(),
+                                 "All difficulties"),
+            instance.search_entry, instance.root)
+        instance._filter_choices = ([], [], [])
+        instance._filter.subscribe(instance._sync_filter_combos)
         instance._filter.subscribe(instance.refresh_table)
         # The panel component, wired to the app the way _build wires it.
         panel = object.__new__(dp.DistributionPanel)
         panel._button = Mock()
         panel._get_search_text = instance.search_var.get
-        panel._get_difficulty = instance.diff_var.get
+        panel._get_difficulty = instance._filter.difficulty_picks
         panel._get_favorites_only = instance.favorites_var.get
         panel.show_distribution_panel = instance.show_distribution_panel
         panel.distribution_metric = instance.distribution_metric
@@ -148,7 +153,7 @@ class DistributionUITests(unittest.TestCase):
             panel._on_distribution_metric_changed()
 
             # Test clear filter
-            application.diff_var.set("Challenge")
+            application._filter.set_picks(difficulty=frozenset({"Challenge"}))
             panel.clear_chart_filter()
             self.assertEqual(application.diff_var.get(), "All difficulties")
         finally:
@@ -169,7 +174,7 @@ class DistributionUITests(unittest.TestCase):
             panel = dp.DistributionPanel(
                 button_factory=Mock(return_value=Mock()),
                 get_search_text=Mock(return_value=""),
-                get_difficulty=Mock(return_value="All difficulties"),
+                get_difficulty=Mock(return_value=frozenset()),
                 get_favorites_only=Mock(return_value=False),
                 show_distribution_panel=Mock(get=Mock(return_value=False)),
                 distribution_metric=Mock(get=Mock(return_value="Meter")),
@@ -191,7 +196,7 @@ class DistributionUITests(unittest.TestCase):
         """Clicking the '?' bar should do nothing and not filter."""
         panel = object.__new__(dp.DistributionPanel)
         panel.distribution_metric = Mock(get=Mock(return_value="Meter"))
-        panel._get_difficulty = Mock(return_value="All difficulties")
+        panel._get_difficulty = Mock(return_value=frozenset())
         panel._get_search_text = Mock(return_value="")
         panel._apply_chart_filter = Mock()
         panel._current_dist_bars = [data.ChartBar(0.0, 1.0, "?", "")]
@@ -275,7 +280,7 @@ class DistributionVisibilityTests(unittest.TestCase):
         show_var, save, sibling = Mock(), Mock(), Mock()
         panel = dp.DistributionPanel(
             button_factory=Mock(), get_search_text=Mock(return_value=""),
-            get_difficulty=Mock(return_value="All difficulties"),
+            get_difficulty=Mock(return_value=frozenset()),
             get_favorites_only=Mock(return_value=False),
             show_distribution_panel=show_var, distribution_metric=Mock(),
             filter_rows=Mock(), apply_chart_filter=Mock(), save_settings=save)
@@ -348,10 +353,15 @@ class FullDistributionTests(unittest.TestCase):
         instance.diff_filter = Mock()
         instance.root = Mock()
         instance._filter = app.LibraryFilter(
-            instance.search_var, instance.pack_var, instance.type_var,
-            instance.diff_var, instance.scored_var, instance.favorites_var,
-            instance.search_entry, instance.pack_filter,
-            instance.type_filter, instance.diff_filter, instance.root)
+            instance.search_var, instance.scored_var,
+            instance.favorites_var,
+            app.read_saved_picks(instance.pack_var.get(), "All packs"),
+            app.read_saved_picks(instance.type_var.get(), "All types"),
+            app.read_saved_picks(instance.diff_var.get(),
+                                 "All difficulties"),
+            instance.search_entry, instance.root)
+        instance._filter_choices = ([], [], [])
+        instance._filter.subscribe(instance._sync_filter_combos)
         instance._filter.set_rows(list(cls.ROWS))
         instance._filter.subscribe(instance.refresh_table)
         instance.distribution_metric = Mock(get=Mock(return_value=metric))
@@ -361,7 +371,7 @@ class FullDistributionTests(unittest.TestCase):
         panel = object.__new__(dp.DistributionPanel)
         panel._button = Mock()
         panel._get_search_text = instance.search_var.get
-        panel._get_difficulty = instance.diff_var.get
+        panel._get_difficulty = instance._filter.difficulty_picks
         panel._get_favorites_only = instance.favorites_var.get
         panel.show_distribution_panel = instance.show_distribution_panel
         panel.distribution_metric = instance.distribution_metric
@@ -712,7 +722,7 @@ class MatplotlibMissingTests(unittest.TestCase):
         panel = object.__new__(dp.DistributionPanel)
         panel.show_distribution_panel = Mock(get=Mock(return_value=True))
         panel.distribution_metric = Mock(get=Mock(return_value="Meter"))
-        panel._get_difficulty = Mock(return_value="All difficulties")
+        panel._get_difficulty = Mock(return_value=frozenset())
         panel._get_favorites_only = Mock(return_value=False)
         panel._get_search_text = Mock(return_value="")
         panel._filter_rows = Mock(return_value=[])
@@ -774,7 +784,8 @@ class ComponentCallbackTests(unittest.TestCase):
                    favorites=False, bars=None):
         panel = object.__new__(dp.DistributionPanel)
         panel.distribution_metric = Mock(get=Mock(return_value=metric))
-        panel._get_difficulty = Mock(return_value=diff)
+        panel._get_difficulty = Mock(
+            return_value=app.read_saved_picks(diff, "All difficulties"))
         panel._get_favorites_only = Mock(return_value=favorites)
         panel._get_search_text = Mock(return_value=query)
         panel._apply_chart_filter = Mock()
@@ -786,12 +797,12 @@ class ComponentCallbackTests(unittest.TestCase):
         panel._on_chart_click(Mock(ydata=0.5, xdata=0.1))
         panel._apply_chart_filter.assert_called_once_with(difficulty=None, query="Smiley meter:11")
 
-    def test_a_difficulty_click_passes_the_dropdown_and_the_cleaned_query(self):
+    def test_a_difficulty_click_passes_the_pick_set_and_the_cleaned_query(self):
         panel = self.make_panel(metric="Difficulty", query="Smiley diff:hard",
                                 bars=[data.ChartBar(0.0, 1.0, "Hard", "Hard")])
         panel._on_chart_click(Mock(ydata=0.5, xdata=0.1))
         panel._apply_chart_filter.assert_called_once_with(
-            difficulty="All difficulties", query="Smiley")
+            difficulty=frozenset(), query="Smiley")
 
     def test_a_dead_click_calls_nothing(self):
         panel = self.make_panel()
@@ -802,7 +813,7 @@ class ComponentCallbackTests(unittest.TestCase):
         panel = self.make_panel(query="meter:11 Smiley", diff="Hard")
         panel.clear_chart_filter()
         panel._apply_chart_filter.assert_called_once_with(
-            difficulty="All difficulties", query="Smiley", favorites=None)
+            difficulty=frozenset(), query="Smiley", favorites=None)
 
     def test_clear_clears_favorites_only(self):
         panel = self.make_panel(favorites=True)
@@ -815,14 +826,14 @@ class ComponentCallbackTests(unittest.TestCase):
                                 favorites=True)
         panel.clear_chart_filter()
         panel._apply_chart_filter.assert_called_once_with(
-            difficulty="All difficulties", query="Smiley", favorites=False)
+            difficulty=frozenset(), query="Smiley", favorites=False)
 
     def test_the_getters_are_read_live_not_captured_at_construction(self):
         # Proposal 0031: the panel reads the filter values through the
         # getters at the moment of use, so a change behind them is seen
         # on the next click/Clear without reconstructing the panel —
         # the liveness the shared variables provided.
-        state = {"query": "Smiley", "diff": "All difficulties",
+        state = {"query": "Smiley", "diff": frozenset(),
                  "favorites": False}
         panel = dp.DistributionPanel(
             button_factory=Mock(),
@@ -838,10 +849,11 @@ class ComponentCallbackTests(unittest.TestCase):
         panel._apply_chart_filter.assert_called_once_with(
             difficulty=None, query="Smiley meter:11")
         panel._apply_chart_filter.reset_mock()
-        state.update(query="meter:11 Smiley", diff="Hard", favorites=True)
+        state.update(query="meter:11 Smiley", diff=frozenset({"Hard"}),
+                     favorites=True)
         panel.clear_chart_filter()
         panel._apply_chart_filter.assert_called_once_with(
-            difficulty="All difficulties", query="Smiley", favorites=False)
+            difficulty=frozenset(), query="Smiley", favorites=False)
 
     def test_clear_with_nothing_active_does_not_call_the_callback(self):
         # Proposal 0005 §5: a Clear with no active chart filter is a complete
@@ -912,16 +924,22 @@ class ApplyChartFilterTests(unittest.TestCase):
         # The real filter, built from the app's variables the way _build
         # builds it; it installs the variable traces itself.
         instance._filter = app.LibraryFilter(
-            instance.search_var, instance.pack_var, instance.type_var,
-            instance.diff_var, instance.scored_var, instance.favorites_var,
-            instance.search_entry, instance.pack_filter,
-            instance.type_filter, instance.diff_filter, instance.root)
+            instance.search_var, instance.scored_var,
+            instance.favorites_var,
+            app.read_saved_picks(instance.pack_var.get(), "All packs"),
+            app.read_saved_picks(instance.type_var.get(), "All types"),
+            app.read_saved_picks(instance.diff_var.get(),
+                                 "All difficulties"),
+            instance.search_entry, instance.root)
+        instance._filter_choices = ([], [], [])
+        instance._filter.subscribe(instance._sync_filter_combos)
         instance._filter.subscribe(instance.refresh_table)
         return instance
 
     def test_writing_both_refreshes_once_and_nudges_the_cursor(self):
         instance = self.make_app()
-        instance._filter.apply_chart_filter(difficulty="Hard", query="meter:11")
+        instance._filter.apply_chart_filter(difficulty=frozenset({"Hard"}),
+                                            query="meter:11")
         self.assertEqual(instance.diff_var.get(), "Hard")
         self.assertEqual(instance.search_var.get(), "meter:11")
         instance.root.run_pending()
@@ -965,15 +983,20 @@ class SingleRefreshTests(unittest.TestCase):
         # The real filter, built from the app's variables the way _build
         # builds it; it installs the variable traces itself.
         instance._filter = app.LibraryFilter(
-            instance.search_var, instance.pack_var, instance.type_var,
-            instance.diff_var, instance.scored_var, instance.favorites_var,
-            instance.search_entry, instance.pack_filter,
-            instance.type_filter, instance.diff_filter, instance.root)
+            instance.search_var, instance.scored_var,
+            instance.favorites_var,
+            app.read_saved_picks(instance.pack_var.get(), "All packs"),
+            app.read_saved_picks(instance.type_var.get(), "All types"),
+            app.read_saved_picks(instance.diff_var.get(),
+                                 "All difficulties"),
+            instance.search_entry, instance.root)
+        instance._filter_choices = ([], [], [])
+        instance._filter.subscribe(instance._sync_filter_combos)
         instance._filter.subscribe(instance.refresh_table)
         # The panel component, wired to the app the way _build wires it.
         panel = object.__new__(dp.DistributionPanel)
         panel._get_search_text = instance.search_var.get
-        panel._get_difficulty = instance.diff_var.get
+        panel._get_difficulty = instance._filter.difficulty_picks
         panel._get_favorites_only = instance.favorites_var.get
         panel.show_distribution_panel = FakeVar(False)
         panel.distribution_metric = instance.distribution_metric
@@ -1283,7 +1306,8 @@ class LiveDistributionWiringTests(LiveWindowCase):
         # (proposal 0031; bound-method equality is an identity check),
         # and the panel-state variables are the same objects, not copies.
         self.assertEqual(panel._get_search_text, application.search_var.get)
-        self.assertEqual(panel._get_difficulty, application.diff_var.get)
+        self.assertEqual(panel._get_difficulty,
+                         application._filter.difficulty_picks)
         self.assertEqual(panel._get_favorites_only,
                          application.favorites_var.get)
         self.assertIs(panel.show_distribution_panel, application.show_distribution_panel)

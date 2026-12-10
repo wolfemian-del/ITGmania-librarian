@@ -77,6 +77,10 @@ class CourseGeometryAppTests(unittest.TestCase):
         instance.pack_var = Mock(get=Mock(return_value="All packs"))
         instance.type_var = Mock(get=Mock(return_value="All types"))
         instance.diff_var = Mock(get=Mock(return_value="All difficulties"))
+        instance._filter = Mock(
+            pack_picks=Mock(return_value=frozenset()),
+            type_picks=Mock(return_value=frozenset()),
+            difficulty_picks=Mock(return_value=frozenset()))
         instance.course_geometry = course_geometry
         instance.advanced_search_geometry = None
         instance.song_page_geometry = None
@@ -239,6 +243,10 @@ class AdvancedSearchGeometryAppTests(unittest.TestCase):
         instance.pack_var = Mock(get=Mock(return_value="All packs"))
         instance.type_var = Mock(get=Mock(return_value="All types"))
         instance.diff_var = Mock(get=Mock(return_value="All difficulties"))
+        instance._filter = Mock(
+            pack_picks=Mock(return_value=frozenset()),
+            type_picks=Mock(return_value=frozenset()),
+            difficulty_picks=Mock(return_value=frozenset()))
         instance.course_geometry = None
         instance.advanced_search_geometry = advanced_search_geometry
         instance.song_page_geometry = song_page_geometry
@@ -336,6 +344,10 @@ class LibrarySnapshotTests(unittest.TestCase):
         instance.type_var.get.return_value = "All types"
         instance.diff_var = Mock()
         instance.diff_var.get.return_value = "All difficulties"
+        instance._filter = Mock(
+            pack_picks=Mock(return_value=frozenset()),
+            type_picks=Mock(return_value=frozenset()),
+            difficulty_picks=Mock(return_value=frozenset()))
         instance.status = Mock()
         instance.refresh_table = Mock()
         instance._loaded = Mock()
@@ -388,15 +400,20 @@ class LibrarySnapshotTests(unittest.TestCase):
         instance.diff_filter = Mock()
         instance.root = Mock()
         instance._filter = app.LibraryFilter(
-            instance.search_var, instance.pack_var, instance.type_var,
-            instance.diff_var, instance.scored_var, instance.favorites_var,
-            instance.search_entry, instance.pack_filter,
-            instance.type_filter, instance.diff_filter, instance.root)
+            instance.search_var, instance.scored_var,
+            instance.favorites_var,
+            app.read_saved_picks(instance.pack_var.get(), "All packs"),
+            app.read_saved_picks(instance.type_var.get(), "All types"),
+            app.read_saved_picks(instance.diff_var.get(),
+                                 "All difficulties"),
+            instance.search_entry, instance.root)
+        instance._filter_choices = ([], [], [])
+        instance._filter.subscribe(instance._sync_filter_combos)
         instance._filter.subscribe(instance.refresh_table)
         # The panel component, wired to the app the way _build wires it; the Clear
         # itself is the component's since the split (proposal 0005, step 3).
         panel = object.__new__(dp.DistributionPanel)
-        panel._get_difficulty = instance.diff_var.get
+        panel._get_difficulty = instance._filter.difficulty_picks
         panel._get_favorites_only = instance.favorites_var.get
         panel._get_search_text = instance.search_var.get
         panel._apply_chart_filter = instance._filter.apply_chart_filter
@@ -513,10 +530,15 @@ class FilterPersistenceTests(unittest.TestCase):
         # The real filter, built from the app's variables the way _build
         # builds it; it installs the variable traces itself.
         instance._filter = app.LibraryFilter(
-            instance.search_var, instance.pack_var, instance.type_var,
-            instance.diff_var, instance.scored_var, instance.favorites_var,
-            instance.search_entry, instance.pack_filter,
-            instance.type_filter, instance.diff_filter, instance.root)
+            instance.search_var, instance.scored_var,
+            instance.favorites_var,
+            app.read_saved_picks(instance.pack_var.get(), "All packs"),
+            app.read_saved_picks(instance.type_var.get(), "All types"),
+            app.read_saved_picks(instance.diff_var.get(),
+                                 "All difficulties"),
+            instance.search_entry, instance.root)
+        instance._filter_choices = ([], [], [])
+        instance._filter.subscribe(instance._sync_filter_combos)
         instance._filter.subscribe(instance.refresh_table)
         instance.course_builder = None
         return instance
@@ -552,9 +574,9 @@ class FilterPersistenceTests(unittest.TestCase):
             instance._save_settings()
 
             saved = json.loads(settings_path.read_text(encoding="utf-8"))
-        self.assertEqual(saved["filter_pack"], "Pack2")
-        self.assertEqual(saved["filter_type"], "dance-double")
-        self.assertEqual(saved["filter_difficulty"], "Hard")
+        self.assertEqual(saved["filter_pack"], ["Pack2"])
+        self.assertEqual(saved["filter_type"], ["dance-double"])
+        self.assertEqual(saved["filter_difficulty"], ["Hard"])
         self.assertFalse(any("search" in key for key in saved))
         self.assertNotIn("distinctive-search-text", saved.values())
 
@@ -564,7 +586,7 @@ class FilterPersistenceTests(unittest.TestCase):
             instance = self.make_loaded_instance()
             self.add_save_machinery(instance, settings_path)
 
-            instance._filter.apply_chart_filter(difficulty="Hard")
+            instance._filter.apply_chart_filter(difficulty=frozenset({"Hard"}))
             self.assertEqual(instance.diff_var.get(), "Hard")
             # The click alone writes nothing (proposal §3): the value
             # reaches disk only at the next save, here the unrelated one.
@@ -572,7 +594,7 @@ class FilterPersistenceTests(unittest.TestCase):
             instance._save_settings()
 
             saved = json.loads(settings_path.read_text(encoding="utf-8"))
-        self.assertEqual(saved["filter_difficulty"], "Hard")
+        self.assertEqual(saved["filter_difficulty"], ["Hard"])
 
 
 
@@ -1153,6 +1175,9 @@ class LiveFilterPersistenceTests(unittest.TestCase):
         self.assertEqual(len(application._table.tree.get_children()), 1)
 
     def test_non_string_saved_filters_fall_back_at_startup(self):
+        # Proposal 0032 inverts the old pin: a list is now the saved
+        # shape, so ["Hard"] seeds the pick; a wholly non-list,
+        # non-string value (42) still falls back to unfiltered.
         settings_path = self.prepare_library(
             {"filter_pack": 42, "filter_difficulty": ["Hard"]},
             [("One", "P1", "dance-single", "Hard")],
@@ -1161,7 +1186,9 @@ class LiveFilterPersistenceTests(unittest.TestCase):
         application = self.construct(root, settings_path)
 
         self.assertEqual(application.pack_var.get(), "All packs")
-        self.assertEqual(application.diff_var.get(), "All difficulties")
+        self.assertEqual(application.diff_var.get(), "Hard")
+        self.assertEqual(application._filter.difficulty_picks(),
+                         frozenset({"Hard"}))
 
     def test_keyboard_picks_in_each_dropdown_save_at_once(self):
         settings_path = self.prepare_library(
@@ -1199,7 +1226,7 @@ class LiveFilterPersistenceTests(unittest.TestCase):
                 pump()
             self.assertEqual(var.get(), expected)
             saved = json.loads(settings_path.read_text(encoding="utf-8"))
-            self.assertEqual(saved.get(key), expected)
+            self.assertEqual(saved.get(key), [expected])
 
     def test_a_fallback_survives_exit_and_relaunch_uncorrected(self):
         settings_path = self.prepare_library(
@@ -1251,12 +1278,16 @@ class LiveFilterWiringTests(unittest.TestCase):
                     application = app.LibraryApp(root)
                 self.assertIs(application._filter.search_var,
                               application.search_var)
-                self.assertIs(application._filter.pack_var,
-                              application.pack_var)
-                self.assertIs(application._filter.type_var,
-                              application.type_var)
-                self.assertIs(application._filter.diff_var,
-                              application.diff_var)
+                # The pick sets start empty and the comboboxes
+                # display the "All …" labels (proposal 0032).
+                self.assertEqual(application._filter.pack_picks(),
+                                 frozenset())
+                self.assertEqual(application._filter.difficulty_picks(),
+                                 frozenset())
+                self.assertEqual(application.pack_var.get(), "All packs")
+                self.assertEqual(
+                    application.distribution_panel._get_difficulty,
+                    application._filter.difficulty_picks)
                 self.assertIs(application._filter.scored_var,
                               application.scored_var)
                 self.assertIs(application._filter.favorites_var,
@@ -1888,7 +1919,7 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
                 self.assertEqual(song_count(), 2)
                 self.assertEqual(
                     len(application._table.tree.get_children()), 2)
-                application._filter.pack_var.set("P1")
+                application._filter.set_picks(pack=frozenset({"P1"}))
                 root.update()
                 self.assertEqual(song_count(), 1)
                 self.assertEqual(
@@ -1926,7 +1957,7 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
                 application._on_library_changed(
                     rows, preserve_selection=False)
                 root.update()
-                application._filter.diff_var.set("Challenge")
+                application._filter.set_picks(difficulty=frozenset({"Challenge"}))
                 root.update()
                 application.show_tree_view.set(True)
                 application._switch_view()
@@ -2065,7 +2096,7 @@ class LiveTreeViewSwitchTests(unittest.TestCase):
                 # The filter change refreshes the tree synchronously,
                 # so the footer already shows the filtered count
                 # before the loop runs the pending table batch.
-                application._filter.pack_var.set("P1")
+                application._filter.set_picks(pack=frozenset({"P1"}))
                 self.assertEqual(
                     application.count_label.get(),
                     "1 songs shown · 2 total")
@@ -3053,6 +3084,10 @@ class PerformanceAndExportTests(unittest.TestCase):
             instance.pack_var = Mock(get=Mock(return_value="All packs"))
             instance.type_var = Mock(get=Mock(return_value="All types"))
             instance.diff_var = Mock(get=Mock(return_value="All difficulties"))
+            instance._filter = Mock(
+                pack_picks=Mock(return_value=frozenset()),
+                type_picks=Mock(return_value=frozenset()),
+                difficulty_picks=Mock(return_value=frozenset()))
             instance.course_geometry = None
             instance.advanced_search_geometry = None
             instance.song_page_geometry = None
@@ -3101,6 +3136,10 @@ class PerformanceAndExportTests(unittest.TestCase):
             instance.pack_var = Mock(get=Mock(return_value="All packs"))
             instance.type_var = Mock(get=Mock(return_value="All types"))
             instance.diff_var = Mock(get=Mock(return_value="All difficulties"))
+            instance._filter = Mock(
+                pack_picks=Mock(return_value=frozenset()),
+                type_picks=Mock(return_value=frozenset()),
+                difficulty_picks=Mock(return_value=frozenset()))
             instance.course_geometry = None
             instance.advanced_search_geometry = None
             instance.song_page_geometry = None
@@ -3135,6 +3174,10 @@ class PerformanceAndExportTests(unittest.TestCase):
             instance.pack_var = Mock(get=Mock(return_value="All packs"))
             instance.type_var = Mock(get=Mock(return_value="All types"))
             instance.diff_var = Mock(get=Mock(return_value="All difficulties"))
+            instance._filter = Mock(
+                pack_picks=Mock(return_value=frozenset()),
+                type_picks=Mock(return_value=frozenset()),
+                difficulty_picks=Mock(return_value=frozenset()))
             instance.course_geometry = None
             instance.advanced_search_geometry = None
             instance.song_page_geometry = None
@@ -3370,10 +3413,11 @@ class SongPageGeometrySettingsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             instance = AdvancedSearchGeometryAppTests.make_saving_app(
                 None, directory, None, song_page_geometry="+10+10")
-            instance.pack_var.get.return_value = "Some pack"  # an unrelated change
+            instance._filter.pack_picks.return_value = frozenset(
+                {"Some pack"})  # an unrelated change
             instance._save_settings()
             data = json.loads((Path(directory) / "settings.json").read_text(encoding="utf-8"))
-            self.assertEqual(data["filter_pack"], "Some pack")
+            self.assertEqual(data["filter_pack"], ["Some pack"])
             self.assertEqual(data["song_page_geometry"], "+10+10")
 
     def test_the_callback_stores_the_value_and_saves(self):
@@ -3792,6 +3836,10 @@ class MainWindowExitSaveTests(unittest.TestCase):
         instance.pack_var = Mock(get=Mock(return_value="All packs"))
         instance.type_var = Mock(get=Mock(return_value="All types"))
         instance.diff_var = Mock(get=Mock(return_value="All difficulties"))
+        instance._filter = Mock(
+            pack_picks=Mock(return_value=frozenset()),
+            type_picks=Mock(return_value=frozenset()),
+            difficulty_picks=Mock(return_value=frozenset()))
         instance.course_geometry = None
         instance.advanced_search_geometry = None
         instance.song_page_geometry = None
@@ -4963,7 +5011,7 @@ class LiveSongPageOpenTests(unittest.TestCase):
         root.update()
         page = application.song_page
         self.assertEqual(page._title_label["text"], "One")
-        application.pack_var.set("Q")
+        application._filter.set_picks(pack=frozenset({"Q"}))
         for _ in range(5):
             root.update()
         # The guard is what makes this a no-op: without it the click
@@ -5010,7 +5058,7 @@ class LiveSongPageOpenTests(unittest.TestCase):
         page = application.song_page
         self.assertEqual(page._previous_button["state"], "normal")
         self.assertEqual(page._next_button["state"], "normal")
-        application.pack_var.set("P")
+        application._filter.set_picks(pack=frozenset({"P"}))
         for _ in range(5):
             root.update()
         self.assertEqual(page._title_label["text"], "Three")

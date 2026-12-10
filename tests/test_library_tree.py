@@ -50,9 +50,8 @@ def make_filter(rows=()):
     """A real LibraryFilter on _ValueVars, holding the given rows."""
     search_var = _ValueVar("")
     filt = LibraryFilter(
-        search_var, _ValueVar("All packs"), _ValueVar("All types"),
-        _ValueVar("All difficulties"), _ValueVar(False), _ValueVar(False),
-        Mock(), Mock(), Mock(), Mock(), Mock())
+        search_var, _ValueVar(False), _ValueVar(False),
+        frozenset(), frozenset(), frozenset(), Mock(), Mock())
     filt.set_rows(list(rows))
     return filt
 

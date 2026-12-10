@@ -325,9 +325,9 @@ def scenario_main():
 
     # 7-9. filter edits --------------------------------------------------------------
     select(("Song 040", "Hard"))
-    app.diff_var.set("Hard")
+    app._filter.set_picks(difficulty=frozenset({"Hard"}))
     trace("07 filter Hard (selection cleared, tag must clear)")
-    app.diff_var.set("All difficulties")
+    app._filter.set_picks(difficulty=frozenset())
     trace("08 filter back to all")
     app.search_var.set("Song 01")
     trace("09 search typed")
@@ -343,13 +343,13 @@ def scenario_main():
     table.sort_by("Best %")
     trace("12 sort Best % after sync")
 
-    app.diff_var.set("Hard")
+    app._filter.set_picks(difficulty=frozenset({"Hard"}))
     trace("13a narrow to Hard")
     STATE_B2 = with_changes(STATE_B, 1)
     write_stats(STATE_B2)
     loader.sync_scores()
     trace("13b sync B2 while narrowed (changes also hit hidden rows)")
-    app.diff_var.set("All difficulties")
+    app._filter.set_picks(difficulty=frozenset())
     trace("13c widen: hidden changed rows must show new values")
 
     STATE_C = copy.deepcopy(STATE_B2)
@@ -408,13 +408,13 @@ def scenario_main():
     loader.load_data()
     trace("18 reload: Stats.xml changed only (reused rows re-scored in the worker)")
 
-    app.diff_var.set("Hard")
+    app._filter.set_picks(difficulty=frozenset({"Hard"}))
     select(("Song 040", "Hard"))
     write_cache(4, title="Song 004 again", meter_bump=1)
     write_stats(with_changes(STATE_E, 4))
     loader.load_data()
     trace("19 reload while narrowed to Hard with a selection")
-    app.diff_var.set("All difficulties")
+    app._filter.set_picks(difficulty=frozenset())
     trace("19b widen after reload")
 
     # 19c. a row whose saved tuple still says "selected" after the selection moved
