@@ -1021,9 +1021,6 @@ class RebindingHazardTests(unittest.TestCase):
         instance.show_distribution_panel = Mock(
             get=Mock(return_value=False))
         instance.distribution_metric = Mock(get=Mock(return_value="Meter"))
-        instance.pack_var = Mock(get=Mock(return_value="All packs"))
-        instance.type_var = Mock(get=Mock(return_value="All types"))
-        instance.diff_var = Mock(get=Mock(return_value="All difficulties"))
         instance._filter = Mock(
             pack_picks=Mock(return_value=frozenset()),
             type_picks=Mock(return_value=frozenset()),

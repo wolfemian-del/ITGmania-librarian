@@ -81,14 +81,14 @@ def chart_bar_at(bars, x, y):
 def chart_click_decision(metric: str, token, difficulty_picks, query: str):
     """What a click on a chart bar writes: (difficulty, query), None for a value it does not write.
 
-    Difficulty clicks write the pick set (stage 1 of proposal 0032:
-    the clicked difficulty alone, or the empty set when the click
-    switches the active one off) and write the query only when
-    removing a diff: directive changes it. Whether the clicked
-    difficulty is already active is membership in the pick set by
-    stripped-casefold key; when the set is empty and the active
-    difficulty comes only from a diff: directive, a click on the
-    directive's own bar clears it and a click on a different bar
+    Difficulty clicks toggle the clicked difficulty in the pick set
+    (stage 2 of proposal 0032): clicking a picked difficulty removes
+    it, keeping the other picks, and clicking an unpicked one adds
+    it; either way any diff: directive is removed, as today. Whether
+    the clicked difficulty is already active is membership in the
+    pick set by stripped-casefold key; when the set is empty and the
+    active difficulty comes only from a diff: directive, a click on
+    the directive's own bar clears it and a click on a different bar
     replaces it, exactly as before proposal 0032 (diff: is a
     substring match, so folding it into the set is not always
     possible). Other metrics never write the pick set and always
@@ -106,14 +106,21 @@ def chart_click_decision(metric: str, token, difficulty_picks, query: str):
         if difficulty_picks:
             already_active = token_key in {
                 pick.strip().casefold() for pick in difficulty_picks}
+            if already_active:
+                new_picks = frozenset(
+                    pick for pick in difficulty_picks
+                    if pick.strip().casefold() != token_key)
+            else:
+                new_picks = frozenset({*difficulty_picks, token})
         else:
             current = dict(get_active_chart_filters(
                 difficulty_picks, query)).get(metric)
             already_active = bool(current) and filter_texts_match(
                 current[0], token)
+            new_picks = (frozenset() if already_active
+                         else frozenset({token}))
         new_query = replace_search_directive(query, "diff", None)
-        return (frozenset() if already_active else frozenset({token}),
-                new_query if new_query != query else None)
+        return (new_picks, new_query if new_query != query else None)
     current = dict(get_active_chart_filters(difficulty_picks, query)).get(metric)
     already_active = current is not None and filter_texts_match(current, token)
     return None, replace_search_directive(

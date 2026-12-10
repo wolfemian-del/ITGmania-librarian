@@ -54,9 +54,7 @@ from itgmania_library.course_builder import CourseBuilder
 from itgmania_library.data_paths_dialog import DataPathsDialog
 from itgmania_library.library_filter import (
     LibraryFilter,
-    checked_picks,
     compute_choices,
-    difficulty_key,
     picks_for_settings,
     read_saved_picks,
 )
@@ -75,6 +73,7 @@ from itgmania_library import library_packs
 from itgmania_library.library_images import ImageCache
 from itgmania_library.library_table import LibraryTable
 from itgmania_library.library_tree import LibraryTree
+from itgmania_library.multi_select_button import MultiSelectButton
 from itgmania_library.song_page import SongPage
 from itgmania_library.distribution_panel import DistributionPanel
 from itgmania_library.library_constants import (
@@ -372,10 +371,8 @@ class LibraryApp:
         self.search_var = tk.StringVar()
         # The dropdown pick sets (proposal 0032), read from settings
         # here and handed to the filter in _build; the filter owns
-        # them from then on. Stage 1 keeps the comboboxes behind a
-        # small adapter: pack_var/type_var/diff_var are only what the
-        # comboboxes display (one value: the first pick, or the
-        # "All …" label when the set is empty).
+        # them from then on. The filter-bar controls are
+        # MultiSelectButtons, built in _build over these sets.
         self._initial_pack_picks = read_saved_picks(
             self.saved_settings.get("filter_pack"), "All packs")
         self._initial_type_picks = read_saved_picks(
@@ -383,13 +380,6 @@ class LibraryApp:
         self._initial_difficulty_picks = read_saved_picks(
             self.saved_settings.get("filter_difficulty"),
             "All difficulties")
-        self.pack_var = tk.StringVar(value=self._combo_display(
-            self._initial_pack_picks, [], "All packs"))
-        self.type_var = tk.StringVar(value=self._combo_display(
-            self._initial_type_picks, [], "All types"))
-        self.diff_var = tk.StringVar(value=self._combo_display(
-            self._initial_difficulty_picks, [], "All difficulties",
-            difficulty=True))
         self.scored_var = tk.BooleanVar(value=False)
         # Favorites only (Proposal 0030) is a session lens like Scored
         # only: it starts off and is not persisted.
@@ -449,7 +439,7 @@ class LibraryApp:
         self.type_filter = None
         self.diff_filter = None
         # The dropdown choice lists from the last load (proposal
-        # 0032), for the combobox adapter's display order.
+        # 0032), handed to the filter-bar controls in load order.
         self._filter_choices = ([], [], [])
         self.dist_button = None
         self.content_frame = None
@@ -657,23 +647,36 @@ class LibraryApp:
         self.search_entry = self._entry(bar, "", self.search_var)
         self.search_entry.pack(side="left", fill="x", expand=True, padx=(0, scale_pixels(4, self._dpi_scale)))
         self._button(bar, "Advanced…", self.advanced_search.open_dialog).pack(side="left", padx=(0, scale_pixels(8, self._dpi_scale)))
-        self.pack_filter = self._combo(bar, self.pack_var, ["All packs"])
-        self.pack_filter.pack(side="left", padx=scale_pixels(4, self._dpi_scale))
-        self.type_filter = self._combo(bar, self.type_var, ["All types"])
-        self.type_filter.pack(side="left", padx=scale_pixels(4, self._dpi_scale))
-        self.diff_filter = self._combo(bar, self.diff_var, ["All difficulties"])
-        self.diff_filter.pack(side="left", padx=scale_pixels(4, self._dpi_scale))
-        # A pick in any filter dropdown replaces that pick set and
-        # saves the settings at once (proposals 0006, 0032 stage 1).
-        self.pack_filter.bind(
-            "<<ComboboxSelected>>",
-            lambda _event: self._on_filter_combo_selected("pack"))
-        self.type_filter.bind(
-            "<<ComboboxSelected>>",
-            lambda _event: self._on_filter_combo_selected("type"))
-        self.diff_filter.bind(
-            "<<ComboboxSelected>>",
-            lambda _event: self._on_filter_combo_selected("difficulty"))
+        # The filter dropdowns (proposal 0032): a MultiSelectButton
+        # each, in the same filter-bar spots the comboboxes held.
+        # A user tick in one replaces that pick set and saves the
+        # settings at once (proposals 0006, 0032); a chart click or
+        # a load prune updates the controls silently through the
+        # filter subscription below.
+        self.pack_filter = MultiSelectButton(
+            bar, choices=[], selected=self._initial_pack_picks,
+            empty_label="All packs",
+            on_change=lambda picks: self._on_filter_pick_changed(
+                "pack", picks),
+            button_factory=self._button, dpi_scale=self._dpi_scale)
+        self.pack_filter.button.pack(
+            side="left", padx=scale_pixels(4, self._dpi_scale))
+        self.type_filter = MultiSelectButton(
+            bar, choices=[], selected=self._initial_type_picks,
+            empty_label="All types",
+            on_change=lambda picks: self._on_filter_pick_changed(
+                "type", picks),
+            button_factory=self._button, dpi_scale=self._dpi_scale)
+        self.type_filter.button.pack(
+            side="left", padx=scale_pixels(4, self._dpi_scale))
+        self.diff_filter = MultiSelectButton(
+            bar, choices=[], selected=self._initial_difficulty_picks,
+            empty_label="All difficulties",
+            on_change=lambda picks: self._on_filter_pick_changed(
+                "difficulty", picks),
+            button_factory=self._button, dpi_scale=self._dpi_scale)
+        self.diff_filter.button.pack(
+            side="left", padx=scale_pixels(4, self._dpi_scale))
         tk.Checkbutton(bar, text="Scored only", variable=self.scored_var, bg=theme.BG_WINDOW, fg=theme.TEXT_LABEL,
                        activebackground=theme.BG_WINDOW, activeforeground=theme.TEXT_ON_ACCENT, selectcolor=theme.BG_INPUT,
                        font=theme.FONT_BODY).pack(side="left", padx=scale_pixels(9, self._dpi_scale))
@@ -697,10 +700,10 @@ class LibraryApp:
             self._initial_pack_picks, self._initial_type_picks,
             self._initial_difficulty_picks,
             self.search_entry, self.root)
-        # The combobox adapter follows the pick sets silently: a
-        # chart click or a load prune updates what the comboboxes
-        # display without firing their selection handlers.
-        self._filter.subscribe(self._sync_filter_combos)
+        # The filter-bar controls follow the pick sets silently: a
+        # chart click or a load prune updates their labels and ticks
+        # without firing their change callbacks.
+        self._filter.subscribe(self._sync_filter_controls)
         # The distribution panel component (distribution_panel.py): it owns the chart panel
         # beside the table. It reads the filter values through getter callbacks (proposal
         # 0031); its show/metric variables stay the app's own (the View menu binds one,
@@ -1035,60 +1038,30 @@ class LibraryApp:
         """
         return self.install_songs_var.get()
 
-    @staticmethod
-    def _combo_display(picks, choices, all_label, difficulty=False):
-        """What a stage 1 combobox displays for a pick set (proposal 0032).
-
-        The "All …" label for an empty set; otherwise the first pick
-        in choice order (a multi-element set from a hand-edited
-        settings file displays that one value), falling back to the
-        deterministic settings order before a load has supplied
-        choices. Difficulty picks match choices by key and display
-        the choice spelling.
-        """
-        picks = checked_picks(
-            picks, "difficulty" if difficulty else "filter")
-        if not picks:
-            return all_label
-        if difficulty:
-            by_key = {difficulty_key(pick): pick for pick in picks}
-            for choice in choices:
-                if difficulty_key(choice) in by_key:
-                    return choice
-        else:
-            for choice in choices:
-                if choice in picks:
-                    return choice
-        return picks_for_settings(picks, difficulty=difficulty)[0]
-
-    def _sync_filter_combos(self):
-        """Show the filter's pick sets in the comboboxes, silently.
+    def _sync_filter_controls(self):
+        """Show the filter's pick sets in the filter-bar controls, silently.
 
         Subscribed to the filter: a chart click, a load prune or a
-        combobox selection itself lands here. Setting the display
-        variables fires no selection handler, so this never writes
-        back into the filter or saves.
+        user tick itself lands here. set_choices/set_selected fire
+        no change callback, so this never writes back into the
+        filter or saves; and set_choices only closes an open popup
+        when the choices actually changed, so a tick never closes
+        the popup it came from.
         """
         if self._filter is None:
             return
         packs, types, difficulties = self._filter_choices
-        self.pack_var.set(self._combo_display(
-            self._filter.pack_picks(), packs, "All packs"))
-        self.type_var.set(self._combo_display(
-            self._filter.type_picks(), types, "All types"))
-        self.diff_var.set(self._combo_display(
-            self._filter.difficulty_picks(), difficulties,
-            "All difficulties", difficulty=True))
+        self.pack_filter.set_choices(packs)
+        self.pack_filter.set_selected(self._filter.pack_picks())
+        self.type_filter.set_choices(types)
+        self.type_filter.set_selected(self._filter.type_picks())
+        self.diff_filter.set_choices(difficulties)
+        self.diff_filter.set_selected(self._filter.difficulty_picks())
 
-    def _on_filter_combo_selected(self, which):
-        """A combobox pick replaces that dropdown's pick set (stage 1)
-        and saves at once, as a dropdown pick always has (0006)."""
-        displays = {"pack": (self.pack_var, "All packs"),
-                    "type": (self.type_var, "All types"),
-                    "difficulty": (self.diff_var, "All difficulties")}
-        var, all_label = displays[which]
-        value = var.get()
-        picks = frozenset() if value == all_label else frozenset({value})
+    def _on_filter_pick_changed(self, which, picks):
+        """A user tick in a filter control replaces that dropdown's
+        pick set (proposal 0032) and saves at once, as a dropdown
+        pick always has (0006)."""
         self._filter.set_picks(**{which: picks})
         self._save_settings()
 
@@ -1769,13 +1742,14 @@ class LibraryApp:
             return
         choices = compute_choices(rows)
         self._filter_choices = choices
-        for combo, label, values in (
-                (getattr(self, "pack_filter", None), "All packs", choices[0]),
-                (getattr(self, "type_filter", None), "All types", choices[1]),
-                (getattr(self, "diff_filter", None), "All difficulties",
-                 choices[2])):
-            if combo is not None:
-                combo.configure(values=[label] + values)
+        for control, values in (
+                (getattr(self, "pack_filter", None), choices[0]),
+                (getattr(self, "type_filter", None), choices[1]),
+                (getattr(self, "diff_filter", None), choices[2])):
+            if control is not None:
+                # A changed list closes an open popup (proposal
+                # 0032); an unchanged one leaves it open.
+                control.set_choices(values)
         with self._filter.batch():
             self._filter.set_rows(rows)
             self._filter.prune_picks(choices)

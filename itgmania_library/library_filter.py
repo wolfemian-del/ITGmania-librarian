@@ -201,7 +201,7 @@ class LibraryFilter:
         would leave alone. A str argument raises TypeError. Refreshes
         through the refresh-unless-batching path, and does not notify
         when nothing changed. Difficulty callers pass canonical names
-        (the choice spelling), as the combobox and chart click do;
+        (the choice spelling), as the control and chart click do;
         membership compares by key, but the stored spelling is what
         settings write until a load prune canonicalises it.
         """

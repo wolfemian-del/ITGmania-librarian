@@ -627,18 +627,34 @@ class ChartClickLogicTests(unittest.TestCase):
             data.chart_click_decision("BPM", token, frozenset(), "Smiley bpm:>=120 bpm:<140"),
             (None, "Smiley"))
 
-    def test_stage1_bar_click_replaces_or_clears_a_multi_pick_set(self):
-        # Proposal 0032 stage 1: toggling is stage 2. With several
-        # difficulties picked (hand-edited settings), a click on an
-        # unpicked bar replaces the set and a click on a picked bar
-        # clears it, exactly the single-pick behaviour.
+    def test_stage2_bar_click_toggles_membership_both_ways(self):
+        # Proposal 0032 stage 2: a bar click toggles that difficulty
+        # in the set, keeping the other picks; a click on a picked
+        # bar removes just it.
         picks = frozenset({"Hard", "Challenge"})
         self.assertEqual(
             data.chart_click_decision("Difficulty", "Easy", picks, "Smiley"),
-            (frozenset({"Easy"}), None))
+            (frozenset({"Easy", "Challenge", "Hard"}), None))
         self.assertEqual(
             data.chart_click_decision("Difficulty", "Hard", picks, "Smiley"),
+            (frozenset({"Challenge"}), None))
+        # Toggling the last pick out empties the set.
+        self.assertEqual(
+            data.chart_click_decision(
+                "Difficulty", "Hard", frozenset({"Hard"}), "Smiley"),
             (frozenset(), None))
+        # A toggle still removes any diff: directive.
+        self.assertEqual(
+            data.chart_click_decision(
+                "Difficulty", "Easy", picks, "Smiley diff:hard"),
+            (frozenset({"Easy", "Challenge", "Hard"}), "Smiley"))
+        # A case-variant spelling of a picked difficulty toggles it
+        # off by key, and the kept picks keep their spelling.
+        self.assertEqual(
+            data.chart_click_decision(
+                "Difficulty", "HARD", frozenset({"hard", "Challenge"}),
+                "Smiley"),
+            (frozenset({"Challenge"}), None))
 
     def test_directive_only_click_replaces_or_clears(self):
         # The diff:-only rule: a different bar replaces the directive

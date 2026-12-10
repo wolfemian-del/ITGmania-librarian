@@ -147,12 +147,9 @@ class FilterWiringGuardTests(unittest.TestCase):
     @staticmethod
     def make_app_and_filter(root=None):
         """A bare app wired the way _build wires it: shared variables,
-        combobox display variables, and the filter owning the picks."""
+        filter-bar controls, and the filter owning the picks."""
         instance = object.__new__(app.LibraryApp)
         instance.search_var = _ValueVar("")
-        instance.pack_var = _ValueVar("All packs")
-        instance.type_var = _ValueVar("All types")
-        instance.diff_var = _ValueVar("All difficulties")
         instance.scored_var = _ValueVar(False)
         instance.favorites_var = _ValueVar(False)
         instance.search_entry = Mock()
@@ -164,13 +161,10 @@ class FilterWiringGuardTests(unittest.TestCase):
         instance._filter = LibraryFilter(
             instance.search_var, instance.scored_var,
             instance.favorites_var,
-            app.read_saved_picks(instance.pack_var.get(), "All packs"),
-            app.read_saved_picks(instance.type_var.get(), "All types"),
-            app.read_saved_picks(instance.diff_var.get(),
-                                 "All difficulties"),
+            frozenset(), frozenset(), frozenset(),
             instance.search_entry, instance.root)
         instance._filter_choices = ([], [], [])
-        instance._filter.subscribe(instance._sync_filter_combos)
+        instance._filter.subscribe(instance._sync_filter_controls)
         instance._filter.subscribe(instance.refresh_table)
         return instance
 
@@ -180,12 +174,16 @@ class FilterWiringGuardTests(unittest.TestCase):
         self.assertIs(filt.search_var, instance.search_var)
         self.assertIs(filt.scored_var, instance.scored_var)
         self.assertIs(filt.favorites_var, instance.favorites_var)
-        # The pick sets start empty and the comboboxes display the
-        # "All …" labels (proposal 0032 stage 1 adapter).
+        # The pick sets start empty (proposal 0032).
         self.assertEqual(filt.pack_picks(), frozenset())
         self.assertEqual(filt.type_picks(), frozenset())
         self.assertEqual(filt.difficulty_picks(), frozenset())
-        self.assertEqual(instance.pack_var.get(), "All packs")
+        # The subscription shows a pick change in the controls,
+        # silently: no save, no write back into the filter.
+        filt.set_picks(pack=frozenset({"Pack1"}))
+        instance.pack_filter.set_selected.assert_called_with(
+            frozenset({"Pack1"}))
+        instance.pack_filter.set_choices.assert_called_with([])
 
     def test_set_rows_refreshes_and_the_rows_are_the_ones_shown(self):
         instance = self.make_app_and_filter()
@@ -294,11 +292,12 @@ class FilterWiringGuardTests(unittest.TestCase):
         self.assertEqual(panel._get_favorites_only,
                          instance.favorites_var.get)
         # A chart click through the panel lands on the filter: the
-        # difficulty is set and the table refreshes exactly once.
+        # difficulty is set, the control shows it, and the table refreshes exactly once.
         filt.set_rows(list(ROWS))
         instance.refresh_table.reset_mock()
         panel._apply_chart_filter(difficulty=frozenset({"Hard"}))
-        self.assertEqual(instance.diff_var.get(), "Hard")
+        instance.diff_filter.set_selected.assert_called_with(
+            frozenset({"Hard"}))
         instance.refresh_table.assert_called_once_with()
 
     def test_apply_chart_filter_can_clear_favorites_in_the_same_batch(self):
@@ -596,35 +595,19 @@ class PickSetTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             panel.clear_chart_filter()
 
-    def test_combo_display_shows_first_pick_in_choice_order(self):
-        display = app.LibraryApp._combo_display
-        self.assertEqual(
-            display(frozenset({"Pack2", "Pack1"}),
-                    ["Pack1", "Pack2"], "All packs"),
-            "Pack1")
-        self.assertEqual(display(frozenset(), ["Pack1"], "All packs"),
-                         "All packs")
-        self.assertEqual(
-            display(frozenset({"hard"}), ["Hard"], "All difficulties",
-                    difficulty=True),
-            "Hard")
-        with self.assertRaises(TypeError):
-            display("Pack1", ["Pack1"], "All packs")
-        with self.assertRaises(TypeError):
-            display(frozenset({42}), ["Pack1"], "All packs")
-
-    def test_combo_selection_replaces_the_set_and_saves(self):
+    def test_pick_change_replaces_the_set_and_saves(self):
+        # The stage 2 form of the stage 1 combobox test: a user tick
+        # in a control replaces that pick set and saves at once.
         instance = FilterWiringGuardTests.make_app_and_filter()
         instance._filter.set_picks(
             difficulty=frozenset({"Hard", "Challenge"}))
         instance._save_settings = Mock()
-        instance.diff_var.set("Easy")
-        instance._on_filter_combo_selected("difficulty")
+        instance._on_filter_pick_changed(
+            "difficulty", frozenset({"Easy"}))
         self.assertEqual(instance._filter.difficulty_picks(),
                          frozenset({"Easy"}))
         instance._save_settings.assert_called_once_with()
-        instance.diff_var.set("All difficulties")
-        instance._on_filter_combo_selected("difficulty")
+        instance._on_filter_pick_changed("difficulty", frozenset())
         self.assertEqual(instance._filter.difficulty_picks(),
                          frozenset())
 

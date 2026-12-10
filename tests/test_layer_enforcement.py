@@ -6,9 +6,9 @@ which direction imports may flow. Nothing checked that until this test:
 it reads the import graph from the package with ast and fails if a cycle
 appears or a module that should never touch Tkinter starts importing it.
 
-The Tkinter boundary is pinned as an exact set: the eight modules that
+The Tkinter boundary is pinned as an exact set: the nine modules that
 import Tkinter today are the window code, plus the loader (which shows
-the loading window). A ninth module gaining a tkinter import fails here
+the loading window). A tenth module gaining a tkinter import fails here
 first, and a window module losing one fails the same way, so the set is
 updated deliberately in either direction, with the layer diagram.
 
@@ -44,6 +44,7 @@ TK_MODULES = frozenset((
     "library_table",
     "library_tree",
     "library_librarian",
+    "multi_select_button",
     "song_page",
 ))
 
@@ -58,6 +59,7 @@ LAYERS = {
     "library_stores": 3,
     "advanced_search": 3,
     "distribution_panel": 3,
+    "multi_select_button": 3,
     "data_paths_dialog": 3,
     "library_filter": 2,
     "course_builder": 2,
