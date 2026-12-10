@@ -42,3 +42,4 @@ line in each file's header is the record; this index summarizes it.
 | [0029](0029-banner-header.md) | Tree-view banner header: a fixed-height header instead of the variable side strip | Accepted 2026-12-07 | PR #365 (merged 2026-12-07) |
 | [0030](0030-favorites-column.md) | Favorites in the table: a stored Favorite column and a Favorites-only filter | Accepted 2026-12-08 | PR #368 |
 | [0031](0031-distribution-panel-boundary.md) | Distribution panel boundary: filter reads as getter callbacks | Accepted 2026-12-09 | — |
+| [0032](0032-multi-select-dropdowns.md) | Multi-select library dropdowns: checkbox popups over pick sets | Accepted 2026-12-10 | PR #375 |
