@@ -2488,23 +2488,51 @@ class LiveBannerStripTests(unittest.TestCase):
                     LiveTreeViewSwitchTests._rows(("Song A", "Alpha")))
                 root.update()
                 tree = application._tree
-                # The cache starts empty, so the selection takes the
-                # miss path: queue → worker → after → _on_decoded.
-                self.assertEqual(len(application._image_cache), 0)
                 deadline = time.monotonic() + 10
+                queued = []
+                delivered = []
 
                 def select():
                     # The startup snapshot load is deferred 50 ms and
                     # rebuilds the tree (clearing the strip), so the
                     # selection happens after it has run — selecting
                     # before mainloop starts would be wiped by it.
+                    # The cache is emptied here, on the UI thread in
+                    # the same callback as the selection, so no
+                    # worker delivery can interleave and refill it
+                    # first (issue #380: asserting it empty before
+                    # mainloop raced the startup deliveries). The
+                    # spies then pin the miss path itself: the
+                    # selection queues a decode, and the worker's
+                    # result is delivered back.
+                    cache = application._image_cache
+                    cache._entries.clear()
+                    cache._bytes = 0
+                    tree.strip.clear()
+                    queue_put = tree.strip._queue.put
+
+                    def spy_put(item):
+                        queued.append(item)
+                        queue_put(item)
+
+                    tree.strip._queue.put = spy_put
+                    on_decoded = tree.strip._on_decoded
+
+                    def spy_decoded(generation, path, box, resized,
+                                    key=None):
+                        delivered.append(resized)
+                        on_decoded(generation, path, box, resized,
+                                   key)
+
+                    tree.strip._on_decoded = spy_decoded
                     series = tree.tree.get_children("")[0]
                     pack = tree.tree.get_children(series)[0]
                     tree.tree.selection_set(pack)
                     tree.tree.focus(pack)
 
                 def check():
-                    if tree.strip._image is not None or \
+                    if (any(image is not None for image in delivered)
+                            and tree.strip._image is not None) or \
                             time.monotonic() > deadline:
                         root.quit()
                     else:
@@ -2513,6 +2541,9 @@ class LiveBannerStripTests(unittest.TestCase):
                 root.after(200, select)
                 root.after(250, check)
                 root.mainloop()
+                self.assertTrue(queued)
+                self.assertTrue(
+                    any(image is not None for image in delivered))
                 self.assertIsNotNone(tree.strip._image)
                 self.assertEqual(tree.strip.title, "Alpha")
         finally:
