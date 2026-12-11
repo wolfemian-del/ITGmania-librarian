@@ -47,6 +47,10 @@ _MAX_VISIBLE_ROWS = 11
 # The widest the popup grows for long values, in canonical pixels.
 _MAX_POPUP_WIDTH = 420
 _TOOLTIP_DELAY_MS = 500
+# The longest button label, in characters; a longer pick is
+# truncated with an ellipsis (the tooltip keeps the full name),
+# so a long pack name cannot crowd out the filter bar.
+_MAX_LABEL_CHARS = 24
 
 
 def _plain_button(parent, text, command):
@@ -150,6 +154,8 @@ class MultiSelectButton:
             return
         self._selected = selected
         self.button.configure(text=self._label_text())
+        # A tooltip already showing names the old selection.
+        self._hide_tooltip()
         self._sync_checkbuttons()
 
     def toggle(self):
@@ -167,6 +173,15 @@ class MultiSelectButton:
         popup = tk.Toplevel(self._parent)
         popup.overrideredirect(True)
         popup.transient(self._parent.winfo_toplevel())
+        # Position it under the button before anything maps it:
+        # building the rows calls update_idletasks, which maps a
+        # fresh toplevel at the desktop origin, and Windows Tk 9
+        # then ignores the position in the geometry set afterwards
+        # (PR #377 panel). The size is set below, once measured;
+        # the position may shift then only to stay on screen.
+        popup.geometry(
+            f"+{self.button.winfo_rootx()}"
+            f"+{self.button.winfo_rooty() + self.button.winfo_height()}")
         popup.bind("<Escape>", lambda _event: self.close())
         popup.bind("<FocusOut>", lambda _event: self._close_if_focus_left())
         popup.bind("<Destroy>", self._on_popup_destroyed)
@@ -192,7 +207,7 @@ class MultiSelectButton:
         interior.bind("<Configure>", lambda _event: canvas.configure(
             scrollregion=canvas.bbox("all")))
         for choice in self._choices:
-            var = tk.BooleanVar(value=choice in self._selected)
+            var = tk.BooleanVar(value=self._is_picked(choice))
             check = self._checkbutton(
                 interior, choice, var,
                 lambda _choice=choice: self._on_choice_toggled())
@@ -228,7 +243,8 @@ class MultiSelectButton:
         canvas.pack(side="left", fill="both", expand=True)
         popup.update_idletasks()
         width = max(self.button.winfo_width(),
-                    min(outer.winfo_reqwidth(), _MAX_POPUP_WIDTH))
+                    min(outer.winfo_reqwidth(),
+                        scale_pixels(_MAX_POPUP_WIDTH, self._dpi_scale)))
         height = outer.winfo_reqheight()
         x = self.button.winfo_rootx()
         y = self.button.winfo_rooty() + self.button.winfo_height()
@@ -251,6 +267,7 @@ class MultiSelectButton:
             first = self._popup_checks[1]
         elif first is None:
             first = self._popup_checks[0]
+        self._scroll_into_view(canvas, interior, first, visible_height)
         first.focus_set()
 
     def close(self):
@@ -275,20 +292,76 @@ class MultiSelectButton:
 
     def _checkbutton(self, parent, text, variable, command):
         """One popup row, styled like the filter bar's checkbuttons."""
-        return tk.Checkbutton(
+        check = tk.Checkbutton(
             parent, text=text, variable=variable, command=command,
             bg=theme.BG_INPUT, fg=theme.TEXT_PRIMARY,
             activebackground=theme.BG_INPUT,
             activeforeground=theme.TEXT_PRIMARY,
             selectcolor=theme.BG_INPUT, font=theme.FONT_BODY,
             anchor="w")
+        # Tk binds Return on checkbuttons only on X11; Windows
+        # gets Space alone, so bind it here. Returning "break"
+        # stops the X11 class binding toggling a second time.
+        check.bind("<Key-Return>", self._on_row_return)
+        return check
+
+    @staticmethod
+    def _on_row_return(event):
+        event.widget.invoke()
+        return "break"
+
+    @staticmethod
+    def _scroll_into_view(canvas, interior, check, visible_height):
+        """Scroll the choice list so check's row is visible.
+
+        Opening focuses the first selected row, which in a long
+        list can sit below the fold; focus without visibility
+        leaves keyboard users nowhere they can see.
+        """
+        list_height = interior.winfo_reqheight()
+        if list_height <= visible_height:
+            return
+        # The All row sits above the canvas, so a choice row's
+        # offset inside the interior is its own winfo_y.
+        top = check.winfo_y()
+        bottom = top + check.winfo_reqheight()
+        first_fraction, last_fraction = canvas.yview()
+        if top < first_fraction * list_height:
+            canvas.yview_moveto(top / list_height)
+        elif bottom > last_fraction * list_height:
+            canvas.yview_moveto(
+                (bottom - visible_height) / list_height)
+
+    @staticmethod
+    def _pick_key(value):
+        """The key picks match choices by: stripped and casefolded,
+        as the filter matches difficulties (issue #172). A chart
+        click can add a spelling the choice list canonicalised
+        away ("foo" against "Foo"); matching by key keeps that
+        row ticked instead of showing an empty popup."""
+        return value.strip().casefold()
+
+    def _is_picked(self, choice):
+        key = self._pick_key(choice)
+        return any(self._pick_key(pick) == key for pick in self._selected)
+
+    def _canonical(self, pick):
+        """The choice spelling for a pick, or the pick itself when
+        no choice matches it by key (a pre-load pick)."""
+        key = self._pick_key(pick)
+        for choice in self._choices:
+            if self._pick_key(choice) == key:
+                return choice
+        return pick
 
     def _display_order(self, picks):
-        """Picks in the choices' display order; picks not in the
-        choices (a pre-load pick) after them, casefold-sorted, so the
-        order is deterministic either way."""
+        """Picks in the choices' display order, spelled as the
+        choices spell them; picks not in the choices (a pre-load
+        pick) after them, casefold-sorted, so the order is
+        deterministic either way."""
         order = {choice: index for index, choice in enumerate(self._choices)}
-        return sorted(picks, key=lambda pick: (
+        canonical = {self._canonical(pick) for pick in picks}
+        return sorted(canonical, key=lambda pick: (
             order.get(pick, len(order)), pick.casefold(), pick))
 
     def _label_text(self):
@@ -296,8 +369,12 @@ class MultiSelectButton:
         if not ordered:
             return self._empty_label
         if len(ordered) == 1:
-            return ordered[0]
-        return f"{ordered[0]} +{len(ordered) - 1}"
+            label = ordered[0]
+        else:
+            label = f"{ordered[0]} +{len(ordered) - 1}"
+        if len(label) > _MAX_LABEL_CHARS:
+            label = label[:_MAX_LABEL_CHARS - 1].rstrip() + "…"
+        return label
 
     def _first_selected_check(self):
         """The checkbutton of the first pick in display order, or None."""
@@ -316,33 +393,33 @@ class MultiSelectButton:
         if self._popup is None:
             return
         for choice, var in self._check_vars.items():
-            var.set(choice in self._selected)
+            var.set(self._is_picked(choice))
         if self._all_var is not None:
             self._all_var.set(not self._selected)
 
-    def _update_selection(self, picks, fire):
-        """Record a new pick set, refresh the label and ticks, and
-        report it to the callback when it changed and the change is
-        the user's (fire)."""
+    def _update_selection(self, picks):
+        """Record a user tick's pick set, refresh the label and
+        ticks, and report it to the callback when it changed.
+        External updates go through set_selected, silently."""
         changed = picks != self._selected
         self._selected = picks
         self.button.configure(text=self._label_text())
+        self._hide_tooltip()
         self._sync_checkbuttons()
-        if changed and fire and self._on_change is not None:
+        if changed and self._on_change is not None:
             self._on_change(self._selected)
 
     def _on_choice_toggled(self):
         """A user tick: the new set is what the checkbuttons now show."""
         self._update_selection(
             frozenset(choice for choice, var in self._check_vars.items()
-                      if var.get()),
-            fire=True)
+                      if var.get()))
 
     def _on_all_row(self):
         """The "All …" row: it clears a non-empty set; an already
         empty set leaves it checked and reports nothing."""
         if self._selected:
-            self._update_selection(frozenset(), fire=True)
+            self._update_selection(frozenset())
         elif self._all_var is not None:
             self._all_var.set(True)
 
@@ -428,14 +505,14 @@ class MultiSelectButton:
         tip = tk.Toplevel(self._parent)
         tip.overrideredirect(True)
         tip.transient(self._parent.winfo_toplevel())
+        tip.geometry(
+            f"+{self.button.winfo_rootx()}"
+            f"+{self.button.winfo_rooty() + self.button.winfo_height() + 4}")
         tk.Label(tip, text=self.tooltip_text(), bg=theme.BG_INPUT,
                  fg=theme.TEXT_PRIMARY, font=theme.FONT_SMALL,
                  padx=scale_pixels(6, self._dpi_scale),
                  pady=scale_pixels(3, self._dpi_scale)).pack()
         tip.update_idletasks()
-        tip.geometry(
-            f"+{self.button.winfo_rootx()}+"
-            f"{self.button.winfo_rooty() + self.button.winfo_height() + 4}")
         self._tooltip = tip
 
     def _hide_tooltip(self):

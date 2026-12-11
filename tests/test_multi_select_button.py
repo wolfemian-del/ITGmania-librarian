@@ -11,9 +11,14 @@ call is the control's behaviour; whether Tk lets it stick is the
 window manager's.
 """
 
+import sys
 import time
-import tkinter as tk
 import unittest
+
+try:
+    import tkinter as tk
+except ImportError:
+    tk = None
 
 from itgmania_library.multi_select_button import MultiSelectButton
 
@@ -48,6 +53,14 @@ class MultiSelectButtonTests(unittest.TestCase):
         self.root.update()
 
     def _destroy_root(self):
+        # A test may warp the real pointer over a widget; left
+        # there, it leaks into later tests on a display without a
+        # window manager and disturbs them (PR #377 panel).
+        try:
+            self.root.event_generate(
+                "<Motion>", warp=True, x=2000, y=2000)
+        except tk.TclError:
+            pass
         try:
             self.root.destroy()
         except tk.TclError:
@@ -289,7 +302,18 @@ class MultiSelectButtonTests(unittest.TestCase):
         self.root.update()
         first = control._popup_checks[0]
         self._focus(first)
-        first.event_generate("<Key>", keysym="ISO_Left_Tab", state=1)
+        # Shift-Tab arrives as ISO_Left_Tab on X11 (which Windows
+        # Tk rejects as a keysym) and as Tab with Shift held on
+        # Windows; generate the platform's own sequence. The
+        # plain <Shift-Tab> binding is also pinned directly, so
+        # deleting either binding fails a test somewhere.
+        self.assertTrue(first.bind("<Shift-Tab>"))
+        self.assertTrue(first.bind("<Shift-ISO_Left_Tab>"))
+        if sys.platform == "win32":
+            first.event_generate("<Key>", keysym="Tab", state=1)
+        else:
+            first.event_generate(
+                "<Key>", keysym="ISO_Left_Tab", state=1)
         self.root.update()
         self.assertFalse(control.is_open())
         self.assertEqual(reversed_, [True])
@@ -327,8 +351,16 @@ class MultiSelectButtonTests(unittest.TestCase):
         self._focus(check)
         self._press_space(check)
         self.assertEqual(control.calls, [{"Pack1"}])
-        check.event_generate("<KeyPress-Return>")
-        self.root.update()
+        # Tk binds Return on checkbuttons only on X11, so clear
+        # the class binding: what toggles now is the control's
+        # own row binding, as it must on Windows.
+        self.root.bind_class("Checkbutton", "<Key-Return>", "")
+        try:
+            check.event_generate("<KeyPress-Return>")
+            self.root.update()
+        finally:
+            self.root.bind_class(
+                "Checkbutton", "<Key-Return>", "tk::CheckbuttonInvoke %W")
         self.assertEqual(control.calls, [{"Pack1"}, set()])
 
     def test_long_list_scrolls_and_a_short_one_does_not(self):
@@ -354,6 +386,51 @@ class MultiSelectButtonTests(unittest.TestCase):
         self.assertEqual(control.popup.winfo_y(),
                          control.button.winfo_rooty()
                          + control.button.winfo_height())
+
+    def test_long_pick_name_is_truncated_on_the_button(self):
+        long_name = "A very long pack name that crowds the bar"
+        control = self._control(choices=[long_name], selected={long_name})
+        self.assertLessEqual(len(control.label_text()), 24)
+        self.assertTrue(control.label_text().endswith("…"))
+        # The tooltip keeps the full name.
+        self.assertEqual(control.tooltip_text(), long_name)
+
+    def test_pick_spelled_differently_still_ticks_its_choice(self):
+        # A chart click can add "foo" against the choice "Foo":
+        # the row ticks by stripped-casefold key, and the label
+        # uses the choice's spelling.
+        control = self._control(
+            choices=["Foo", "Hard"], selected={"foo"},
+            empty_label="All difficulties")
+        self.assertEqual(control.label_text(), "Foo")
+        control.button.invoke()
+        self.root.update()
+        self.assertEqual(
+            [var.get() for var in control._check_vars.values()],
+            [True, False])
+        self.assertFalse(control._all_var.get())
+        # Ticking another row keeps the pick, canonicalised,
+        # instead of quietly dropping it.
+        control._popup_checks[2].invoke()
+        self.root.update()
+        self.assertEqual(control.calls, [{"Foo", "Hard"}])
+
+    def test_opening_scrolls_the_focused_pick_into_view(self):
+        choices = [f"Pack{i}" for i in range(30)]
+        control = self._control(choices=choices, selected={"Pack29"})
+        control.button.invoke()
+        self.root.update()
+        canvas = self._find(control.popup, "Canvas")
+        self.assertGreater(canvas.yview()[0], 0)
+        self.assertIs(self.root.focus_get(), control._popup_checks[-1])
+
+    def test_silent_update_hides_a_visible_tooltip(self):
+        control = self._control(selected={"Pack1"})
+        control._show_tooltip()
+        self.root.update()
+        self.assertIsNotNone(control._tooltip)
+        control.set_selected({"Pack2"})
+        self.assertIsNone(control._tooltip)
 
     def test_button_is_tab_reachable(self):
         control = self._control()
