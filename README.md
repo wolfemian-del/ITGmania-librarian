@@ -18,7 +18,7 @@ The screenshot above is a Linux render of the main window with a small synthetic
 
 ## Run
 
-Install Python 3.10 or newer with Tcl/Tk, then install the requirements — one command, which installs Pillow and the two optional packages below:
+Install Python 3.10 or newer with Tcl/Tk, then install the requirements — one command, which installs Pillow and the two optional packages:
 
 ```powershell
 pip install -r requirements.txt
