@@ -74,9 +74,6 @@ class CourseGeometryAppTests(unittest.TestCase):
         instance._table = _mock_table()
         instance.show_distribution_panel = Mock(get=Mock(return_value=False))
         instance.distribution_metric = Mock(get=Mock(return_value="Meter"))
-        instance.pack_var = Mock(get=Mock(return_value="All packs"))
-        instance.type_var = Mock(get=Mock(return_value="All types"))
-        instance.diff_var = Mock(get=Mock(return_value="All difficulties"))
         instance._filter = Mock(
             pack_picks=Mock(return_value=frozenset()),
             type_picks=Mock(return_value=frozenset()),
@@ -240,9 +237,6 @@ class AdvancedSearchGeometryAppTests(unittest.TestCase):
         instance._table = _mock_table()
         instance.show_distribution_panel = Mock(get=Mock(return_value=False))
         instance.distribution_metric = Mock(get=Mock(return_value="Meter"))
-        instance.pack_var = Mock(get=Mock(return_value="All packs"))
-        instance.type_var = Mock(get=Mock(return_value="All types"))
-        instance.diff_var = Mock(get=Mock(return_value="All difficulties"))
         instance._filter = Mock(
             pack_picks=Mock(return_value=frozenset()),
             type_picks=Mock(return_value=frozenset()),
@@ -338,12 +332,6 @@ class LibrarySnapshotTests(unittest.TestCase):
         instance.stats_var.get.return_value = str(stats_file)
         instance.install_songs_var = Mock()
         instance.install_songs_var.get.return_value = ""
-        instance.pack_var = Mock()
-        instance.pack_var.get.return_value = "All packs"
-        instance.type_var = Mock()
-        instance.type_var.get.return_value = "All types"
-        instance.diff_var = Mock()
-        instance.diff_var.get.return_value = "All difficulties"
         instance._filter = Mock(
             pack_picks=Mock(return_value=frozenset()),
             type_picks=Mock(return_value=frozenset()),
@@ -385,14 +373,10 @@ class LibrarySnapshotTests(unittest.TestCase):
 
     def test_clear_chart_filter_resets_diff_and_search_directives(self):
         instance = object.__new__(app.LibraryApp)
-        instance.diff_var = Mock()
-        instance.diff_var.get.return_value = "Challenge"
         instance.search_var = Mock()
         instance.search_var.get.return_value = 'pack:"In The Groove" diff:Challenge meter:10'
         instance.search_entry = Mock()
         instance.refresh_table = Mock()
-        instance.pack_var = Mock()
-        instance.type_var = Mock()
         instance.scored_var = Mock()
         instance.favorites_var = Mock(get=Mock(return_value=False))
         instance.pack_filter = Mock()
@@ -402,13 +386,10 @@ class LibrarySnapshotTests(unittest.TestCase):
         instance._filter = app.LibraryFilter(
             instance.search_var, instance.scored_var,
             instance.favorites_var,
-            app.read_saved_picks(instance.pack_var.get(), "All packs"),
-            app.read_saved_picks(instance.type_var.get(), "All types"),
-            app.read_saved_picks(instance.diff_var.get(),
-                                 "All difficulties"),
+            frozenset(), frozenset(), frozenset({"Challenge"}),
             instance.search_entry, instance.root)
         instance._filter_choices = ([], [], [])
-        instance._filter.subscribe(instance._sync_filter_combos)
+        instance._filter.subscribe(instance._sync_filter_controls)
         instance._filter.subscribe(instance.refresh_table)
         # The panel component, wired to the app the way _build wires it; the Clear
         # itself is the component's since the split (proposal 0005, step 3).
@@ -422,7 +403,7 @@ class LibrarySnapshotTests(unittest.TestCase):
         panel.clear_chart_filter()
 
         # Clear removes every chart filter (difficulty and meter here), keeping the pack filter.
-        instance.diff_var.set.assert_called_with("All difficulties")
+        instance.diff_filter.set_selected.assert_called_with(frozenset())
         instance.search_var.set.assert_called_with('pack:"In The Groove"')
         instance.refresh_table.assert_called_once()
 
@@ -522,23 +503,19 @@ class FilterPersistenceTests(unittest.TestCase):
         instance.search_entry = Mock()
         instance.root = Mock()
         instance.search_var = _ValueVar("")
-        instance.pack_var = _ValueVar(pack)
-        instance.type_var = _ValueVar(type_)
-        instance.diff_var = _ValueVar(difficulty)
         instance.scored_var = _ValueVar(False)
         instance.favorites_var = _ValueVar(False)
-        # The real filter, built from the app's variables the way _build
+        # The real filter, built from the pick sets the way _build
         # builds it; it installs the variable traces itself.
         instance._filter = app.LibraryFilter(
             instance.search_var, instance.scored_var,
             instance.favorites_var,
-            app.read_saved_picks(instance.pack_var.get(), "All packs"),
-            app.read_saved_picks(instance.type_var.get(), "All types"),
-            app.read_saved_picks(instance.diff_var.get(),
-                                 "All difficulties"),
+            app.read_saved_picks(pack, "All packs"),
+            app.read_saved_picks(type_, "All types"),
+            app.read_saved_picks(difficulty, "All difficulties"),
             instance.search_entry, instance.root)
         instance._filter_choices = ([], [], [])
-        instance._filter.subscribe(instance._sync_filter_combos)
+        instance._filter.subscribe(instance._sync_filter_controls)
         instance._filter.subscribe(instance.refresh_table)
         instance.course_builder = None
         return instance
@@ -587,7 +564,8 @@ class FilterPersistenceTests(unittest.TestCase):
             self.add_save_machinery(instance, settings_path)
 
             instance._filter.apply_chart_filter(difficulty=frozenset({"Hard"}))
-            self.assertEqual(instance.diff_var.get(), "Hard")
+            instance.diff_filter.set_selected.assert_called_with(
+                frozenset({"Hard"}))
             # The click alone writes nothing (proposal §3): the value
             # reaches disk only at the next save, here the unrelated one.
             self.assertFalse(settings_path.exists())
@@ -1158,9 +1136,9 @@ class LiveFilterPersistenceTests(unittest.TestCase):
         root = self.make_root()
         application = self.construct(root, settings_path)
         # Seeded at construction, before any load runs.
-        self.assertEqual(application.pack_var.get(), "P2")
-        self.assertEqual(application.type_var.get(), "dance-single")
-        self.assertEqual(application.diff_var.get(), "Challenge")
+        self.assertEqual(application.pack_filter.label_text(), "P2")
+        self.assertEqual(application.type_filter.label_text(), "dance-single")
+        self.assertEqual(application.diff_filter.label_text(), "Challenge")
 
         self.pump_until(root, lambda: len(application._loader.rows) == 4)
         self.pump_until(root, lambda: len(application._table.tree.get_children()) >= 1)
@@ -1169,9 +1147,9 @@ class LiveFilterPersistenceTests(unittest.TestCase):
 
         # All three survived the load, and together they filter the
         # table down to the one row that matches all three.
-        self.assertEqual(application.pack_var.get(), "P2")
-        self.assertEqual(application.type_var.get(), "dance-single")
-        self.assertEqual(application.diff_var.get(), "Challenge")
+        self.assertEqual(application.pack_filter.label_text(), "P2")
+        self.assertEqual(application.type_filter.label_text(), "dance-single")
+        self.assertEqual(application.diff_filter.label_text(), "Challenge")
         self.assertEqual(len(application._table.tree.get_children()), 1)
 
     def test_multi_pick_settings_round_trip_in_deterministic_order(self):
@@ -1208,12 +1186,16 @@ class LiveFilterPersistenceTests(unittest.TestCase):
         root = self.make_root()
         application = self.construct(root, settings_path)
 
-        self.assertEqual(application.pack_var.get(), "All packs")
-        self.assertEqual(application.diff_var.get(), "Hard")
+        self.assertEqual(application.pack_filter.label_text(), "All packs")
+        self.assertEqual(application.diff_filter.label_text(), "Hard")
         self.assertEqual(application._filter.difficulty_picks(),
                          frozenset({"Hard"}))
 
     def test_keyboard_picks_in_each_dropdown_save_at_once(self):
+        """The live wiring guard (proposal 0032 stage 2): each of the
+        three filter buttons drives its pick set from the keyboard —
+        Space opens the popup, Space on the focused checkbutton ticks
+        it — and the tick saves at once."""
         settings_path = self.prepare_library(
             {},
             [("One", "P1", "dance-single", "Hard"),
@@ -1227,29 +1209,35 @@ class LiveFilterPersistenceTests(unittest.TestCase):
             for _ in range(turns):
                 root.update()
 
-        for combo, var, key in ((application.pack_filter, application.pack_var, "filter_pack"),
-                                (application.type_filter, application.type_var, "filter_type"),
-                                (application.diff_filter, application.diff_var, "filter_difficulty")):
-            expected = combo.cget("values")[1]
-            combo.focus_force()
+        for control, picks, key in (
+                (application.pack_filter,
+                 application._filter.pack_picks, "filter_pack"),
+                (application.type_filter,
+                 application._filter.type_picks, "filter_type"),
+                (application.diff_filter,
+                 application._filter.difficulty_picks,
+                 "filter_difficulty")):
+            control.button.focus_force()
             root.update()
-            # A keyboard selection: Down opens the dropdown (on builds
-            # where it instead steps the value directly, the variable
-            # has already changed and the remaining keys are unneeded),
-            # Down highlights the next value, Return commits it — which
-            # is what fires <<ComboboxSelected>>. Each key needs a few
-            # event-loop turns for the dropdown's own machinery to
-            # settle before the next one lands.
-            combo.event_generate("<Down>", when="now")
+            # Space on the button opens the popup (the native Button
+            # binding invokes after a short delay, so the loop turns
+            # past it); opening an empty control focuses the first
+            # choice, and Space on that checkbutton ticks it.
+            control.button.event_generate("<Key-space>", when="now")
+            time.sleep(0.15)
             pump()
-            if var.get() != expected:
-                root.event_generate("<Down>", when="now")
-                pump()
-                root.event_generate("<Return>", when="now")
-                pump()
-            self.assertEqual(var.get(), expected)
+            self.assertTrue(control.is_open())
+            first_choice = control._popup_checks[1]
+            self.assertIs(root.focus_get(), first_choice)
+            expected = first_choice["text"]
+            first_choice.event_generate("<KeyPress-space>", when="now")
+            pump()
+            self.assertEqual(picks(), frozenset({expected}))
+            self.assertEqual(control.label_text(), expected)
             saved = json.loads(settings_path.read_text(encoding="utf-8"))
             self.assertEqual(saved.get(key), [expected])
+            control.close()
+            pump()
 
     def test_a_fallback_survives_exit_and_relaunch_uncorrected(self):
         settings_path = self.prepare_library(
@@ -1261,7 +1249,7 @@ class LiveFilterPersistenceTests(unittest.TestCase):
         application = self.construct(root, settings_path)
         self.pump_until(root, lambda: len(application._loader.rows) == 2)
         # The saved Pack is not in this library: the load falls back.
-        self.assertEqual(application.pack_var.get(), "All packs")
+        self.assertEqual(application.pack_filter.label_text(), "All packs")
 
         # Exit through the app's real close path with neither dialog
         # ever opened: no save fires, so the stale value stays on disk,
@@ -1275,7 +1263,7 @@ class LiveFilterPersistenceTests(unittest.TestCase):
         root2 = self.make_root()
         relaunched = self.construct(root2, settings_path)
         self.pump_until(root2, lambda: len(relaunched._loader.rows) == 2)
-        self.assertEqual(relaunched.pack_var.get(), "All packs")
+        self.assertEqual(relaunched.pack_filter.label_text(), "All packs")
         self.assertTrue(relaunched.status.get().startswith("Showing saved library snapshot"))
 
 
@@ -1301,13 +1289,14 @@ class LiveFilterWiringTests(unittest.TestCase):
                     application = app.LibraryApp(root)
                 self.assertIs(application._filter.search_var,
                               application.search_var)
-                # The pick sets start empty and the comboboxes
+                # The pick sets start empty and the controls
                 # display the "All …" labels (proposal 0032).
                 self.assertEqual(application._filter.pack_picks(),
                                  frozenset())
                 self.assertEqual(application._filter.difficulty_picks(),
                                  frozenset())
-                self.assertEqual(application.pack_var.get(), "All packs")
+                self.assertEqual(application.pack_filter.label_text(),
+                                 "All packs")
                 self.assertEqual(
                     application.distribution_panel._get_difficulty,
                     application._filter.difficulty_picks)
@@ -2683,9 +2672,6 @@ class CourseReloadNotificationTests(unittest.TestCase):
         instance.pack_filter = Mock()
         instance.type_filter = Mock()
         instance.diff_filter = Mock()
-        instance.pack_var = Mock()
-        instance.type_var = Mock()
-        instance.diff_var = Mock()
         instance.status = Mock()
         instance.course_builder = course_builder
         instance.song_page = Mock()
@@ -3104,9 +3090,6 @@ class PerformanceAndExportTests(unittest.TestCase):
             instance._table = _mock_table()
             instance.show_distribution_panel = Mock(get=Mock(return_value=False))
             instance.distribution_metric = Mock(get=Mock(return_value="Meter"))
-            instance.pack_var = Mock(get=Mock(return_value="All packs"))
-            instance.type_var = Mock(get=Mock(return_value="All types"))
-            instance.diff_var = Mock(get=Mock(return_value="All difficulties"))
             instance._filter = Mock(
                 pack_picks=Mock(return_value=frozenset()),
                 type_picks=Mock(return_value=frozenset()),
@@ -3156,9 +3139,6 @@ class PerformanceAndExportTests(unittest.TestCase):
             instance._table = _mock_table()
             instance.show_distribution_panel = Mock(get=Mock(return_value=False))
             instance.distribution_metric = Mock(get=Mock(return_value="Meter"))
-            instance.pack_var = Mock(get=Mock(return_value="All packs"))
-            instance.type_var = Mock(get=Mock(return_value="All types"))
-            instance.diff_var = Mock(get=Mock(return_value="All difficulties"))
             instance._filter = Mock(
                 pack_picks=Mock(return_value=frozenset()),
                 type_picks=Mock(return_value=frozenset()),
@@ -3194,9 +3174,6 @@ class PerformanceAndExportTests(unittest.TestCase):
             instance._table = _mock_table()
             instance.show_distribution_panel = Mock(get=Mock(return_value=False))
             instance.distribution_metric = Mock(get=Mock(return_value="Meter"))
-            instance.pack_var = Mock(get=Mock(return_value="All packs"))
-            instance.type_var = Mock(get=Mock(return_value="All types"))
-            instance.diff_var = Mock(get=Mock(return_value="All difficulties"))
             instance._filter = Mock(
                 pack_picks=Mock(return_value=frozenset()),
                 type_picks=Mock(return_value=frozenset()),
@@ -3856,9 +3833,6 @@ class MainWindowExitSaveTests(unittest.TestCase):
         instance._table = _mock_table()
         instance.show_distribution_panel = Mock(get=Mock(return_value=False))
         instance.distribution_metric = Mock(get=Mock(return_value="Meter"))
-        instance.pack_var = Mock(get=Mock(return_value="All packs"))
-        instance.type_var = Mock(get=Mock(return_value="All types"))
-        instance.diff_var = Mock(get=Mock(return_value="All difficulties"))
         instance._filter = Mock(
             pack_picks=Mock(return_value=frozenset()),
             type_picks=Mock(return_value=frozenset()),
@@ -6082,10 +6056,11 @@ class LiveProfileSelectorTests(unittest.TestCase):
             application = self.make_app(root, directory)
             combo = application._profile_combo
             # Not one of the filter dropdowns, and not in their frame.
-            self.assertIsNot(combo, application.pack_filter)
-            self.assertIsNot(combo, application.type_filter)
-            self.assertIsNot(combo, application.diff_filter)
-            self.assertNotEqual(combo.master, application.pack_filter.master)
+            self.assertIsNot(combo, application.pack_filter.button)
+            self.assertIsNot(combo, application.type_filter.button)
+            self.assertIsNot(combo, application.diff_filter.button)
+            self.assertNotEqual(combo.master,
+                               application.pack_filter.button.master)
             # Pack order in the top row: title, then the selector, then
             # the status label.
             kids = list(combo.master.winfo_children())

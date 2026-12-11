@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Multi-select filters
+
+- The Pack, Type, and Difficulty filters now let you pick several values at once: each opens a checkbox popup (the **All …** row clears it), the button reads the first pick plus how many more ("Hard +1"), and the picks are remembered across restarts. A Difficulty bar in the distribution panel adds or removes just that tier instead of replacing the set, the banner names every picked difficulty, and several bars highlight at once. The saved settings for those three filters are now lists; a settings file from an older build keeps its single pick. (Proposal 0032.)
+
 ### Favorites
 
 - The table now shows your Simply Love favorites: a Favorite column with a ★ on every chart of a favorited song, and a **Favorites only** checkbox beside **Scored only** that filters the table and the Pack/Series tree to favorites. Favorites are read from `favorites.txt` beside the loaded profile's `Stats.xml`, follow the profile when you switch, and a favorite added in game appears after **File → Sync scores from Stats.xml**. The saved library rebuilds once on first launch: the snapshot format bumps from version 7 to 8, so a snapshot written by 1.5.0 is discarded and the table starts empty until you choose Load / refresh. (Issue #258, Proposal 0030.)

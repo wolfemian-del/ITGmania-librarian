@@ -2016,23 +2016,19 @@ class LoaderFilterPersistenceTests(unittest.TestCase):
         instance.search_entry = Mock()
         instance.root = Mock()
         instance.search_var = _ValueVar("")
-        instance.pack_var = _ValueVar(pack)
-        instance.type_var = _ValueVar(type_)
-        instance.diff_var = _ValueVar(difficulty)
         instance.scored_var = _ValueVar(False)
         instance.favorites_var = _ValueVar(False)
-        # The real filter, built from the app's variables the way _build
+        # The real filter, built from the pick sets the way _build
         # builds it; it installs the variable traces itself.
         instance._filter = app.LibraryFilter(
             instance.search_var, instance.scored_var,
             instance.favorites_var,
-            app.read_saved_picks(instance.pack_var.get(), "All packs"),
-            app.read_saved_picks(instance.type_var.get(), "All types"),
-            app.read_saved_picks(instance.diff_var.get(),
-                                 "All difficulties"),
+            app.read_saved_picks(pack, "All packs"),
+            app.read_saved_picks(type_, "All types"),
+            app.read_saved_picks(difficulty, "All difficulties"),
             instance.search_entry, instance.root)
         instance._filter_choices = ([], [], [])
-        instance._filter.subscribe(instance._sync_filter_combos)
+        instance._filter.subscribe(instance._sync_filter_controls)
         instance._filter.subscribe(instance.refresh_table)
         instance.course_builder = None
         return instance
@@ -2066,9 +2062,9 @@ class LoaderFilterPersistenceTests(unittest.TestCase):
 
         loaded._loaded(rows, len(rows), from_cache=True, refreshed_at="2026-01-01T00:00:00")
 
-        self.assertEqual(instance.pack_var.get(), "Pack2")
-        self.assertEqual(instance.type_var.get(), "dance-single")
-        self.assertEqual(instance.diff_var.get(), "Challenge")
+        self.assertEqual(instance._filter.pack_picks(), frozenset({"Pack2"}))
+        self.assertEqual(instance._filter.type_picks(), frozenset({"dance-single"}))
+        self.assertEqual(instance._filter.difficulty_picks(), frozenset({"Challenge"}))
         instance.refresh_table.assert_called_once()
 
     def test_loaded_reports_skipped_chart_blocks_in_the_summary(self):
@@ -2098,9 +2094,9 @@ class LoaderFilterPersistenceTests(unittest.TestCase):
 
         loaded._loaded(rows, len(rows), from_cache=True, refreshed_at="2026-01-01T00:00:00")
 
-        self.assertEqual(instance.pack_var.get(), "All packs")
-        self.assertEqual(instance.type_var.get(), "All types")
-        self.assertEqual(instance.diff_var.get(), "All difficulties")
+        self.assertEqual(instance._filter.pack_picks(), frozenset())
+        self.assertEqual(instance._filter.type_picks(), frozenset())
+        self.assertEqual(instance._filter.difficulty_picks(), frozenset())
         instance.refresh_table.assert_called_once()
 
     def test_successive_loads_keep_a_selection_then_fall_back(self):
@@ -2116,12 +2112,12 @@ class LoaderFilterPersistenceTests(unittest.TestCase):
 
         second = self.rows(("Pack2", "dance-single", "Hard"), ("Pack3", "dance-single", "Hard"))
         loaded._loaded(second, len(second), from_cache=True, refreshed_at="2026-01-01T00:00:00")
-        self.assertEqual(instance.pack_var.get(), "Pack2")
+        self.assertEqual(instance._filter.pack_picks(), frozenset({"Pack2"}))
         self.assertIs(instance._filter._rows, second)
 
         third = self.rows(("Pack3", "dance-single", "Hard"))
         loaded._loaded(third, len(third), from_cache=True, refreshed_at="2026-01-01T00:00:00")
-        self.assertEqual(instance.pack_var.get(), "All packs")
+        self.assertEqual(instance._filter.pack_picks(), frozenset())
         self.assertIs(instance._filter._rows, third)
 
     def test_fallback_replaces_the_stored_value_on_the_next_save(self):
@@ -2139,7 +2135,7 @@ class LoaderFilterPersistenceTests(unittest.TestCase):
             rows = self.rows(("Pack1", "dance-single", "Hard"))
             loaded = make_loader(app=instance)
             loaded._loaded(rows, len(rows), from_cache=True, refreshed_at="2026-01-01T00:00:00")
-            self.assertEqual(instance.pack_var.get(), "All packs")
+            self.assertEqual(instance._filter.pack_picks(), frozenset())
             self.add_save_machinery(instance, settings_path)
 
             instance._save_settings()
@@ -2170,7 +2166,7 @@ class LoaderFilterPersistenceTests(unittest.TestCase):
             loaded.load_cached_data()
 
             loaded._loaded.assert_not_called()
-            self.assertEqual(instance.type_var.get(), "dance-double")
+            self.assertEqual(instance._filter.type_picks(), frozenset({"dance-double"}))
             instance.refresh_table.assert_called_once()
 
 
@@ -2184,9 +2180,6 @@ class LoadDeliversRowsTests(unittest.TestCase):
         instance = object.__new__(app.LibraryApp)
         instance.root = Mock()
         instance.search_var = _ValueVar("")
-        instance.pack_var = _ValueVar("All packs")
-        instance.type_var = _ValueVar("All types")
-        instance.diff_var = _ValueVar("All difficulties")
         instance.scored_var = _ValueVar(False)
         instance.favorites_var = _ValueVar(False)
         instance.search_entry = Mock()
@@ -2196,13 +2189,10 @@ class LoadDeliversRowsTests(unittest.TestCase):
         instance._filter = app.LibraryFilter(
             instance.search_var, instance.scored_var,
             instance.favorites_var,
-            app.read_saved_picks(instance.pack_var.get(), "All packs"),
-            app.read_saved_picks(instance.type_var.get(), "All types"),
-            app.read_saved_picks(instance.diff_var.get(),
-                                 "All difficulties"),
+            frozenset(), frozenset(), frozenset(),
             instance.search_entry, instance.root)
         instance._filter_choices = ([], [], [])
-        instance._filter.subscribe(instance._sync_filter_combos)
+        instance._filter.subscribe(instance._sync_filter_controls)
         instance.distribution_panel = Mock()
         instance.rows = [
             {"Title": "Song A", "Pack": "Pack1", "Type": "dance-single",
@@ -2289,9 +2279,6 @@ class LoadBatchesFilterChangesTests(unittest.TestCase):
         instance.pack_filter = Mock()
         instance.type_filter = Mock()
         instance.diff_filter = Mock()
-        instance.pack_var = Mock()
-        instance.type_var = Mock()
-        instance.diff_var = Mock()
         instance.search_var = Mock()
         instance.scored_var = Mock()
         instance.favorites_var = Mock(get=Mock(return_value=False))
@@ -2300,18 +2287,14 @@ class LoadBatchesFilterChangesTests(unittest.TestCase):
         instance._filter = app.LibraryFilter(
             instance.search_var, instance.scored_var,
             instance.favorites_var,
-            app.read_saved_picks(instance.pack_var.get(), "All packs"),
-            app.read_saved_picks(instance.type_var.get(), "All types"),
-            app.read_saved_picks(instance.diff_var.get(),
-                                 "All difficulties"),
+            frozenset(), frozenset(), frozenset(),
             instance.search_entry, instance.root)
         instance._filter_choices = ([], [], [])
-        instance._filter.subscribe(instance._sync_filter_combos)
+        instance._filter.subscribe(instance._sync_filter_controls)
         instance._filter.subscribe(instance.refresh_table)
         instance.course_builder = None  # declared in __init__ since the split; this fake predates it
-        # The combobox display variables carry no traces now
-        # (proposal 0032); the batch exit's one notification syncs
-        # them and refreshes the table.
+        # The controls carry no traces now (proposal 0032); the batch
+        # exit's one notification syncs them and refreshes the table.
         loaded = make_loader(app=instance)
 
         rows = [
@@ -2322,9 +2305,9 @@ class LoadBatchesFilterChangesTests(unittest.TestCase):
 
         instance.load_button.configure.assert_called_once_with(state="normal")
         instance.refresh_table.assert_called_once()
-        instance.pack_var.set.assert_called_with("All packs")
-        instance.type_var.set.assert_called_with("All types")
-        instance.diff_var.set.assert_called_with("All difficulties")
+        instance.pack_filter.set_selected.assert_called_with(frozenset())
+        instance.type_filter.set_selected.assert_called_with(frozenset())
+        instance.diff_filter.set_selected.assert_called_with(frozenset())
 
 
 class _FakeFuture:
