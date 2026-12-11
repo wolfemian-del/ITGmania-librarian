@@ -16,7 +16,9 @@ them in a sortable, filterable table, and can build .CRS course files. Read READ
   packages that install with plain pip on Windows. Do not limit a useful feature to avoid a dependency.
 - Keep logic that does not need the window in an `itgmania_library.library_*` data module (no Tkinter) with tests in tests/.
 - Prefer small, single-purpose functions and clear names. Comment only where a passage's purpose or
-  ordering could be misread. Documentation lives in README.md; update it when behavior changes.
+  ordering could be misread. Documentation lives in README.md (install and overview), docs/USER_GUIDE.md (user
+  behavior), docs/DEVELOPMENT.md (development workflow) and docs/ARCHITECTURE.md (code map);
+  update the relevant one when behavior changes.
 - Line length: aim for 88 characters or fewer; 100 is the hard limit — a line
   over 100 must be shortened. Existing lines are grandfathered: do not go
   reformatting old code for its own sake. But a line you change must comply,

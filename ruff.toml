@@ -7,7 +7,7 @@
 # distribution_panel.py), F841 (the *style unpack in test_theme.py is
 # load-bearing), and the 61 stylistic rules (blind-except, lambdas, etc.).
 # E501 is also off: it would duplicate flake8's 100 hard limit and fail on
-# the grandfathered over-long lines. See the README's development section.
+# the grandfathered over-long lines. See docs/DEVELOPMENT.md.
 line-length = 88
 
 [lint]

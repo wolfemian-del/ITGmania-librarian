@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Documentation
+
+- The README is now a short overview with install instructions; the full user documentation moved to `docs/USER_GUIDE.md` and the development notes to `docs/DEVELOPMENT.md`. (Issue #353.)
+
 ### Multi-select filters
 
 - The Pack, Type, and Difficulty filters now let you pick several values at once: each opens a checkbox popup (the **All …** row clears it), the button reads the first pick plus how many more ("Hard +1"), and the picks are remembered across restarts. A Difficulty bar in the distribution panel adds or removes just that tier instead of replacing the set, the banner names every picked difficulty, and several bars highlight at once. The saved settings for those three filters are now lists; a settings file from an older build keeps its single pick. (Proposal 0032.)

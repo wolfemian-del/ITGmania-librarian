@@ -1,7 +1,7 @@
 # Architecture
 
 This is the map of the code for a reader who wants to change it. The user
-guide stays in `README.md`.
+guide is `docs/USER_GUIDE.md`.
 
 ## Launch
 
