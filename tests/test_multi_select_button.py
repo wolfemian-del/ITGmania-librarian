@@ -67,11 +67,11 @@ class MultiSelectButtonTests(unittest.TestCase):
             pass
 
     def _control(self, choices=("Pack1", "Pack2", "Pack3"), selected=(),
-                 empty_label="All packs"):
+                 empty_label="All packs", dpi_scale=1.0):
         seen = []
         control = MultiSelectButton(
             self.frame, choices=list(choices), selected=set(selected),
-            empty_label=empty_label,
+            empty_label=empty_label, dpi_scale=dpi_scale,
             on_change=lambda picks: seen.append(set(picks)))
         control.button.pack()
         self.root.update()
@@ -255,17 +255,17 @@ class MultiSelectButtonTests(unittest.TestCase):
         control.button.invoke()
         self.root.update()
         self._focus(control._popup_checks[1])
-        # Warp the real pointer over the button: ButtonUp only
-        # invokes when the pointer is actually over it.
-        self.root.event_generate(
-            "<Motion>", warp=True,
-            x=self.after.winfo_rootx() + 5,
-            y=self.after.winfo_rooty() + 5)
-        self.root.update()
+        # A generated press on the outside button reaches the
+        # toplevel click-away handler and closes the popup. The
+        # release half of a synthetic click does not deliver
+        # reliably on Windows Tk 9 (PR #377 panel) — ButtonUp
+        # checks the real pointer — so the button's action is
+        # driven through invoke(), the same command a real
+        # release runs, instead of a generated release.
         self.after.event_generate("<ButtonPress-1>", x=5, y=5)
         self.root.update()
         self.assertFalse(control.is_open())
-        self.after.event_generate("<ButtonRelease-1>", x=5, y=5)
+        self.after.invoke()
         self.root.update()
         self.assertEqual(clicked, [True])
 
@@ -363,6 +363,22 @@ class MultiSelectButtonTests(unittest.TestCase):
                 "Checkbutton", "<Key-Return>", "tk::CheckbuttonInvoke %W")
         self.assertEqual(control.calls, [{"Pack1"}, set()])
 
+    def test_return_toggles_exactly_once_with_class_binding_intact(self):
+        # The row binding returns "break": with Tk's X11 class
+        # binding also present, one Enter must toggle once, not
+        # twice (which would cancel itself out). On Windows the
+        # class binding does not exist, so this is the same
+        # single toggle there.
+        control = self._control()
+        control.button.invoke()
+        self.root.update()
+        check = control._popup_checks[1]
+        self._focus(check)
+        check.event_generate("<KeyPress-Return>")
+        self.root.update()
+        self.assertEqual(control.calls, [{"Pack1"}])
+        self.assertEqual(control.selected(), frozenset({"Pack1"}))
+
     def test_long_list_scrolls_and_a_short_one_does_not(self):
         control = self._control(choices=[f"Pack{i}" for i in range(30)])
         control.button.invoke()
@@ -394,6 +410,15 @@ class MultiSelectButtonTests(unittest.TestCase):
         self.assertTrue(control.label_text().endswith("…"))
         # The tooltip keeps the full name.
         self.assertEqual(control.tooltip_text(), long_name)
+        # With a second pick, only the first name truncates: the
+        # "+1" suffix survives the cap.
+        control = self._control(
+            choices=[long_name, "Pack2"],
+            selected={long_name, "Pack2"})
+        self.assertLessEqual(len(control.label_text()), 24)
+        self.assertTrue(control.label_text().endswith("… +1"))
+        self.assertEqual(
+            control.tooltip_text(), f"{long_name}, Pack2")
 
     def test_pick_spelled_differently_still_ticks_its_choice(self):
         # A chart click can add "foo" against the choice "Foo":
@@ -431,6 +456,31 @@ class MultiSelectButtonTests(unittest.TestCase):
         self.assertIsNotNone(control._tooltip)
         control.set_selected({"Pack2"})
         self.assertIsNone(control._tooltip)
+
+    def test_user_tick_hides_a_visible_tooltip(self):
+        control = self._control(selected={"Pack1"})
+        control.button.invoke()
+        self.root.update()
+        # A tooltip cannot show while the popup is open, so stand
+        # one up directly: the tick path must still hide it,
+        # since it names the pre-tick selection.
+        tip = tk.Toplevel(self.root)
+        control._tooltip = tip
+        control._popup_checks[2].invoke()
+        self.root.update()
+        self.assertEqual(control.calls, [{"Pack1", "Pack2"}])
+        self.assertIsNone(control._tooltip)
+        self.assertFalse(tip.winfo_exists())
+
+    def test_popup_width_cap_scales_with_dpi(self):
+        # The 420 canonical-pixel cap doubles at 200% scaling.
+        # Pinned on the width calculation directly: the canvas's
+        # requested width keeps a real popup under the cap, so a
+        # live popup cannot show the cap binding.
+        control = self._control(dpi_scale=2.0)
+        self.assertEqual(control._popup_width(2000), 840)
+        control = self._control(dpi_scale=1.0)
+        self.assertEqual(control._popup_width(2000), 420)
 
     def test_button_is_tab_reachable(self):
         control = self._control()

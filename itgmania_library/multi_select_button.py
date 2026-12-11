@@ -242,9 +242,7 @@ class MultiSelectButton:
             scrollbar.pack(side="right", fill="y")
         canvas.pack(side="left", fill="both", expand=True)
         popup.update_idletasks()
-        width = max(self.button.winfo_width(),
-                    min(outer.winfo_reqwidth(),
-                        scale_pixels(_MAX_POPUP_WIDTH, self._dpi_scale)))
+        width = self._popup_width(outer.winfo_reqwidth())
         height = outer.winfo_reqheight()
         x = self.button.winfo_rootx()
         y = self.button.winfo_rooty() + self.button.winfo_height()
@@ -269,6 +267,14 @@ class MultiSelectButton:
             first = self._popup_checks[0]
         self._scroll_into_view(canvas, interior, first, visible_height)
         first.focus_set()
+
+    def _popup_width(self, requested_width):
+        """The popup's width: at least the button's, at most the
+        DPI-scaled cap, however wide the choices ask to be."""
+        return max(self.button.winfo_width(),
+                   min(requested_width,
+                       scale_pixels(_MAX_POPUP_WIDTH,
+                                    self._dpi_scale)))
 
     def close(self):
         """Close the popup, restoring focus to the button when focus was inside it."""
@@ -368,13 +374,15 @@ class MultiSelectButton:
         ordered = self._display_order(self._selected)
         if not ordered:
             return self._empty_label
-        if len(ordered) == 1:
-            label = ordered[0]
-        else:
-            label = f"{ordered[0]} +{len(ordered) - 1}"
-        if len(label) > _MAX_LABEL_CHARS:
-            label = label[:_MAX_LABEL_CHARS - 1].rstrip() + "…"
-        return label
+        suffix = f" +{len(ordered) - 1}" if len(ordered) > 1 else ""
+        first = ordered[0]
+        # Truncate only the first name: the "+N" suffix is the
+        # part that says several picks are active, so the cap
+        # must never swallow it.
+        room = _MAX_LABEL_CHARS - len(suffix)
+        if len(first) > room:
+            first = first[:room - 1].rstrip() + "…"
+        return first + suffix
 
     def _first_selected_check(self):
         """The checkbutton of the first pick in display order, or None."""
