@@ -2538,6 +2538,69 @@ class LiveBannerHeaderTests(unittest.TestCase):
                          staticmethod(lambda: settings_path)):
             return app.LibraryApp(root)
 
+    def _make_tree_app(self, root, directory):
+        """The app at 900x550 in tree view, with Alpha (a wide
+        1400x400 banner on disk) and Beta (no banner) loaded.
+        Returns (application, banner path)."""
+        banner = Path(directory) / "banner.png"
+        Image.new("RGB", (1400, 400), (200, 30, 30)).save(banner)
+        pack_data = {
+            "Alpha": packs.PackInfo(
+                pack="Alpha", series="S",
+                display_title="Alpha", sort_title="Alpha",
+                folder=Path(directory),
+                folders=(Path(directory),),
+                banner_path=banner),
+            "Beta": packs.PackInfo(
+                pack="Beta", series="S",
+                display_title="Beta", sort_title="Beta",
+                folder=Path(directory),
+                folders=(Path(directory),),
+                banner_path=None)}
+        # The pack-data read runs on a worker thread (issue #302):
+        # the worker must return this fixture, not the real disk
+        # read — the temp dir has no Pack.ini, so the real read
+        # would drop the banner and the strip would show the
+        # placeholder. The return value is set before the view
+        # switch queues the read, so the worker cannot catch the
+        # mock unset. The direct assignment below also makes worker
+        # delivery unobservable here — the test cannot tell whether
+        # the worker ever delivered — which is acceptable for a
+        # layout test; delivery itself is pinned by
+        # PackDataWorkerTests.
+        snapshot = patch.object(library_packs, "read_pack_data")
+        snapshot_mock = snapshot.start()
+        self.addCleanup(snapshot.stop)
+        snapshot_mock.return_value = pack_data
+        application = self._make_app(root, directory)
+        root.geometry("900x550+0+0")
+        root.update()
+        application.show_tree_view.set(True)
+        application._switch_view()
+        root.update()
+        application._pack_data = pack_data
+        application._filter.set_rows(
+            LiveTreeViewSwitchTests._rows(
+                ("Song A", "Alpha"), ("Song B", "Beta")))
+        root.update()
+        return application, banner
+
+    def _select_pack(self, root, application, name):
+        """Select a pack row after the deferred startup load, which
+        rebuilds the tree (clearing the strip) — selecting before
+        mainloop starts would be wiped by it."""
+        tree = application._tree
+
+        def select():
+            series = tree.tree.get_children("")[0]
+            for pack in tree.tree.get_children(series):
+                if tree.tree.item(pack, "text") == name:
+                    tree.tree.selection_set(pack)
+                    tree.tree.focus(pack)
+                    break
+
+        root.after(200, select)
+
     def _header_height(self, application):
         # The header's fixed height, in display pixels.
         return geometry.scale_pixels(80, application._dpi_scale)
@@ -2561,6 +2624,24 @@ class LiveBannerHeaderTests(unittest.TestCase):
                     and strip._frame.winfo_height() == header
                     and container.winfo_width()
                     == frame.winfo_width()) or \
+                    time.monotonic() > deadline:
+                root.quit()
+            else:
+                root.after(50, check)
+
+        root.after(50, check)
+        root.mainloop()
+
+    def _wait_for_failed_decode(self, root, deliveries, timeout=10):
+        """Run mainloop until a failed decode (resized is None) is
+        delivered to the strip, or the deadline. Waiting only for
+        the placeholder would pass the instant a shrink clears the
+        photo, before the failure arrives (issue #367)."""
+        deadline = time.monotonic() + timeout
+
+        def check():
+            root.update_idletasks()
+            if any(resized is None for resized in deliveries) or \
                     time.monotonic() > deadline:
                 root.quit()
             else:
@@ -2603,63 +2684,9 @@ class LiveBannerHeaderTests(unittest.TestCase):
             self.skipTest("No display available for Tk")
         try:
             with tempfile.TemporaryDirectory() as directory:
-                banner = Path(directory) / "banner.png"
-                Image.new("RGB", (1400, 400), (200, 30, 30)).save(
-                    banner)
-                pack_data = {
-                    "Alpha": packs.PackInfo(
-                        pack="Alpha", series="S",
-                        display_title="Alpha", sort_title="Alpha",
-                        folder=Path(directory),
-                        folders=(Path(directory),),
-                        banner_path=banner),
-                    "Beta": packs.PackInfo(
-                        pack="Beta", series="S",
-                        display_title="Beta", sort_title="Beta",
-                        folder=Path(directory),
-                        folders=(Path(directory),),
-                        banner_path=None)}
-                # The pack-data read runs on a worker thread (issue
-                # #302): the worker must return this fixture, not the
-                # real disk read — the temp dir has no Pack.ini, so
-                # the real read would drop the banner and the strip
-                # would show the placeholder. The return value is set
-                # before the view switch queues the read, so the
-                # worker cannot catch the mock unset. The direct
-                # assignment below also makes worker delivery
-                # unobservable here — the test cannot tell whether the
-                # worker ever delivered — which is acceptable for a
-                # layout test; delivery itself is pinned by
-                # PackDataWorkerTests.
-                snapshot = patch.object(library_packs,
-                                        "read_pack_data")
-                snapshot_mock = snapshot.start()
-                self.addCleanup(snapshot.stop)
-                snapshot_mock.return_value = pack_data
-                application = self._make_app(root, directory)
-                root.geometry("900x550+0+0")
-                root.update()
-                application.show_tree_view.set(True)
-                application._switch_view()
-                root.update()
-                application._pack_data = pack_data
-                application._filter.set_rows(
-                    LiveTreeViewSwitchTests._rows(
-                        ("Song A", "Alpha"), ("Song B", "Beta")))
-                root.update()
-                tree = application._tree
-
-                def select():
-                    # The startup snapshot load is deferred 50 ms and
-                    # rebuilds the tree (clearing the strip), so the
-                    # selection happens after it has run — selecting
-                    # before mainloop starts would be wiped by it.
-                    series = tree.tree.get_children("")[0]
-                    pack = tree.tree.get_children(series)[0]
-                    tree.tree.selection_set(pack)
-                    tree.tree.focus(pack)
-
-                root.after(200, select)
+                application, _banner = self._make_tree_app(
+                    root, directory)
+                self._select_pack(root, application, "Alpha")
                 self._wait_for_header(root, application)
                 self._assert_header(application)
                 # The distribution panel open: the frame narrows
@@ -2671,18 +2698,67 @@ class LiveBannerHeaderTests(unittest.TestCase):
                 # A pack with no banner: the placeholder header keeps
                 # the same height — its "No banner" label sits in the
                 # fixed-height slot.
-                def select_beta():
-                    series = tree.tree.get_children("")[0]
-                    for pack in tree.tree.get_children(series):
-                        if tree.tree.item(pack, "text") == "Beta":
-                            tree.tree.selection_set(pack)
-                            tree.tree.focus(pack)
-                            break
-
-                root.after(200, select_beta)
+                self._select_pack(root, application, "Beta")
                 self._wait_for_header(root, application,
                                       expect_image=False)
                 self._assert_header(application, expect_image=False)
+        finally:
+            root.destroy()
+
+
+    def test_a_shrink_with_a_failed_decode_keeps_the_text_readable(self):
+        # Issue #367: the wide photo is cleared at once on a shrink
+        # (PR #366); if the re-decode at the narrow box then fails,
+        # the placeholder and readable text must remain — the old
+        # photo must not push the text frame out of the header.
+        if app.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError:
+            self.skipTest("No display available for Tk")
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                application, banner = self._make_tree_app(
+                    root, directory)
+                self._select_pack(root, application, "Alpha")
+                self._wait_for_header(root, application)
+                self._assert_header(application)
+                strip = application._tree.strip
+                wide_frame = strip._frame.winfo_width()
+                # Spy on deliveries so the wait below proves the
+                # post-failure state, not just the instant clear.
+                deliveries = []
+                on_decoded = strip._on_decoded
+
+                def spy(generation, path, box, resized, key=None):
+                    deliveries.append(resized)
+                    on_decoded(generation, path, box, resized, key)
+
+                strip._on_decoded = spy
+                # The banner vanishes, then the distribution panel
+                # narrows the frame: a cache miss at the new box,
+                # and the queued decode of the missing file fails.
+                banner.unlink()
+                application.distribution_panel.toggle()
+                root.update()
+                self._wait_for_failed_decode(root, deliveries)
+                root.update_idletasks()
+                self.assertTrue(
+                    any(resized is None for resized in deliveries),
+                    "the failed decode was never delivered")
+                self._assert_header(application, expect_image=False)
+                self.assertLess(strip._frame.winfo_width(),
+                                wide_frame)
+                self.assertEqual(
+                    strip._image_label.cget("text"), "No banner")
+                text = strip._text_frame
+                self.assertLessEqual(
+                    text.winfo_x() + text.winfo_width(),
+                    strip._frame.winfo_width())
+                self.assertLessEqual(
+                    int(strip._title_label.cget("wraplength")),
+                    text.winfo_width())
         finally:
             root.destroy()
 
