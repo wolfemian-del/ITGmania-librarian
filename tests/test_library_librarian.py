@@ -321,6 +321,108 @@ class CacheDefaultTests(unittest.TestCase):
             self.assertEqual(application.cache_var.get(), "/saved/cache")
 
 
+class InstallSongsRefreshTests(unittest.TestCase):
+    """Issue #349: an Install Songs change re-reads pack data (debounced);
+    cache and Stats.xml changes do not."""
+
+    class FakeVar:
+        def __init__(self):
+            self.value = ""
+            self.traces = []
+
+        def trace_add(self, mode, callback):
+            self.traces.append(callback)
+
+        def get(self):
+            return self.value
+
+        def set(self, value):
+            self.value = value
+            for callback in self.traces:
+                callback()
+
+    class FakeRoot:
+        def __init__(self):
+            self.scheduled = {}
+            self.cancelled = []
+            self._next = 0
+
+        def after(self, delay, callback):
+            self._next += 1
+            self.scheduled[self._next] = (delay, callback)
+            return self._next
+
+        def after_cancel(self, ident):
+            self.cancelled.append(ident)
+            self.scheduled.pop(ident, None)
+
+    def make_instance(self):
+        instance = object.__new__(app.LibraryApp)
+        instance.root = self.FakeRoot()
+        instance.install_songs_var = self.FakeVar()
+        instance.cache_var = self.FakeVar()
+        instance.stats_var = self.FakeVar()
+        instance.cache_var.value = "/cache"
+        instance.stats_var.value = "/stats.xml"
+        # A real (bare) loader for the cache-match gate, sharing the
+        # shell's cache variable as the built app does.
+        instance._loader = object.__new__(app.LibraryLoader)
+        instance._loader.loaded_source_paths = ("/cache", "/stats.xml")
+        instance._loader.cache_var = instance.cache_var
+        instance.refreshes = 0
+        instance._refresh_pack_data = lambda: setattr(
+            instance, "refreshes", instance.refreshes + 1)
+        instance._watch_install_songs()
+        return instance
+
+    def test_install_songs_change_schedules_a_refresh(self):
+        instance = self.make_instance()
+        instance.install_songs_var.set("/games/ITGmania/Songs")
+        self.assertEqual(len(instance.root.scheduled), 1)
+        delay, callback = next(iter(instance.root.scheduled.values()))
+        self.assertGreater(delay, 0)
+        callback()
+        self.assertEqual(instance.refreshes, 1)
+
+    def test_cache_and_stats_changes_do_not_schedule_a_refresh(self):
+        instance = self.make_instance()
+        instance.cache_var.set("/other/Cache/Songs")
+        instance.stats_var.set("/other/Stats.xml")
+        self.assertEqual(instance.root.scheduled, {})
+        self.assertEqual(instance.refreshes, 0)
+
+    def test_install_change_after_cache_change_does_not_refresh(self):
+        # The hybrid guard: cache moved without a Load, then Install
+        # Songs moved — re-reading would pair new pack data with the
+        # old rows, so the debounced refresh is skipped.
+        instance = self.make_instance()
+        instance.cache_var.set("/other/Cache/Songs")
+        instance.install_songs_var.set("/games/ITGmania/Songs")
+        _, callback = next(iter(instance.root.scheduled.values()))
+        callback()
+        self.assertEqual(instance.refreshes, 0)
+
+    def test_install_change_after_stats_change_still_refreshes(self):
+        # A Stats.xml mismatch alone does not block: the rows' pack
+        # roots are unaffected by which profile's scores are shown.
+        instance = self.make_instance()
+        instance.stats_var.set("/other/Stats.xml")
+        instance.install_songs_var.set("/games/ITGmania/Songs")
+        _, callback = next(iter(instance.root.scheduled.values()))
+        callback()
+        self.assertEqual(instance.refreshes, 1)
+
+    def test_rapid_writes_coalesce_into_one_refresh(self):
+        instance = self.make_instance()
+        for value in ("/g", "/ga", "/games/ITGmania/Songs"):
+            instance.install_songs_var.set(value)
+        self.assertEqual(len(instance.root.scheduled), 1)
+        self.assertEqual(len(instance.root.cancelled), 2)
+        _, callback = next(iter(instance.root.scheduled.values()))
+        callback()
+        self.assertEqual(instance.refreshes, 1)
+
+
 class LibrarySnapshotTests(unittest.TestCase):
     @staticmethod
     def make_app(settings_path, cache_dir, stats_file):

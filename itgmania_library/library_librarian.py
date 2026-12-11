@@ -368,6 +368,7 @@ class LibraryApp:
         # registry, the .smzip association, and the common paths.
         self.install_songs_var = tk.StringVar(value=self.saved_settings.get(
             "install_songs_dir", ""))
+        self._watch_install_songs()
         self.search_var = tk.StringVar()
         # The dropdown pick sets (proposal 0032), read from settings
         # here and handed to the filter in _build; the filter owns
@@ -1299,6 +1300,54 @@ class LibraryApp:
         """
         return self.tree_frame if self._tree_view_active() \
             else self.table_frame
+
+    def _watch_install_songs(self):
+        """Re-read pack data when the Install Songs path changes (#349).
+
+        Changing Install Songs moves only the Pack.ini/banner roots;
+        the loaded rows stay valid, so the tree can be corrected at
+        once instead of waiting for a Load or a view switch. A cache
+        change is deliberately not watched here: without a Load the
+        old rows stay on screen, and pairing them with pack data
+        from the new cache would be a hybrid — the status line and
+        the dialog note already say a Load is needed there. The same
+        hybrid could sneak in the other order (cache changed first,
+        then Install Songs), so the refresh itself is gated on the
+        selected cache still matching the loaded library's; a
+        Stats.xml mismatch alone does not block it.
+        """
+        self._install_songs_refresh_after = None
+        self.install_songs_var.trace_add(
+            "write", lambda *_: self._install_songs_changed())
+
+    def _install_songs_changed(self):
+        """Debounce Install Songs writes into one pack-data re-read.
+
+        Typing in the dialog entry writes per keystroke; only the
+        settled value should start a read. The existing worker and
+        generation guard do the rest, and _pack_data is not cleared
+        first — the old data stands until the new read lands (the
+        view-switch precedent), so a failed read leaves it in place.
+        """
+        root = getattr(self, "root", None)
+        if root is None:
+            self._run_install_songs_refresh()
+            return
+        pending = getattr(self, "_install_songs_refresh_after", None)
+        if pending is not None:
+            root.after_cancel(pending)
+        self._install_songs_refresh_after = root.after(
+            400, self._run_install_songs_refresh)
+
+    def _run_install_songs_refresh(self):
+        self._install_songs_refresh_after = None
+        # Checked at run time, not schedule time: a cache path edited
+        # back to the loaded one during the debounce still refreshes,
+        # and one edited away during it does not (#349 hybrid guard).
+        loader = getattr(self, "_loader", None)
+        if loader is not None and not loader.cache_matches_loaded():
+            return
+        self._refresh_pack_data()
 
     def _refresh_pack_data(self):
         """Ask the pack-data worker to re-read the Pack.ini data.
