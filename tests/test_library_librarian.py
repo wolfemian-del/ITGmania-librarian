@@ -333,6 +333,9 @@ class InstallSongsRefreshTests(unittest.TestCase):
         def trace_add(self, mode, callback):
             self.traces.append(callback)
 
+        def get(self):
+            return self.value
+
         def set(self, value):
             self.value = value
             for callback in self.traces:
@@ -359,6 +362,13 @@ class InstallSongsRefreshTests(unittest.TestCase):
         instance.install_songs_var = self.FakeVar()
         instance.cache_var = self.FakeVar()
         instance.stats_var = self.FakeVar()
+        instance.cache_var.value = "/cache"
+        instance.stats_var.value = "/stats.xml"
+        # A real (bare) loader for the cache-match gate, sharing the
+        # shell's cache variable as the built app does.
+        instance._loader = object.__new__(app.LibraryLoader)
+        instance._loader.loaded_source_paths = ("/cache", "/stats.xml")
+        instance._loader.cache_var = instance.cache_var
         instance.refreshes = 0
         instance._refresh_pack_data = lambda: setattr(
             instance, "refreshes", instance.refreshes + 1)
@@ -380,6 +390,27 @@ class InstallSongsRefreshTests(unittest.TestCase):
         instance.stats_var.set("/other/Stats.xml")
         self.assertEqual(instance.root.scheduled, {})
         self.assertEqual(instance.refreshes, 0)
+
+    def test_install_change_after_cache_change_does_not_refresh(self):
+        # The hybrid guard: cache moved without a Load, then Install
+        # Songs moved — re-reading would pair new pack data with the
+        # old rows, so the debounced refresh is skipped.
+        instance = self.make_instance()
+        instance.cache_var.set("/other/Cache/Songs")
+        instance.install_songs_var.set("/games/ITGmania/Songs")
+        _, callback = next(iter(instance.root.scheduled.values()))
+        callback()
+        self.assertEqual(instance.refreshes, 0)
+
+    def test_install_change_after_stats_change_still_refreshes(self):
+        # A Stats.xml mismatch alone does not block: the rows' pack
+        # roots are unaffected by which profile's scores are shown.
+        instance = self.make_instance()
+        instance.stats_var.set("/other/Stats.xml")
+        instance.install_songs_var.set("/games/ITGmania/Songs")
+        _, callback = next(iter(instance.root.scheduled.values()))
+        callback()
+        self.assertEqual(instance.refreshes, 1)
 
     def test_rapid_writes_coalesce_into_one_refresh(self):
         instance = self.make_instance()

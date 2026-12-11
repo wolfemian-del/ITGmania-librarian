@@ -1310,7 +1310,11 @@ class LibraryApp:
         change is deliberately not watched here: without a Load the
         old rows stay on screen, and pairing them with pack data
         from the new cache would be a hybrid — the status line and
-        the dialog note already say a Load is needed there.
+        the dialog note already say a Load is needed there. The same
+        hybrid could sneak in the other order (cache changed first,
+        then Install Songs), so the refresh itself is gated on the
+        selected cache still matching the loaded library's; a
+        Stats.xml mismatch alone does not block it.
         """
         self._install_songs_refresh_after = None
         self.install_songs_var.trace_add(
@@ -1327,7 +1331,7 @@ class LibraryApp:
         """
         root = getattr(self, "root", None)
         if root is None:
-            self._refresh_pack_data()
+            self._run_install_songs_refresh()
             return
         pending = getattr(self, "_install_songs_refresh_after", None)
         if pending is not None:
@@ -1337,6 +1341,12 @@ class LibraryApp:
 
     def _run_install_songs_refresh(self):
         self._install_songs_refresh_after = None
+        # Checked at run time, not schedule time: a cache path edited
+        # back to the loaded one during the debounce still refreshes,
+        # and one edited away during it does not (#349 hybrid guard).
+        loader = getattr(self, "_loader", None)
+        if loader is not None and not loader.cache_matches_loaded():
+            return
         self._refresh_pack_data()
 
     def _refresh_pack_data(self):

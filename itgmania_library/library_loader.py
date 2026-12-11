@@ -960,11 +960,12 @@ class LibraryLoader:
         self._start_sync_worker(cache, stats)
         return
 
-    def _cache_matches_loaded(self):
+    def cache_matches_loaded(self):
         """Whether the selected cache folder matches the loaded library's.
 
         Proposal 0027, D1: the switch's gate is cache-only — the stats
-        path may differ, the cache must not. True when no snapshot is
+        path may differ, the cache must not; the shell's Install Songs
+        refresh (#349) uses the same gate. True when no snapshot is
         loaded (there is nothing to differ from), like
         paths_match_loaded. The relaxation lives here, in the switch
         entry point, not in paths_match_loaded itself, so the ordinary
@@ -1002,7 +1003,7 @@ class LibraryLoader:
         if not self.rows:
             self.status.set("No library loaded. Load / refresh first, then switch profiles.")
             return False
-        if not self._cache_matches_loaded():
+        if not self.cache_matches_loaded():
             self.status.set(
                 "The selected data paths differ from the loaded library."
                 " Load / refresh first, then switch profiles.")
