@@ -12,7 +12,7 @@ The list is built from the names consumers actually import, not from
 `_valid_window_geometry`, `_valid_column_width`, `_quote_for_search`) are
 not in `__all__`, and a pin built from `__all__` alone would have let a
 move drop them silently. The one exception is `library_media` (issue
-#261): its pin covers the module's public surface, all thirteen names
+#261): its pin covers the module's public surface, all fourteen names
 in `__all__`, of which five no app module imports directly — so for
 that module the list is the public surface, not just consumer imports.
 The stdlib module attributes the namespace-patch tests read (`data.sys`,
@@ -22,6 +22,7 @@ fail loudly if they go missing, and they are not names this file defines.
 
 import unittest
 
+from itgmania_library import library_archives
 from itgmania_library import library_constants
 from itgmania_library import library_chart_fonts
 from itgmania_library import library_course
@@ -203,6 +204,16 @@ class ImportSurfaceTests(unittest.TestCase):
         self._assert_resolve(("register_chart_fonts",),
                              module=library_chart_fonts)
 
+    def test_archives_names_resolve(self):
+        # Proposal 0033: the Packages archive seam's public surface.
+        self._assert_resolve((
+            "ArchiveEntry",
+            "ArchiveName",
+            "PackageArchives",
+            "find_package_archives",
+            "read_archive_index",
+        ), module=library_archives)
+
     def test_media_names_resolve(self):
         # Proposal 0011, stage 2: the song page's media helpers. The
         # issue lists eleven names; `find_install_songs_dir` and
@@ -224,6 +235,7 @@ class ImportSurfaceTests(unittest.TestCase):
             "install_songs_dir_for_exe",
             "normalize_sample_window",
             "open_song_folder",
+            "packages_dirs",
             "player_available",
             "resolve_media_file",
             "song_roots",

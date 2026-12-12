@@ -7,7 +7,7 @@ guide is `docs/USER_GUIDE.md`.
 
 Run `launch.py` from the repository root (`python launch.py`). It is the
 file you run: it imports `main` from
-`itgmania_library.library_librarian` and calls it. The other 26 modules
+`itgmania_library.library_librarian` and calls it. The other 27 modules
 live in the `itgmania_library` package and are imported by it (directly or
 through each other), by their absolute package names
 (`from itgmania_library.library_sources import ...`). `python -m
@@ -23,7 +23,9 @@ the Proposal 0017 implementation and with `library_chart_fonts.py` at
 layer 2 in the issue #267 implementation, and with `library_tree.py` at
 layer 4 and `library_packs.py` and `library_images.py` at layer 2 in the
 Proposal 0025 implementation, and with `multi_select_button.py` at layer 3
-in the Proposal 0032 stage 2 implementation, which the layer test verifies on every run.
+in the Proposal 0032 stage 2 implementation, and with `library_archives.py`
+at layer 1 in the Proposal 0033 implementation, which the layer test verifies
+on every run.
 
 ```
 5  library_librarian.py — the shell (LibraryApp)
@@ -35,7 +37,7 @@ in the Proposal 0032 stage 2 implementation, which the layer test verifies on ev
    library_chart_fonts.py · library_media.py · song_page.py · library_packs.py
    library_images.py
 1  library_format.py · library_search.py · row_tints.py
-   window_placement.py
+   window_placement.py · library_archives.py
 0  library_constants.py · library_geometry.py · library_course.py · theme.py · library_fonts.py
 ```
 
@@ -58,18 +60,19 @@ manual check.
 
 Two naming facts to know before you trust the prefixes:
 
-- The `library_` prefix does **not** mean Tk-free. The twelve Tk-free data
+- The `library_` prefix does **not** mean Tk-free. The thirteen Tk-free data
   modules are `library_constants`, `library_format`, `library_sources`,
   `library_geometry`, `library_course`, `library_search`,
   `library_dialog_query`, `library_stores`, `library_distribution`,
-  `library_media`, `library_packs` and `library_images`.
+  `library_media`, `library_packs`, `library_images` and
+  `library_archives`.
   `library_loader`, `library_filter` and `library_table` are UI components
   that carry the same prefix: the loader and the table import Tkinter, while
   the filter does not import it (it works on the widgets it is handed, so a
   Tk-free stand-in can drive it in tests). `window_placement` follows the
   filter's pattern one layer down: it is not a window, imports no Tkinter,
-  and works on the parent window it is handed. Eighteen of the twenty-seven
-  modules import no Tkinter at all — the twelve data modules above, plus
+  and works on the parent window it is handed. Nineteen of the twenty-eight
+  modules import no Tkinter at all — the thirteen data modules above, plus
   `library_filter`, `library_chart_fonts`, `window_placement`, `row_tints`,
   `theme` and `library_fonts` — so
   "Tk-free" and "data module" are not the same list, and the nine that do
@@ -92,7 +95,7 @@ does not have to re-argue it.
 Tk use is a third axis, separate from kind: most presentation modules import
 Tkinter, most domain modules do not, and the loader and the filter are
 Tk-adjacent without being presentation — the loader drives the status line
-and the progress bar, the filter works on the widgets it is handed. The twelve
+and the progress bar, the filter works on the widgets it is handed. The thirteen
 Tk-free data modules are listed under "Layers" above.
 
 | Kind | Modules | What it holds |
@@ -100,11 +103,11 @@ Tk-free data modules are listed under "Layers" above.
 | Shell | `library_librarian.py` | The window, the menu, the entry point: it builds every component and wires them together. |
 | Presentation | `library_table.py`, `library_tree.py`, `song_page.py`, `distribution_panel.py`, `course_builder.py`, `advanced_search.py`, `data_paths_dialog.py`, `multi_select_button.py` | A window, a dialog, a panel, or a widget tree the user sees and touches; everything it needs arrives through its constructor. |
 | Application services | `library_loader.py`, `library_filter.py` | A cross-cutting workflow or a piece of live UI state, run across several modules and reported to the window through callbacks and notifications. |
-| Game-data domain | `library_sources.py`, `library_search.py`, `library_distribution.py`, `library_chart_fonts.py`, `library_dialog_query.py`, `library_course.py`, `library_format.py`, `library_media.py`, `library_packs.py`, `library_images.py` | Tk-free reading, interpreting, aggregating, formatting and resolving of ITGmania's own data — cache rows, Stats.xml scores, song folders, search text, `.crs` text, Pack.ini data, images — and the chart's matplotlib font registration. |
+| Game-data domain | `library_sources.py`, `library_search.py`, `library_distribution.py`, `library_chart_fonts.py`, `library_dialog_query.py`, `library_course.py`, `library_format.py`, `library_media.py`, `library_packs.py`, `library_images.py`, `library_archives.py` | Tk-free reading, interpreting, aggregating, formatting and resolving of ITGmania's own data — cache rows, Stats.xml scores, song folders, search text, `.crs` text, Pack.ini data, images, Packages archive listings — and the chart's matplotlib font registration. |
 | Persistence | `library_stores.py` | The app's own files on disk: the snapshot, the refresh manifest, and the settings, with their validation, migration and atomic write. |
 | Shared foundations | `library_constants.py`, `theme.py`, `row_tints.py`, `library_geometry.py`, `window_placement.py`, `library_fonts.py` | Small Tk-free vocabulary, appearance, geometry and font helpers many modules read and none of them owns a workflow. |
 
-Module by module: `library_librarian.py` is the shell (it builds and wires everything, including the profile selector, and `main()` is the entry point); `library_table.py` is presentation (it owns the Treeview, its columns, sort keys, selection and row insertion); `library_tree.py` is presentation (it owns the pack/series Treeview — series parents, pack rows, song rows — and hands a song row's chart rows to the song page; Proposal 0025); `song_page.py` is presentation (one window for a song's media and charts); `distribution_panel.py` is presentation (the chart panel beside the table); `multi_select_button.py` is presentation (the button opening a checkbox popup over a set of picks — the filter-bar dropdowns, and later the playlist dropdown; Proposal 0032); `course_builder.py` is presentation (the Build-a-course dialog and its queue); `advanced_search.py` is presentation (the Advanced Search dialog); `data_paths_dialog.py` is presentation (the Data paths dialog); `library_loader.py` is an application service (the load/sync engine: scan and sync workers, result queue, generation counters, profile switching, and the profile-sibling reads); `library_filter.py` is an application service — the filter state store (it holds the rows, the three dropdown pick sets and the search/scored/favorites variables, decides which rows pass, and notifies its subscribers — see "How the pieces fit"); `library_sources.py` is game-data domain (it reads Stats.xml and the cache and joins the two, and discovers the profiles beside a Stats.xml); `library_search.py` is game-data domain (the search language); `library_distribution.py` is game-data domain (the meter, difficulty and BPM aggregation the panel draws); `library_dialog_query.py` is game-data domain (the Advanced Search dialog's query conversion, with no window of its own); `library_chart_fonts.py` is game-data domain (the distribution chart's Barlow Condensed registration with matplotlib — Tk-free, matplotlib imported lazily inside the function; issue #267); `library_course.py` is game-data domain (the `.crs` text format); `library_format.py` is game-data domain (formatting and sort-key helpers); `library_media.py` is game-data domain (song-folder roots, media-file resolution, the song's charts and media record, and the preview-player seam); `library_packs.py` is game-data domain (Pack.ini reading, pack and series banner resolution, series grouping in the game's order, and the ordered-songs seam; Proposal 0025); `library_images.py` is game-data domain (the shared image layer: Pillow decode and contain resize, and the bounded LRU cache of display-sized Tk images; Proposal 0025); `library_stores.py` is persistence (the snapshot, manifest, and settings stores); `library_constants.py` is shared foundations (the shared column, grade, and chart-type tables); `theme.py` is shared foundations (every colour, font and fixed size the window uses); `row_tints.py` is shared foundations (the difficulty row tints, shared by the table and the course builder); `library_geometry.py` is shared foundations (window geometry and DPI helpers); `window_placement.py` is shared foundations (where a secondary window opens — it gathers the inputs for the pure opening-geometry decision, it is not a window); `library_fonts.py` is shared foundations (per-process loading of the bundled fonts — it registers them with the operating system for this process only and reports which families resolved; Proposal 0017).
+Module by module: `library_librarian.py` is the shell (it builds and wires everything, including the profile selector, and `main()` is the entry point); `library_table.py` is presentation (it owns the Treeview, its columns, sort keys, selection and row insertion); `library_tree.py` is presentation (it owns the pack/series Treeview — series parents, pack rows, song rows — and hands a song row's chart rows to the song page; Proposal 0025); `song_page.py` is presentation (one window for a song's media and charts); `distribution_panel.py` is presentation (the chart panel beside the table); `multi_select_button.py` is presentation (the button opening a checkbox popup over a set of picks — the filter-bar dropdowns, and later the playlist dropdown; Proposal 0032); `course_builder.py` is presentation (the Build-a-course dialog and its queue); `advanced_search.py` is presentation (the Advanced Search dialog); `data_paths_dialog.py` is presentation (the Data paths dialog); `library_loader.py` is an application service (the load/sync engine: scan and sync workers, result queue, generation counters, profile switching, and the profile-sibling reads); `library_filter.py` is an application service — the filter state store (it holds the rows, the three dropdown pick sets and the search/scored/favorites variables, decides which rows pass, and notifies its subscribers — see "How the pieces fit"); `library_sources.py` is game-data domain (it reads Stats.xml and the cache and joins the two, and discovers the profiles beside a Stats.xml); `library_search.py` is game-data domain (the search language); `library_distribution.py` is game-data domain (the meter, difficulty and BPM aggregation the panel draws); `library_dialog_query.py` is game-data domain (the Advanced Search dialog's query conversion, with no window of its own); `library_chart_fonts.py` is game-data domain (the distribution chart's Barlow Condensed registration with matplotlib — Tk-free, matplotlib imported lazily inside the function; issue #267); `library_course.py` is game-data domain (the `.crs` text format); `library_format.py` is game-data domain (formatting and sort-key helpers); `library_media.py` is game-data domain (song-folder roots, media-file resolution, the song's charts and media record, and the preview-player seam); `library_packs.py` is game-data domain (Pack.ini reading, pack and series banner resolution, series grouping in the game's order, and the ordered-songs seam; Proposal 0025); `library_images.py` is game-data domain (the shared image layer: Pillow decode and contain resize, and the bounded LRU cache of display-sized Tk images; Proposal 0025); `library_archives.py` is game-data domain (Packages archive discovery and central-directory listings at layer 1, below its `library_packs` consumer; Proposal 0033); `library_stores.py` is persistence (the snapshot, manifest, and settings stores); `library_constants.py` is shared foundations (the shared column, grade, and chart-type tables); `theme.py` is shared foundations (every colour, font and fixed size the window uses); `row_tints.py` is shared foundations (the difficulty row tints, shared by the table and the course builder); `library_geometry.py` is shared foundations (window geometry and DPI helpers); `window_placement.py` is shared foundations (where a secondary window opens — it gathers the inputs for the pure opening-geometry decision, it is not a window); `library_fonts.py` is shared foundations (per-process loading of the bundled fonts — it registers them with the operating system for this process only and reports which families resolved; Proposal 0017).
 
 ### Between kinds
 
@@ -145,6 +148,7 @@ Four modules sit between kinds, and each call is settled here rather than left t
 | `itgmania_library/library_tree.py` | the pack/series tree: series parents, pack rows, song rows, and the banner header above the tree (Proposal 0029) | `tests/test_library_tree.py` |
 | `itgmania_library/library_packs.py` | Pack.ini reading, pack and series banner resolution, series grouping in the game's order, and the ordered-songs seam (Proposal 0025) | `tests/test_library_packs.py` |
 | `itgmania_library/library_images.py` | the shared image layer: Pillow decode and contain resize, and the bounded LRU cache of display-sized Tk images (Proposal 0025) | `tests/test_library_images.py` |
+| `itgmania_library/library_archives.py` | Packages archive discovery (virtual-overlay de-duplication, engine mount order) and merged central-directory listings (Proposal 0033) | `tests/test_library_archives.py` |
 
 ## Rows, songs, and media
 

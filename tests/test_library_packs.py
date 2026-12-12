@@ -3,6 +3,7 @@
 import os
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -1751,6 +1752,120 @@ class CorpusShapeTests(unittest.TestCase):
             self.assertEqual(len(solo[0].packs), 1)
             self.assertEqual(
                 sum(1 for i in data.values() if i.series_banner), 0)
+
+
+
+class ArchiveBannerTests(unittest.TestCase):
+    """Packages archive names in the explicit step (Proposal 0033)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.root = self.base / "Songs"
+        self.root.mkdir()
+        self.packages = self.base / "Packages"
+        self.packages.mkdir()
+
+    def _pack(self, banner, files=("banner.png",)):
+        folder = self.root / "P"
+        folder.mkdir(exist_ok=True)
+        (folder / "Pack.ini").write_text(_pack_ini(Banner=banner))
+        for filename in files:
+            (folder / filename).write_bytes(b"x")
+        return folder
+
+    def _archive(self, entries, name="foo.zip", packages=None):
+        path = (packages or self.packages) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(path, "w") as bundle:
+            for entry in entries:
+                bundle.writestr(entry, b"x")
+        return path
+
+    def _info(self, packages_dirs=None):
+        return packs.read_pack_data(
+            ["P"], [self.root], root_dirs=[self.base],
+            packages_dirs=(packages_dirs if packages_dirs is not None
+                           else [self.packages]))["P"]
+
+    def test_archive_root_match_blocks_the_pack_banner(self):
+        # The issue #343 reproduction.
+        self._pack("../../x.png")
+        self._archive(["x.png"])
+        self.assertIsNone(self._info().banner_path)
+
+    def test_archive_leaf_with_pack_folder_copy_displays_it(self):
+        self._pack("../../x.png", files=("banner.png", "x.png"))
+        self._archive(["x.png"])
+        self.assertEqual(self._info().banner_path,
+                         self.root / "P" / "x.png")
+
+    def test_wildcard_merges_filesystem_and_archive_names(self):
+        # The archive name sorts first in the one merged listing,
+        # so its leaf wins and blocks; the ._* companion in the
+        # archive is stripped by the same merge.
+        self._pack("../../*.png")
+        (self.base / "zebra.png").write_bytes(b"x")
+        self._archive(["._apple.png", "apple.png"])
+        self.assertIsNone(self._info().banner_path)
+
+    def test_songs_tree_entry_joins_a_plain_value_listing(self):
+        self._pack("*.png")
+        self._archive(["Songs/P/aaa.png"])
+        self.assertIsNone(self._info().banner_path)
+
+    def test_subfolder_value_lists_archive_entries(self):
+        self._pack("../../art/*.png")
+        (self.base / "art").mkdir()
+        self._archive(["art/x.png"])
+        self.assertIsNone(self._info().banner_path)
+
+    def test_archive_only_directory_blocks_the_fallback(self):
+        # No physical art/ anywhere: the early return is gone.
+        self._pack("../../art/*.png")
+        self._archive(["art/x.png"])
+        self.assertIsNone(self._info().banner_path)
+
+    def test_archive_only_pack_directory(self):
+        # Songs/Q exists only inside the archive; a value naming
+        # it still lists and blocks.
+        self._pack("../../Songs/Q/*.png")
+        self._archive(["Songs/Q/aaa.png"])
+        self.assertIsNone(self._info().banner_path)
+
+    def test_no_archives_keeps_todays_behaviour(self):
+        self._pack("../../x.png")
+        self.assertEqual(self._info().banner_path,
+                         self.root / "P" / "banner.png")
+        self.assertEqual(self._info(packages_dirs=[]).banner_path,
+                         self.root / "P" / "banner.png")
+
+    def test_corrupt_archive_beside_a_good_one(self):
+        self._pack("../../x.png")
+        (self.packages / "broken.zip").write_bytes(b"junk")
+        self._archive(["x.png"], name="good.zip")
+        self.assertIsNone(self._info().banner_path)
+
+    def test_shadowed_archive_name_does_not_block(self):
+        self._pack("../../x.png")
+        high = self.base / "high"
+        low = self.base / "low"
+        self._archive(["other.png"], packages=high)
+        self._archive(["x.png"], packages=low)
+        info = self._info(packages_dirs=[high, low])
+        self.assertEqual(info.banner_path,
+                         self.root / "P" / "banner.png")
+
+    def test_filesystem_spelling_beats_archive_case_variant(self):
+        # The filesystem X.png and archive x.png are one merged
+        # name; the filesystem spelling is the leaf, and the pack
+        # folder copy under that spelling displays.
+        self._pack("../../*.png", files=("banner.png", "X.png"))
+        (self.base / "X.png").write_bytes(b"x")
+        self._archive(["x.png"])
+        self.assertEqual(self._info().banner_path,
+                         self.root / "P" / "X.png")
 
 
 if __name__ == "__main__":

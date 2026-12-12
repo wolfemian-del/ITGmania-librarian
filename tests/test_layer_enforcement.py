@@ -72,6 +72,7 @@ LAYERS = {
     "library_images": 2,
     "song_page": 2,
     "library_format": 1,
+    "library_archives": 1,
     "library_search": 1,
     "row_tints": 1,
     "window_placement": 1,
