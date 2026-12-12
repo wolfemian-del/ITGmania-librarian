@@ -65,6 +65,7 @@ from itgmania_library.library_media import (
     charts_for_song,
     find_install_songs_dir,
     open_song_folder,
+    packages_dirs,
     player_available,
     root_mount_dirs,
     song_roots,
@@ -115,7 +116,7 @@ from itgmania_library.library_stores import (
 
 
 def _pack_data_roots(cache_dir, install_songs_dir):
-    """The (song roots, virtual-root mount dirs) for a pack-data read.
+    """The (song roots, mount dirs, Packages dirs) for a pack read.
 
     A small composition (Proposal 0025, D8; Proposal 0026, D1): the
     cache dir gives the user-data root, and the saved install Songs
@@ -126,12 +127,14 @@ def _pack_data_roots(cache_dir, install_songs_dir):
     mount dirs are the engine's `/` mounts (install root plus
     AdditionalFolders parents, library_media.root_mount_dirs), so a
     `../../` Banner= value lists the install folder and the
-    AdditionalFolders entries. Not quite everything the game lists
-    at `/`: ZIP packages in the Packages folder are mounted at
-    `/` and the user-data subfolders at `/Themes`, `/Save`, …,
-    and neither is modeled (issue #343 for the archives); with
-    a bare Songs folder the install root is unknown, so the
-    install folder is not listed.
+    AdditionalFolders entries. The Packages dirs are the folders
+    whose archives mount at `/` (library_media.packages_dirs,
+    Proposal 0033); only the derivation runs here — walking them
+    and reading archive indexes stays on the worker, lazily. Not
+    quite everything the game lists at `/`: the user-data
+    subfolders at `/Themes`, `/Save`, … are not modeled; with a
+    bare Songs folder the install root is unknown, so the
+    install folder and its Packages folder are not listed.
     """
     cache_path = (Path(cache_dir) if cache_dir
                   else first_existing_directory(cache_dir_candidates()))
@@ -139,7 +142,8 @@ def _pack_data_roots(cache_dir, install_songs_dir):
         (install_songs_dir or "").strip() or None)
     return (song_roots(cache_path, install_root=install_root,
                        install_songs_dir=songs_dir),
-            root_mount_dirs(cache_path, install_root=install_root))
+            root_mount_dirs(cache_path, install_root=install_root),
+            packages_dirs(cache_path, install_root=install_root))
 
 
 class LibraryApp:
@@ -1431,10 +1435,11 @@ class LibraryApp:
                     request = self._pack_data_queue.get_nowait()
                 except queue.Empty:
                     break
-            generation, pack_names, (roots, root_dirs) = request
+            generation, pack_names, (roots, root_dirs, packages) = request
             try:
                 pack_data = library_packs.read_pack_data(
-                    pack_names, roots, root_dirs=root_dirs)
+                    pack_names, roots, root_dirs=root_dirs,
+                    packages_dirs=packages)
             except Exception:
                 pack_data = None
             self._pack_data_results.put((generation, pack_data))
