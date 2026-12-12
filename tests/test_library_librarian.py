@@ -6013,6 +6013,27 @@ class LiveSongPageDirectTests(unittest.TestCase):
                          "Playlists: Warmup")
         self.assertTrue(page._playlists_label.winfo_ismapped())
 
+    def test_playlists_line_wraps_at_the_actual_window_width(self):
+        # The wraplength follows the window's content width on
+        # resize: at the 560px minimum a long membership list
+        # wraps within 560 - 2*18 = 524px instead of clipping at
+        # the default window's 724px wrap.
+        root = self.make_root()
+        page = self._page(root)
+        song = self._song()
+        song["playlists"] = [f"Playlist number {n}" for n in range(12)]
+        page.show(song, self._media())
+        root.update()
+        page.window.geometry("560x700")
+        root.update()
+        self.assertEqual(page.window.winfo_width(), 560)
+        self.assertEqual(int(page._playlists_label["wraplength"]), 524)
+        self.assertLessEqual(page._playlists_label.winfo_reqwidth(), 524)
+        # Widening back restores the wider wrap.
+        page.window.geometry("760x700")
+        root.update()
+        self.assertEqual(int(page._playlists_label["wraplength"]), 724)
+
     def test_chart_grid_shows_type_difficulty_meter_bpm_and_grades(self):
         # Issue #259: the grid's columns, with the profile and machine
         # Grade and Best % — and no raw Score anywhere on the page.

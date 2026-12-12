@@ -219,13 +219,18 @@ class SongPage:
         # pack line. _fill packs it only when the song belongs to
         # a playlist: an always-packed empty label would reserve
         # its line on every page, enough to push the chart list
-        # into scrolling on a short window.
+        # into scrolling on a short window. The wraplength starts
+        # at the default window's content width and follows the
+        # actual width on resize (_on_window_configure), so a
+        # long membership list wraps inside a narrowed window
+        # instead of clipping at the default width.
         self._playlists_label = tk.Label(
             window, bg=theme.BG_WINDOW, fg=theme.TEXT_MUTED,
             font=theme.FONT_BODY, anchor="w", justify="left",
             wraplength=scale_pixels(
                 parse_window_size(theme.SONG_PAGE_GEOMETRY)[0]
                 - 2 * _PAGE_PADX, self.dpi_scale))
+        window.bind("<Configure>", self._on_window_configure)
         images_row = tk.Frame(window, bg=theme.BG_WINDOW)
         images_row.pack(fill="x", padx=pad, pady=(scale_pixels(10, self.dpi_scale), 0))
         self._image_labels = {}
@@ -368,6 +373,25 @@ class SongPage:
             state="normal" if has_previous else "disabled")
         self._next_button.configure(
             state="normal" if has_next else "disabled")
+
+    def _on_window_configure(self, event):
+        """The window changed size: wrap the playlists line to fit.
+
+        The label's wraplength is the window's content width (the
+        window less the page padding on both sides), so a long
+        membership list wraps within a narrowed window instead
+        of clipping at the default width. Child widgets' Configure
+        events reach this binding through their bindtags, so only
+        the window's own events count; the equality guard keeps a
+        height-only change (the wrap itself growing the label)
+        from reconfiguring the label again.
+        """
+        if event.widget is not self.window or self._playlists_label is None:
+            return
+        width = event.width - 2 * scale_pixels(_PAGE_PADX, self.dpi_scale)
+        width = max(width, 1)
+        if int(self._playlists_label["wraplength"]) != width:
+            self._playlists_label.configure(wraplength=width)
 
     def _on_charts_frame_configure(self, _event):
         """The chart labels changed size: follow them with the canvas.
