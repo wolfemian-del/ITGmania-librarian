@@ -172,6 +172,35 @@ class OverlayTests(ArchiveTestCase):
         names = self.listing(packages_dirs=[high, low])
         self.assertEqual(set(names), {"inner.png"})
 
+    def test_an_archive_file_hides_a_lower_directory(self):
+        # The converse: IsADirectory stops at the first mount
+        # with the path, so a higher root's foo.zip file means
+        # the walk never descends the lower root's foo.zip/
+        # directory and its inner archive never mounts.
+        high = self.base / "high"
+        low = self.base / "low"
+        _make_archive(high / "foo.zip", [("high.png", b"x")])
+        _make_archive(low / "foo.zip" / "inner.zip",
+                      [("inner.png", b"x")])
+        names = self.listing(packages_dirs=[high, low])
+        self.assertEqual(set(names), {"high.png"})
+        self.assertEqual(
+            archives.find_package_archives([high, low]),
+            (high / "foo.zip",))
+
+    def test_a_plain_file_hides_a_lower_directory(self):
+        # Any higher-root file blocks descent, not only an
+        # archive: a plain file named Packs hides the lower
+        # root's Packs/ folder, while its other archives mount.
+        high = self.base / "high"
+        low = self.base / "low"
+        high.mkdir(parents=True)
+        (high / "Packs").write_bytes(b"plain")
+        _make_archive(low / "Packs" / "a.zip", [("hidden.png", b"x")])
+        _make_archive(low / "b.zip", [("low.png", b"x")])
+        names = self.listing(packages_dirs=[high, low])
+        self.assertEqual(set(names), {"low.png"})
+
     def test_differently_named_archives_both_list(self):
         high = self.base / "high"
         low = self.base / "low"

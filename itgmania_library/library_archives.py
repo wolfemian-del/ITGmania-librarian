@@ -233,13 +233,14 @@ def read_archive_index(archive):
 
 
 def _walk_packages_dir(root):
-    """(archives, directories) under one Packages dir.
+    """(archives, directories, files) under one Packages dir.
 
     ``archives`` is (relative parts, path) per archive file;
-    ``directories`` is the relative parts of every directory
-    below the root, which the overlay needs for its path-type
-    decision. Recursive; a directory named ``something.zip`` is
-    walked into, not collected (the engine's IsAFile check).
+    ``directories`` and ``files`` are the relative parts of
+    every directory and file below the root, which the overlay
+    needs for its path-type decision. Recursive; a directory
+    named ``something.zip`` is walked into, not collected (the
+    engine's IsAFile check).
     Links are followed — the root itself always — with a
     cycle-only guard: a directory is skipped only when its
     resolved path is already on the current descent chain, so
@@ -250,6 +251,7 @@ def _walk_packages_dir(root):
     """
     found = []
     directories = []
+    files = []
     stack = [(Path(root), (), ())]
     while stack:
         directory, parts, ancestors = stack.pop()
@@ -274,16 +276,18 @@ def _walk_packages_dir(root):
                     directories.append(child)
                     subdirs.append((Path(entry.path), child,
                                     ancestors))
-                elif entry.is_file(follow_symlinks=True) and \
-                        entry.name.lower().endswith(_ARCHIVE_SUFFIXES):
-                    found.append((parts + (entry.name,),
-                                  Path(entry.path)))
+                elif entry.is_file(follow_symlinks=True):
+                    child = parts + (entry.name,)
+                    files.append(child)
+                    if entry.name.lower().endswith(
+                            _ARCHIVE_SUFFIXES):
+                        found.append((child, Path(entry.path)))
             except OSError:
                 continue
         # Push reversed so the stack pops subdirectories in the
         # sorted order they were found.
         stack.extend(reversed(subdirs))
-    return found, directories
+    return found, directories, files
 
 
 class _VirtualNode:
@@ -329,24 +333,39 @@ def find_package_archives(packages_dirs):
     mount that has the path, so a directory named ``foo.zip``
     in a higher-priority root hides an archive file ``foo.zip``
     in a lower one (archives nested inside that directory, and
-    in a lower root's same-named directory, still mount). The
-    survivors are ordered over the merged virtual tree in
+    in a lower root's same-named directory — directory over
+    directory — still mount). The converse holds too: the
+    engine's walk descends only paths IsADirectory answers for,
+    so a file in a higher-priority root — an archive or any
+    plain file — stops the descent into a lower root's
+    same-named directory, and archives under it never mount.
+    The survivors are ordered over the merged virtual tree in
     engine mount order reversed (last mounted wins opens, so it
     comes first); a per-root walk concatenated in root order is
     a different sequence and not this order.
     """
     surviving = {}
     directory_keys = set()
+    file_keys = set()
     for root in packages_dirs:
-        archives, directories = _walk_packages_dir(root)
+        archives, directories, files = _walk_packages_dir(root)
         for parts, path in archives:
             key = tuple(part.lower() for part in parts)
             if key in directory_keys:
+                continue
+            # A higher root's file at an ancestor path means
+            # the merged tree has a file where this root has
+            # the directory holding the archive: no descent.
+            if any(key[:depth] in file_keys
+                   for depth in range(1, len(key))):
                 continue
             surviving.setdefault(key, (parts, path))
         directory_keys.update(
             tuple(part.lower() for part in parts)
             for parts in directories)
+        file_keys.update(
+            tuple(part.lower() for part in parts)
+            for parts in files)
     tree = _VirtualNode()
     for parts, path in surviving.values():
         node = tree
