@@ -385,6 +385,12 @@ class LibraryApp:
         self._initial_difficulty_picks = read_saved_picks(
             self.saved_settings.get("filter_difficulty"),
             "All difficulties")
+        # The playlist picks (Proposal 0034) persist like the other
+        # dropdowns: one global list, pruned to the loaded profile's
+        # playlist names on every delivery.
+        self._initial_playlist_picks = read_saved_picks(
+            self.saved_settings.get("filter_playlist"),
+            "All playlists")
         self.scored_var = tk.BooleanVar(value=False)
         # Favorites only (Proposal 0030) is a session lens like Scored
         # only: it starts off and is not persisted.
@@ -443,9 +449,11 @@ class LibraryApp:
         self.pack_filter = None
         self.type_filter = None
         self.diff_filter = None
-        # The dropdown choice lists from the last load (proposal
-        # 0032), handed to the filter-bar controls in load order.
-        self._filter_choices = ([], [], [])
+        self.playlist_filter = None
+        # The dropdown choice lists from the last delivery (proposal
+        # 0032; playlists from Proposal 0034), handed to the
+        # filter-bar controls in load order.
+        self._filter_choices = ([], [], [], [])
         self.dist_button = None
         self.content_frame = None
         # The profile selector (proposal 0027, D3), built in _build:
@@ -697,6 +705,30 @@ class LibraryApp:
         self._button(bar, "Export CSV", self.export_csv).pack(side="left", padx=scale_pixels(4, self._dpi_scale))
         self._course_button = self._button(bar, "Build course…", self.course_builder.open_dialog)
         self._course_button.pack(side="left", padx=scale_pixels(4, self._dpi_scale))
+        # The playlist dropdown (Proposal 0034) sits in a second
+        # filter row: the first row already overflows the minimum
+        # window width, so a fourth dropdown there would push
+        # reachable controls off the edge (Q5). Before any load its
+        # choices are empty and it shows the saved picks' summary
+        # or "All playlists"; each delivery sets the loaded
+        # profile's names. The frame packs after the first row and
+        # before the content frame below, which is what places it
+        # between them; the Distribution button still joins the
+        # first row further down.
+        playlist_bar = tk.Frame(
+            self.root, bg=theme.BG_WINDOW,
+            padx=scale_pixels(18, self._dpi_scale))
+        playlist_bar.pack(
+            fill="x", pady=(0, scale_pixels(12, self._dpi_scale)))
+        self.playlist_filter = MultiSelectButton(
+            playlist_bar, choices=[],
+            selected=self._initial_playlist_picks,
+            empty_label="All playlists",
+            on_change=lambda picks: self._on_filter_pick_changed(
+                "playlist", picks),
+            button_factory=self._button, dpi_scale=self._dpi_scale)
+        self.playlist_filter.button.pack(
+            side="left", padx=(0, scale_pixels(4, self._dpi_scale)))
         # The filter pipeline (proposal 0009 Step 5): constructed once the search bar
         # widgets it takes exist. It installs the variable traces itself; the app
         # subscribes the table refresh to its change notification.
@@ -704,7 +736,8 @@ class LibraryApp:
             self.search_var, self.scored_var, self.favorites_var,
             self._initial_pack_picks, self._initial_type_picks,
             self._initial_difficulty_picks,
-            self.search_entry, self.root)
+            self.search_entry, self.root,
+            playlist_picks=self._initial_playlist_picks)
         # The filter-bar controls follow the pick sets silently: a
         # chart click or a load prune updates their labels and ticks
         # without firing their change callbacks.
@@ -721,6 +754,7 @@ class LibraryApp:
             get_search_text=self.search_var.get,
             get_difficulty=self._filter.difficulty_picks,
             get_favorites_only=self.favorites_var.get,
+            get_playlist_picks=self._filter.playlist_picks,
             show_distribution_panel=self.show_distribution_panel,
             distribution_metric=self.distribution_metric,
             filter_rows=self._filter.filter_rows,
@@ -1053,15 +1087,27 @@ class LibraryApp:
         when the choices actually changed, so a tick never closes
         the popup it came from.
         """
-        if self._filter is None:
+        if getattr(self, "_filter", None) is None:
             return
-        packs, types, difficulties = self._filter_choices
-        self.pack_filter.set_choices(packs)
-        self.pack_filter.set_selected(self._filter.pack_picks())
-        self.type_filter.set_choices(types)
-        self.type_filter.set_selected(self._filter.type_picks())
-        self.diff_filter.set_choices(difficulties)
-        self.diff_filter.set_selected(self._filter.difficulty_picks())
+        # A bare instance in a test may hold only some of the
+        # controls, or a choice tuple from before playlists; that
+        # is "nothing to show there", not an error (the delivery
+        # path's rule for its controls).
+        choices = getattr(self, "_filter_choices", ())
+        packs, types, difficulties, playlists = (
+            *choices, [], [], [], [])[:4]
+        for control, values, picks in (
+                (getattr(self, "pack_filter", None), packs,
+                 self._filter.pack_picks),
+                (getattr(self, "type_filter", None), types,
+                 self._filter.type_picks),
+                (getattr(self, "diff_filter", None), difficulties,
+                 self._filter.difficulty_picks),
+                (getattr(self, "playlist_filter", None), playlists,
+                 self._filter.playlist_picks)):
+            if control is not None:
+                control.set_choices(values)
+                control.set_selected(picks())
 
     def _on_filter_pick_changed(self, which, picks):
         """A user tick in a filter control replaces that dropdown's
@@ -1102,6 +1148,8 @@ class LibraryApp:
             "filter_type": picks_for_settings(self._filter.type_picks()),
             "filter_difficulty": picks_for_settings(
                 self._filter.difficulty_picks(), difficulty=True),
+            "filter_playlist": picks_for_settings(
+                self._filter.playlist_picks()),
         }
         # The course window's geometry joins the file only once the user has
         # actually placed the window (issue #25); a settings file that predates
@@ -1190,6 +1238,11 @@ class LibraryApp:
             "pack": row.get("Pack") or "",
             "charts": rows,
             "opened": row,
+            # The loaded profile's playlists containing this song
+            # (Proposal 0034), in name order; the filter owns the
+            # records and the matching, the page only shows them.
+            "playlists": list(self._filter.playlist_membership(
+                course_path, row.get("Pack") or "")),
         }
         self._song_media = media
         self.song_page.show(song, media)
@@ -1760,6 +1813,38 @@ class LibraryApp:
         """A switch delivery failed: show the loaded profile again."""
         self._refresh_profile_selector()
 
+    def _deliver_playlists(self):
+        """Hand the loader's playlist records to the filter; return
+        the loaded profile's playlist names (Proposal 0034).
+
+        The one delivery step both paths share: set_playlists
+        replaces the records and derives the membership sets,
+        without notifying — the load path's batch exit and the
+        Sync/switch path's preserving refresh are each the one
+        draw, and a notification here (a batch() around the prune
+        included) would refresh with preserve_selection=False and
+        destroy the selection a Sync is about to keep. The caller
+        prunes the picks to these names on its own terms (inside
+        the batch on a load, prune_picks(notify=False) on a
+        Sync/switch). The dropdown's choices follow the names at
+        once; its selected label is synced by the caller (the
+        batch exit's subscription on a load, explicitly on a
+        Sync/switch). A bare instance may have no loader or no
+        control yet; that is "no playlists", not an error.
+        """
+        loader = getattr(self, "_loader", None)
+        playlists = getattr(loader, "playlists", None) or {}
+        names = sorted(playlists)
+        library_filter = getattr(self, "_filter", None)
+        if library_filter is not None:
+            library_filter.set_playlists(playlists)
+        control = getattr(self, "playlist_filter", None)
+        if control is not None:
+            # A changed list closes an open popup (proposal
+            # 0032); an unchanged one leaves it open.
+            control.set_choices(names)
+        return names
+
     def _on_library_changed(self, rows, preserve_selection, changed_keys=None):
         """The app-side part of a finished load or sync (Q2).
 
@@ -1770,7 +1855,11 @@ class LibraryApp:
         exactly once) and the Course Builder is told the library
         changed. changed_keys is the set merge_scores reports on a
         sync (Proposal 0022); a load passes nothing, so the table
-        rebuilds every tuple.
+        rebuilds every tuple. Both paths deliver the profile's
+        playlists first (Proposal 0034): a hand-edited file, a new
+        playlist, or a profile switch moves the records, choices
+        and picks with the delivery, silently on the sync path so
+        the selection survives it.
         """
         # A reload or a sync replaces the rows the page shows; close it so
         # a stale page never shows old scores (proposal 0011). A bare
@@ -1786,6 +1875,23 @@ class LibraryApp:
             # replaces it), so there is nothing to re-set — only the
             # refresh, keeping the selection. If the sync ever built a
             # fresh list, the filter would keep showing the old scores.
+            # The playlist step runs silently before the refresh
+            # (Proposal 0034): records, choices and pruned picks
+            # change without a notification, the controls are
+            # synced explicitly, and the preserving refresh below
+            # is the one draw — so the banner, footer and rows it
+            # paints already read the new profile's playlists, and
+            # the selection survives. The other dropdowns' choices
+            # stand: a sync re-scores the same rows.
+            playlist_names = self._deliver_playlists()
+            choices = getattr(self, "_filter_choices", ())
+            self._filter_choices = (
+                *(*choices, [], [], [])[:3], playlist_names)
+            if getattr(self, "_filter", None) is not None:
+                # Silent: notify=False, never batch() (above).
+                self._filter.prune_picks(
+                    self._filter_choices, notify=False)
+            self._sync_filter_controls()
             # The refresh goes to the active view (Proposal 0025): the
             # tree in tree mode, the table in flat mode.
             if self._tree_view_active():
@@ -1794,12 +1900,14 @@ class LibraryApp:
                 self._table.refresh_table(preserve_selection=True,
                                           changed_keys=changed_keys)
             return
-        choices = compute_choices(rows)
+        playlist_names = self._deliver_playlists()
+        choices = (*compute_choices(rows), playlist_names)
         self._filter_choices = choices
         for control, values in (
                 (getattr(self, "pack_filter", None), choices[0]),
                 (getattr(self, "type_filter", None), choices[1]),
-                (getattr(self, "diff_filter", None), choices[2])):
+                (getattr(self, "diff_filter", None), choices[2]),
+                (getattr(self, "playlist_filter", None), choices[3])):
             if control is not None:
                 # A changed list closes an open popup (proposal
                 # 0032); an unchanged one leaves it open.

@@ -2155,6 +2155,100 @@ class FavoriteFlagTests(unittest.TestCase):
         self.assertEqual(changed, 2)
 
 
+class PlaylistParseTests(unittest.TestCase):
+    """Proposal 0034: the playlist parser preserves ordered records
+    — raw line beside derived value — so theme 4's queue and
+    theme 5's writing lose nothing the read could keep."""
+
+    def test_records_keep_order_duplicates_and_raw_lines(self):
+        records = data.parse_playlist_text(
+            "---Warmup\n"
+            "Pack/Song\n"
+            "\n"
+            "   \n"
+            "Pack/*\n"
+            "Pack/Song\n"
+            "---  Stamina  \n"
+            "Other/Thing\n")
+        self.assertEqual(
+            [(record.kind, record.raw, record.derived)
+             for record in records],
+            [("section", "---Warmup", "Warmup"),
+             ("song", "Pack/Song", "pack/song"),
+             ("wildcard", "Pack/*", "Pack"),
+             ("song", "Pack/Song", "pack/song"),
+             ("section", "---  Stamina  ", "Stamina"),
+             ("song", "Other/Thing", "other/thing")])
+        # Parse-and-re-emit preserves the raw lines, section order,
+        # entry order and repeats; only the blank lines are gone.
+        self.assertEqual(
+            "\n".join(record.raw for record in records),
+            "---Warmup\nPack/Song\nPack/*\nPack/Song\n"
+            "---  Stamina  \nOther/Thing")
+
+    def test_section_name_is_the_trimmed_remainder(self):
+        records = data.parse_playlist_text(
+            "---Warmup\n---  Warmup  \n---   \n---\n----\n")
+        self.assertEqual([record.derived for record in records],
+                         ["Warmup", "Warmup", "", "", "-"])
+        self.assertTrue(all(record.kind == "section"
+                            for record in records))
+
+    def test_wildcard_is_recognized_on_the_raw_line_only(self):
+        records = data.parse_playlist_text(
+            "Pack/*\n"
+            "pack/*\n"
+            "Pack\\*\n"
+            "/Pack/*\n"
+            "Pack//*\n"
+            "Pack/*/\n"
+            "Pack/* \n"
+            "Pack\\/*\n"
+            "/*\n")
+        self.assertEqual(
+            [(record.kind, record.derived) for record in records],
+            [("wildcard", "Pack"),
+             # Exact-case pack: a wrong-case wildcard is still a
+             # wildcard record, it just matches no pack.
+             ("wildcard", "pack"),
+             ("song", "pack/*"),
+             ("song", "pack/*"),
+             ("song", "pack/*"),
+             ("song", "pack/*"),
+             ("song", "pack/* "),
+             ("song", "pack/*"),
+             ("song", "*")])
+
+    def test_song_key_normalizes_but_never_strips(self):
+        records = data.parse_playlist_text(
+            "PACK\\Song\n"
+            "/Pack//Song/\n"
+            " Pack/Song\n"
+            "Pack/Song \n"
+            "Pack/Song Title\n"
+            "Song\n")
+        self.assertEqual(
+            [record.derived for record in records],
+            ["pack/song", "pack/song", " pack/song", "pack/song ",
+             "pack/song title", "song"])
+        # The raw lines keep the spaces the keys keep.
+        self.assertEqual(records[2].raw, " Pack/Song")
+        self.assertEqual(records[3].raw, "Pack/Song ")
+
+    def test_bom_and_line_endings(self):
+        records = data.parse_playlist_text(
+            "\ufeffPack/Song\r\n---Warmup\rOther/Thing\r\n")
+        self.assertEqual(
+            [(record.kind, record.raw) for record in records],
+            [("song", "Pack/Song"),
+             ("section", "---Warmup"),
+             ("song", "Other/Thing")])
+
+    def test_empty_and_blank_text_parse_to_no_records(self):
+        self.assertEqual(data.parse_playlist_text(""), ())
+        self.assertEqual(data.parse_playlist_text("\n  \n\t\n"), ())
+
+
 class ProfileDiscoveryTests(unittest.TestCase):
     """Profile discovery (proposal 0027, D2): the profiles beside a
     Stats.xml, derived from the Save folder, with DisplayName labels."""

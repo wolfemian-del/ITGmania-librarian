@@ -83,6 +83,7 @@ class ImportSurfaceTests(unittest.TestCase):
     def test_sources_names_resolve(self):
         # Re-pointed to library_sources.py at Step 3.
         self._assert_resolve((
+            "PlaylistRecord",
             "_normalized_source_path",
             "any_scores_match",
             "apply_favorite_flags",
@@ -97,6 +98,7 @@ class ImportSurfaceTests(unittest.TestCase):
             "merge_machine_scores",
             "merge_scores",
             "parse_cache_file",
+            "parse_playlist_text",
             "profile_display_for",
             "profile_display_values",
             "profile_stats_path",

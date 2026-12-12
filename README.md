@@ -9,7 +9,7 @@ The screenshot above is a Linux render of the main window with a small synthetic
 ## Features
 
 - Browse every cached chart in a flat, sortable table, or grouped by series and pack in the Pack/Series view.
-- Search with free text and structured directives (`meter:11`, `bpm:200-300`, `grade:>=S`, …), and filter by pack, steps type, and difficulty — several picks at once.
+- Search with free text and structured directives (`meter:11`, `bpm:200-300`, `grade:>=S`, …), and filter by pack, steps type, difficulty, and playlist — several picks at once.
 - See your scores, grades, favorites, and the machine's best beside each chart, and switch profiles without re-parsing the cache.
 - Click distribution-chart bars (Meter, Difficulty, BPM) to filter the table.
 - Open a song page with its artwork, music preview, and every chart's scores.

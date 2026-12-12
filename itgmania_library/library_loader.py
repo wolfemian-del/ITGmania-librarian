@@ -31,6 +31,7 @@ from pathlib import Path
 
 from itgmania_library.library_format import format_refresh_time
 from itgmania_library.library_sources import (
+    PlaylistRecord,
     PoolParseError,
     _has_best,
     _init_pool_worker,
@@ -45,6 +46,7 @@ from itgmania_library.library_sources import (
     merge_scores,
     parse_cache_file,
     parse_cache_file_task,
+    parse_playlist_text,
     profile_display_for,
     rows_hold_player_scores,
     stats_index,
@@ -173,11 +175,15 @@ class LibraryLoader:
         self._sync_in_flight = False  # a scores sync is running; a second sync refuses to start while one is (issue #147)
         self._switch_in_flight = False  # a switch is running; Load refuses (proposal 0027)
         # The profile's sibling files (proposal 0027, D4): the favorite
-        # songs and the playlist names, re-read on every load, restore
+        # songs and the playlists, re-read on every load, restore
         # and sync. The favorite set is the source of truth; each
         # row's Favorite value is its cache, re-derived at delivery
-        # (Proposal 0030, snapshot schema 8).
+        # (Proposal 0030, snapshot schema 8). playlists maps each
+        # playlist name to its ordered records, or None when the
+        # file could not be read (Proposal 0034); playlist_names is
+        # derived from it, in sorted order.
         self.favorite_songs: set = set()
+        self.playlists: dict[str, tuple[PlaylistRecord, ...] | None] = {}
         self.playlist_names: list = []
         self._snapshot_lock = threading.Lock()  # one scan at a time may check its generation and write the snapshot
         self._load_results = queue.Queue()  # finished scans wait here; only the main thread delivers them (_poll_load_results)
@@ -1535,24 +1541,31 @@ class LibraryLoader:
 
         Proposal 0027, D4: favorites.txt beside the stats file (one
         Pack/SongFolder line per song; --- headers and blank lines
-        skipped) into self.favorite_songs, and the Playlists folder
-        listing into self.playlist_names (the filenames minus .txt).
-        The set is the source of truth for the rows' Favorite cache
-        (Proposal 0030); the caller re-derives the flags from it
-        before delivering rows. Returns True when the favorite set
-        differs from the previous one (so the sync delivery knows to
-        pass changed_keys=None). Never raises: a missing, unreadable,
-        or badly encoded file reads as empty, not an error.
+        skipped) into self.favorite_songs, and each Playlists/*.txt
+        file's ordered records into self.playlists (Proposal 0034),
+        with self.playlist_names derived from that mapping (the
+        filenames minus .txt, sorted). The set is the source of
+        truth for the rows' Favorite cache (Proposal 0030); the
+        caller re-derives the flags from it before delivering rows,
+        and hands self.playlists to the filter. Returns True when
+        the favorite set differs from the previous one (so the sync
+        delivery knows to pass changed_keys=None). Never raises: a
+        missing favorites file reads as empty, a missing Playlists
+        folder as no playlists, and an unreadable playlist file is
+        recorded as None rather than empty, so picking it can
+        report "could not read" instead of silently matching
+        nothing.
         """
         if not stats_file or not isinstance(stats_file, (str, os.PathLike)):
             return False
         profile_dir = Path(stats_file).parent
         favorites = self._read_favorites(profile_dir)
-        playlists = self._read_playlist_names(profile_dir)
+        playlists = self._read_playlists(profile_dir)
         previous = getattr(self, "favorite_songs", None)
         changed = previous is not None and favorites != previous
         self.favorite_songs = favorites
-        self.playlist_names = playlists
+        self.playlists = playlists
+        self.playlist_names = sorted(playlists)
         return changed
 
     @staticmethod
@@ -1577,19 +1590,32 @@ class LibraryLoader:
         return songs
 
     @staticmethod
-    def _read_playlist_names(profile_dir):
-        """The playlist names for a profile folder (filenames minus .txt).
+    def _read_playlists(profile_dir):
+        """The playlists for a profile folder: name to ordered records.
 
-        Never raises: a missing or unreadable Playlists folder reads as
-        an empty list.
+        One read of the Playlists folder (Proposal 0034): each .txt
+        file (suffix casefolded) is parsed by parse_playlist_text
+        under its filename minus .txt. Never raises: a missing or
+        unreadable folder reads as no playlists, and a file that
+        cannot be read or decoded (bad encoding, e.g. UTF-16)
+        maps to None — unreadable, not empty — while its name
+        still lists. An empty file maps to an empty tuple.
         """
         try:
             entries = list((Path(profile_dir) / "Playlists").iterdir())
         except OSError:
-            return []
-        return sorted(entry.stem for entry in entries
-                      if entry.is_file()
-                      and entry.suffix.casefold() == ".txt")
+            return {}
+        playlists = {}
+        for entry in sorted(entries, key=lambda path: path.name):
+            if not entry.is_file() or entry.suffix.casefold() != ".txt":
+                continue
+            try:
+                text = entry.read_text(encoding="utf-8-sig")
+            except (OSError, UnicodeError):
+                playlists[entry.stem] = None
+            else:
+                playlists[entry.stem] = parse_playlist_text(text)
+        return playlists
 
     def _poll_load_results(self):
         # Runs on the main thread for the life of the window: deliver whatever

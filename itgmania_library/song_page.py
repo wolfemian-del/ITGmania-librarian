@@ -113,6 +113,7 @@ class SongPage:
         self._banner_label = None
         self._title_label = None
         self._artist_label = None
+        self._playlists_label = None
         self._music_label = None
         self._folder_label = None
         self._charts_frame = None
@@ -139,8 +140,11 @@ class SongPage:
 
         song: the song — a dict with "title", "artist", "pack",
             "charts" (every row sharing the song's "Course path", in
-            the page's type-then-difficulty order), and "opened" (the
-            opened chart's row, or None — the grid bolds its row).
+            the page's type-then-difficulty order), "opened" (the
+            opened chart's row, or None — the grid bolds its row),
+            and "playlists" (the loaded profile's playlists
+            containing the song, in name order, Proposal 0034; a
+            dict without the key reads as no membership).
         media: the SongMedia record for the song.
         """
         # Showing another song ends the one playing: the preview is one
@@ -211,6 +215,14 @@ class SongPage:
         self._artist_label = tk.Label(window, bg=theme.BG_WINDOW, fg=theme.TEXT_MUTED,
                                       font=theme.FONT_BODY, anchor="w")
         self._artist_label.pack(fill="x", padx=pad)
+        # Playlist membership (Proposal 0034), under the artist ·
+        # pack line. The label is always packed; a song in no
+        # playlist leaves it empty, so the layout shift is only
+        # the label's own line.
+        self._playlists_label = tk.Label(
+            window, bg=theme.BG_WINDOW, fg=theme.TEXT_MUTED,
+            font=theme.FONT_BODY, anchor="w")
+        self._playlists_label.pack(fill="x", padx=pad)
         images_row = tk.Frame(window, bg=theme.BG_WINDOW)
         images_row.pack(fill="x", padx=pad, pady=(scale_pixels(10, self.dpi_scale), 0))
         self._image_labels = {}
@@ -288,6 +300,9 @@ class SongPage:
         pack = song.get("pack") or ""
         self._artist_label.configure(
             text=" · ".join(part for part in (artist, pack) if part))
+        playlists = song.get("playlists") or []
+        self._playlists_label.configure(
+            text=f"Playlists: {', '.join(playlists)}" if playlists else "")
         self._images = {}
         banner = self._load_image(
             media.banner, scale_pixels(_BANNER_MAX_WIDTH, self.dpi_scale))
@@ -642,6 +657,7 @@ class SongPage:
         self._banner_label = None
         self._title_label = None
         self._artist_label = None
+        self._playlists_label = None
         self._music_label = None
         self._folder_label = None
         self._charts_frame = None

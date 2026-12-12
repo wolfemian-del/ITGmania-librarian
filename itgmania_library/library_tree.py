@@ -595,6 +595,9 @@ class LibraryTree:
         hint = self._filter.search_hint()
         if hint:
             count_text += f" — {hint}"
+        playlist_hint = self._filter.playlist_hint()
+        if playlist_hint:
+            count_text += f" · {playlist_hint}"
         self._count_label.set(count_text)
 
     def _rebuild(self, rows, pack_data):

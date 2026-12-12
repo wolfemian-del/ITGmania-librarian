@@ -1118,12 +1118,21 @@ class LibraryTable:
             self._tree_tint.reset(self.tree.selection())
 
     def _set_final_count(self, rows):
-        """The count label's settled text, once a refresh has landed."""
+        """The count label's settled text, once a refresh has landed.
+
+        The invalid-search hint and the playlist hint (Proposal
+        0034: unresolved entries, or a playlist that could not be
+        read, while playlist picks are active) ride along; with
+        neither, the label is exactly the count.
+        """
         total = len(self._filter.library_rows())
         count_text = f"{len(rows):,} charts shown · {total:,} total"
         hint = self._filter.search_hint()
         if hint:
             count_text += f" — {hint}"
+        playlist_hint = self._filter.playlist_hint()
+        if playlist_hint:
+            count_text += f" · {playlist_hint}"
         self.count_label.set(count_text)
 
     def _insert_batch(self, rows, start, generation, selected_rows=None,
