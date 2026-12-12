@@ -16,6 +16,7 @@
 
 ### Pack/Series tree
 
+- A pack banner whose `Banner=` line points up and out of the pack folder (`../../…`) now counts files inside Packages ZIP archives the way the game does, so a match that exists only inside an archive no longer lets the pack's own banner file show instead of the game's fallback. Packs installed as ZIP files still group under "Series unknown". (Issue #343, Proposal 0033.)
 - Changing the **Install Songs** path in **File → Data paths…** now re-reads the pack banners and series for the Pack/Series tree straight away, instead of leaving the tree stale until the next Load or view switch. Changing the cache folder still needs **Load / refresh**. (Issue #349.)
 - In the Pack/Series view, **View → Columns** and **Clear sort** are now greyed out — the tree’s columns and order are fixed — and the footer hint describes expanding packs and opening songs instead of sorting the table. (Issue #351.)
 - Switching into the Pack/Series view now focuses its first row when no row is focused, and a rebuild that drops the focused row re-seeds focus the same way, so Enter and the arrow keys work immediately instead of doing nothing until you click. (Issue #352.)

@@ -195,6 +195,85 @@ class RootMountDirsTests(unittest.TestCase):
         self.assertEqual(media.root_mount_dirs(None), [])
 
 
+class PackagesDirsTests(unittest.TestCase):
+    """The Packages folders (Proposal 0033, issue #343)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.user_data = self.base / "userdata"
+        self.cache_dir = self.user_data / "Cache" / "Songs"
+        self.cache_dir.mkdir(parents=True)
+        self.save_dir = self.user_data / "Save"
+        self.save_dir.mkdir(parents=True)
+        self.install = self.base / "install"
+
+    def _write_prefs(self, text):
+        (self.save_dir / "Preferences.ini").write_text(text)
+
+    def test_order_additional_user_data_install(self):
+        folders1 = self.base / "folders1"
+        folders2 = self.base / "folders2"
+        readonly = self.base / "readonly"
+        self._write_prefs(
+            f"AdditionalFoldersWritable={folders1},{folders2}\n"
+            f"AdditionalFoldersReadOnly={readonly}\n")
+        self.assertEqual(
+            media.packages_dirs(self.cache_dir,
+                                install_root=self.install),
+            [folders2 / "Packages", folders1 / "Packages",
+             readonly / "Packages", self.user_data / "Packages",
+             self.install / "Packages"])
+
+    def test_the_two_fixtures_root_mount_dirs_cannot_distinguish(self):
+        # AdditionalFolders [other] and [inst, other] both give
+        # root_mount_dirs [other, inst], but packages_dirs differ:
+        # the user-data folder slots between AdditionalFolders and
+        # install only in the first.
+        other = self.base / "other"
+        self._write_prefs(f"AdditionalFoldersWritable={other}\n")
+        self.assertEqual(
+            media.packages_dirs(self.cache_dir,
+                                install_root=self.install),
+            [other / "Packages", self.user_data / "Packages",
+             self.install / "Packages"])
+        self._write_prefs(
+            f"AdditionalFoldersWritable={self.install},{other}\n")
+        self.assertEqual(
+            media.packages_dirs(self.cache_dir,
+                                install_root=self.install),
+            [other / "Packages", self.install / "Packages",
+             self.user_data / "Packages"])
+
+    def test_portable_install_lists_packages_once(self):
+        self.assertEqual(
+            media.packages_dirs(self.cache_dir,
+                                install_root=self.user_data),
+            [self.user_data / "Packages"])
+
+    def test_missing_preferences_and_none_cache_dir(self):
+        self.assertEqual(
+            media.packages_dirs(self.cache_dir,
+                                install_root=self.install),
+            [self.user_data / "Packages",
+             self.install / "Packages"])
+        self.assertEqual(media.packages_dirs(None), [])
+
+    def test_static_ini_override_is_honored(self):
+        prefs_extra = self.base / "prefs-extra"
+        static_extra = self.base / "static-extra"
+        self._write_prefs(
+            f"AdditionalFoldersWritable={prefs_extra}\n")
+        (self.install / "Data").mkdir(parents=True)
+        (self.install / "Data" / "Static.ini").write_text(
+            "[Options]\n"
+            f"AdditionalFoldersWritable={static_extra}\n")
+        dirs = media.packages_dirs(self.cache_dir,
+                                   install_root=self.install)
+        self.assertEqual(dirs[0], static_extra / "Packages")
+        self.assertNotIn(prefs_extra / "Packages", dirs)
+
 class FindInstallSongsDirTests(unittest.TestCase):
     """The install Songs folder discovery (Proposal 0025, D6).
 

@@ -43,6 +43,7 @@ __all__ = [
     "install_songs_dir_for_exe",
     "normalize_sample_window",
     "open_song_folder",
+    "packages_dirs",
     "player_available",
     "resolve_media_file",
     "song_roots",
@@ -367,8 +368,8 @@ def find_install_songs_dir(saved_setting=None, common_roots=None):
 def _song_folder_prefs(cache_dir, install_root):
     """The (Preferences.ini values, user-data root) for a cache dir.
 
-    Shared by song_roots and root_mount_dirs so the two derivations
-    cannot drift: the AdditionalFolders and AdditionalSongFolders
+    Shared by song_roots, root_mount_dirs and packages_dirs so the
+    derivations cannot drift: the AdditionalFolders and AdditionalSongFolders
     entries come from the same Preferences.ini (with the install
     Static.ini override when install_root is given).
     """
@@ -390,6 +391,30 @@ def _effective_list(prefs, deprecated_key, writable_key):
     if deprecated:
         return deprecated
     return _split_list(prefs.get(writable_key, ""))
+
+
+def _additional_folder_mounts(prefs):
+    """The AdditionalFolders mounts, highest first, de-duplicated.
+
+    The one copy of this ordering (Proposal 0033): the effective
+    writable list (deprecated value winning when nonempty) with
+    later entries first, then the read-only entries later first.
+    song_roots maps these to /Songs, root_mount_dirs appends the
+    install root, and packages_dirs maps them to /Packages.
+    """
+    mounts = []
+    for entry in reversed(_effective_list(
+            prefs, _FOLDERS_DEPRECATED_KEY, _FOLDERS_WRITABLE_KEY)):
+        mounts.append(Path(entry))
+    for entry in reversed(_split_list(prefs.get(_FOLDERS_READONLY_KEY, ""))):
+        mounts.append(Path(entry))
+    seen = set()
+    unique = []
+    for mount in mounts:
+        if mount not in seen:
+            seen.add(mount)
+            unique.append(mount)
+    return unique
 
 
 def song_roots(cache_dir, install_root=None, install_songs_dir=None):
@@ -424,11 +449,8 @@ def song_roots(cache_dir, install_root=None, install_songs_dir=None):
         roots.append(Path(entry))
     for entry in reversed(_split_list(prefs.get(_SONG_READONLY_KEY, ""))):
         roots.append(Path(entry))
-    for entry in reversed(_effective_list(
-            prefs, _FOLDERS_DEPRECATED_KEY, _FOLDERS_WRITABLE_KEY)):
-        roots.append(Path(entry) / "Songs")
-    for entry in reversed(_split_list(prefs.get(_FOLDERS_READONLY_KEY, ""))):
-        roots.append(Path(entry) / "Songs")
+    for mount in _additional_folder_mounts(prefs):
+        roots.append(mount / "Songs")
     roots.append(user_data_root / "Songs")
     if install_songs_dir is not None:
         roots.append(Path(install_songs_dir))
@@ -458,12 +480,7 @@ def root_mount_dirs(cache_dir, install_root=None):
     if cache_dir is None:
         return []
     prefs, _user_data_root = _song_folder_prefs(cache_dir, install_root)
-    mounts = []
-    for entry in reversed(_effective_list(
-            prefs, _FOLDERS_DEPRECATED_KEY, _FOLDERS_WRITABLE_KEY)):
-        mounts.append(Path(entry))
-    for entry in reversed(_split_list(prefs.get(_FOLDERS_READONLY_KEY, ""))):
-        mounts.append(Path(entry))
+    mounts = _additional_folder_mounts(prefs)
     if install_root is not None:
         mounts.append(Path(install_root))
     seen = set()
@@ -472,6 +489,41 @@ def root_mount_dirs(cache_dir, install_root=None):
         if mount not in seen:
             seen.add(mount)
             unique.append(mount)
+    return unique
+
+
+def packages_dirs(cache_dir, install_root=None):
+    """The Packages folders, highest-priority first (Proposal 0033).
+
+    The virtual Packages/ folder is fed by each AdditionalFolders
+    entry, the user-data folder, and the install folder
+    (ArchHooks_Win32Static.cpp:66-103, StepMania.cpp:826-837), in
+    that priority order with later AdditionalFolders entries
+    first. Derived from the shared AdditionalFolders helper, not
+    from root_mount_dirs' output: that output already ends with
+    the install root (or drops it when it is an AdditionalFolders
+    entry), so the user-data folder cannot be slotted back into
+    place from it. De-duplication is by Path equality (already
+    case-insensitive on Windows), first copy kept, so a portable
+    install lists its Packages folder once and an install root
+    also listed in AdditionalFolders keeps that position. The
+    directories are returned whether or not they exist; walking
+    them is the archive seam's work, on the worker.
+    """
+    if cache_dir is None:
+        return []
+    prefs, user_data_root = _song_folder_prefs(cache_dir, install_root)
+    dirs = [mount / "Packages"
+            for mount in _additional_folder_mounts(prefs)]
+    dirs.append(user_data_root / "Packages")
+    if install_root is not None:
+        dirs.append(Path(install_root) / "Packages")
+    seen = set()
+    unique = []
+    for directory in dirs:
+        if directory not in seen:
+            seen.add(directory)
+            unique.append(directory)
     return unique
 
 

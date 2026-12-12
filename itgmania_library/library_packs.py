@@ -23,6 +23,8 @@ import dataclasses
 import os
 from pathlib import Path
 
+from itgmania_library.library_archives import PackageArchives
+
 __all__ = [
     "PackInfo",
     "SeriesGroup",
@@ -295,15 +297,34 @@ def _merged_listing(directories, listings=None):
     (issue #339); without it each directory is listed on every
     call.
     """
-    seen = {}
+    groups = []
+    paths = {}
     for directory in directories:
         entries = _list_dir(directory, listings)
         if entries is None:
             continue
+        groups.append(entries)
         for entry in entries:
+            paths.setdefault(entry.lower(), Path(directory) / entry)
+    return [paths[name.lower()] for name in _merge_names(groups)]
+
+
+def _merge_names(name_groups):
+    """Names from ordered groups as one merged listing of names.
+
+    The names-level form of _merged_listing's rule (Proposal
+    0033): sorted by lower-cased name, de-duplicated
+    case-insensitively with the first group's spelling kept, and
+    ``._`` companion names skipped. Filesystem and archive names
+    pass through this one sorter in the explicit-banner step, so
+    the rule exists in exactly one place.
+    """
+    seen = {}
+    for group in name_groups:
+        for entry in group:
             if entry.startswith("._"):
                 continue
-            seen.setdefault(entry.lower(), Path(directory) / entry)
+            seen.setdefault(entry.lower(), entry)
     return [seen[name] for name in sorted(seen)]
 
 
@@ -352,7 +373,7 @@ def _collapse_banner_value(value, pack_name):
 
 
 def _explicit_banner_leaf(folders, banner_value, roots, listings=None,
-                          root_dirs=None):
+                          root_dirs=None, archives=None):
     """The leaf of the first explicit-banner match, or None.
 
     The game's rule (issue #315): collapse the value, list the
@@ -375,15 +396,22 @@ def _explicit_banner_leaf(folders, banner_value, roots, listings=None,
     themselves (Songs, Save, ...) through its mountpoints
     driver (RageFileManager.cpp:274-301); the viewer does not
     model those. ZIP packages in the Packages folder are also
-    mounted at `/` (StepMania.cpp:686, 837) and the user-data
-    subfolders sit at `/Themes`, `/Save`, and so on
-    (ArchHooks_Win32Static.cpp:66-103); the viewer lists
-    neither, so a `../../` value naming a single file inside an
-    archive or a user-data subfolder falls through instead of
-    blocking — a wildcard reaching into a user-data subfolder
-    can instead match the install folder's copy of that
-    subfolder and pick a different name than the game
-    (issue #343 for the archives). An empty listing (no match, or a value that
+    mounted at `/` (StepMania.cpp:686, 837); when `archives`
+    (library_archives.PackageArchives) is given, their names are
+    merged into the listing at whatever directory the collapsed
+    value names — root, Songs folder, pack folder, or a
+    subfolder below any of those — through the one shared merge,
+    filesystem spelling winning a case-only duplicate
+    (Proposal 0033, issue #343). The step proceeds when either
+    filesystem directories or archive entries exist at that
+    directory, so a folder that exists only inside an archive
+    still lists. The user-data subfolders at `/Themes`, `/Save`,
+    and so on (ArchHooks_Win32Static.cpp:66-103) remain
+    unmodeled, so a value naming a file inside one falls
+    through instead of blocking — a wildcard reaching into a
+    user-data subfolder can instead match the install folder's
+    copy of that subfolder and pick a different name than the
+    game. An empty listing (no match, or a value that
     still escapes after collapsing) means the explicit step
     yields nothing and the extension search runs, as for a
     missing plain value.
@@ -425,17 +453,24 @@ def _explicit_banner_leaf(folders, banner_value, roots, listings=None,
             current = found
         if current is not None:
             dirs.append(current)
-    if not dirs:
-        return None
+    groups = []
+    for directory in dirs:
+        entries = _list_dir(directory, listings)
+        if entries is not None:
+            groups.append(entries)
+    if archives is not None:
+        groups.append([entry.name
+                       for entry in archives.listing(tuple(dir_parts))])
     wanted = mask.lower()
-    for path in _merged_listing(dirs, listings):
-        if _star_match(path.name.lower(), wanted):
-            return path.name
+    for name in _merge_names(groups):
+        if _star_match(name.lower(), wanted):
+            return name
     return None
 
 
 def _resolve_pack_banner_across(folders, banner_value, pack, roots,
-                                listings=None, root_dirs=None):
+                                listings=None, root_dirs=None,
+                                archives=None):
     """The pack banner file for a pack's folders, or None.
 
     The engine's rule (SongManager.cpp:313, AddGroup — the explicit
@@ -482,7 +517,7 @@ def _resolve_pack_banner_across(folders, banner_value, pack, roots,
         # banner path through the mounts, moving on when an open
         # fails.
         leaf = _explicit_banner_leaf(folders, banner_value, roots,
-                                     listings, root_dirs)
+                                     listings, root_dirs, archives)
         if leaf is not None:
             for folder in folders:
                 match = _find_in_dir(folder, leaf, listings)
@@ -517,7 +552,8 @@ def _resolve_pack_banner_across(folders, banner_value, pack, roots,
     return None
 
 
-def _pack_info_for(pack, roots, listings=None, root_dirs=None):
+def _pack_info_for(pack, roots, listings=None, root_dirs=None,
+                   archives=None):
     """The PackInfo for one pack folder name, from the ordered roots.
 
     The pack folder is taken from the first root (in song_roots order,
@@ -569,11 +605,13 @@ def _pack_info_for(pack, roots, listings=None, root_dirs=None):
         pack_ini_found=pack_ini_found,
         pack_ini_ignored=ignored,
         banner_path=_resolve_pack_banner_across(
-            folders, banner_value, pack, roots, listings, root_dirs),
+            folders, banner_value, pack, roots, listings, root_dirs,
+            archives),
     )
 
 
-def read_pack_data(pack_names, roots, root_dirs=None):
+def read_pack_data(pack_names, roots, root_dirs=None,
+                   packages_dirs=None):
     """The pack → PackInfo mapping for the given packs and roots.
 
     A small Tk-free data function (Proposal 0025, D8): given the set
@@ -590,9 +628,16 @@ def read_pack_data(pack_names, roots, root_dirs=None):
     the engine's `/` mounts (library_media.root_mount_dirs); a
     `../../` value lists them, and without it the song roots'
     parents are listed instead (see _explicit_banner_leaf).
+    `packages_dirs` is the Packages folders in mount-priority
+    order (library_media.packages_dirs); one lazy
+    PackageArchives is built for the read and discarded with it,
+    so a library with no explicit Banner= values pays no archive
+    walk (Proposal 0033).
     """
     listings = {}
-    return {pack: _pack_info_for(pack, roots, listings, root_dirs)
+    archives = PackageArchives(packages_dirs or ())
+    return {pack: _pack_info_for(pack, roots, listings, root_dirs,
+                                 archives)
             for pack in pack_names}
 
 
