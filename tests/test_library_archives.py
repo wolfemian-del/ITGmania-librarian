@@ -100,6 +100,40 @@ class DiscoveryTests(ArchiveTestCase):
              archives.find_package_archives([self.packages])],
             ["a.zip"])
 
+    def test_a_link_below_the_root_is_followed(self):
+        elsewhere = self.base / "elsewhere"
+        _make_archive(elsewhere / "a.zip", [("x.png", b"x")])
+        try:
+            (self.packages / "ext").symlink_to(
+                elsewhere, target_is_directory=True)
+        except OSError:
+            self.skipTest("symlinks unavailable")
+        self.assertEqual(
+            [path.name for path in
+             archives.find_package_archives([self.packages])],
+            ["a.zip"])
+
+    def test_two_links_to_one_folder_both_list(self):
+        # Cycle-only guard: alias and real are separate virtual
+        # paths, so both list, and the first root's real/foo.zip
+        # shadows the second root's copy of that relative path.
+        _make_archive(self.packages / "real" / "foo.zip",
+                      [("x.png", b"x")])
+        other = self.base / "other-packages"
+        _make_archive(other / "real" / "foo.zip",
+                      [("y.png", b"x")])
+        try:
+            (self.packages / "alias").symlink_to(
+                self.packages / "real", target_is_directory=True)
+        except OSError:
+            self.skipTest("symlinks unavailable")
+        found = archives.find_package_archives(
+            [self.packages, other])
+        self.assertEqual(
+            set(found),
+            {self.packages / "alias" / "foo.zip",
+             self.packages / "real" / "foo.zip"})
+
     def test_an_unreadable_directory_is_skipped(self):
         _make_archive(self.packages / "a.zip", [("x.png", b"x")])
         locked = self.packages / "locked"
@@ -124,6 +158,19 @@ class OverlayTests(ArchiveTestCase):
         _make_archive(low / "theme" / "foo.zip", [("low.png", b"x")])
         names = self.listing(packages_dirs=[high, low])
         self.assertEqual(set(names), {"high.png"})
+
+    def test_a_directory_named_zip_hides_a_lower_archive(self):
+        # The engine's IsAFile stops at the first mount with the
+        # path: a higher root's foo.zip/ directory means the
+        # lower root's foo.zip file never mounts, while an
+        # archive nested in that directory still does.
+        high = self.base / "high"
+        low = self.base / "low"
+        _make_archive(high / "foo.zip" / "inner.zip",
+                      [("inner.png", b"x")])
+        _make_archive(low / "foo.zip", [("low.png", b"x")])
+        names = self.listing(packages_dirs=[high, low])
+        self.assertEqual(set(names), {"inner.png"})
 
     def test_differently_named_archives_both_list(self):
         high = self.base / "high"

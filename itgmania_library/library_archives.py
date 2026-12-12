@@ -233,27 +233,33 @@ def read_archive_index(archive):
 
 
 def _walk_packages_dir(root):
-    """(relative parts, path) for archives under one Packages dir.
+    """(archives, directories) under one Packages dir.
 
-    Recursive; a directory named ``something.zip`` is walked into,
-    not collected (the engine's IsAFile check). Links are followed
-    — the root itself always — with a visited set of resolved
-    directory paths guarding cycles. Unreadable directories are
-    skipped. Entries are visited in case-insensitive name order
-    so discovery is deterministic.
+    ``archives`` is (relative parts, path) per archive file;
+    ``directories`` is the relative parts of every directory
+    below the root, which the overlay needs for its path-type
+    decision. Recursive; a directory named ``something.zip`` is
+    walked into, not collected (the engine's IsAFile check).
+    Links are followed — the root itself always — with a
+    cycle-only guard: a directory is skipped only when its
+    resolved path is already on the current descent chain, so
+    two links to one folder both list under their own names, as
+    they do in the game's merged listing. Unreadable
+    directories are skipped. Entries are visited in
+    case-insensitive name order so discovery is deterministic.
     """
     found = []
-    visited = set()
-    stack = [(Path(root), ())]
+    directories = []
+    stack = [(Path(root), (), ())]
     while stack:
-        directory, parts = stack.pop()
+        directory, parts, ancestors = stack.pop()
         try:
             resolved = directory.resolve()
         except OSError:
             continue
-        if resolved in visited:
+        if resolved in ancestors:
             continue
-        visited.add(resolved)
+        ancestors = ancestors + (resolved,)
         try:
             with os.scandir(directory) as scan:
                 entries = sorted(
@@ -264,8 +270,10 @@ def _walk_packages_dir(root):
         for entry in entries:
             try:
                 if entry.is_dir(follow_symlinks=True):
-                    subdirs.append((Path(entry.path),
-                                    parts + (entry.name,)))
+                    child = parts + (entry.name,)
+                    directories.append(child)
+                    subdirs.append((Path(entry.path), child,
+                                    ancestors))
                 elif entry.is_file(follow_symlinks=True) and \
                         entry.name.lower().endswith(_ARCHIVE_SUFFIXES):
                     found.append((parts + (entry.name,),
@@ -275,7 +283,7 @@ def _walk_packages_dir(root):
         # Push reversed so the stack pops subdirectories in the
         # sorted order they were found.
         stack.extend(reversed(subdirs))
-    return found
+    return found, directories
 
 
 class _VirtualNode:
@@ -315,16 +323,30 @@ def find_package_archives(packages_dirs):
     highest-priority Packages directory — ``packages_dirs`` is
     already in mount-priority order — while differently-named
     archives in the same virtual folder from different roots all
-    mount. The survivors are ordered over the merged virtual
-    tree in engine mount order reversed (last mounted wins
-    opens, so it comes first); a per-root walk concatenated in
-    root order is a different sequence and not this order.
+    mount. The overlay is a path-type decision, not only a
+    same-file one: the engine lists the merged ``*.zip`` names
+    and applies IsAFile, whose GetFileType stops at the first
+    mount that has the path, so a directory named ``foo.zip``
+    in a higher-priority root hides an archive file ``foo.zip``
+    in a lower one (archives nested inside that directory, and
+    in a lower root's same-named directory, still mount). The
+    survivors are ordered over the merged virtual tree in
+    engine mount order reversed (last mounted wins opens, so it
+    comes first); a per-root walk concatenated in root order is
+    a different sequence and not this order.
     """
     surviving = {}
+    directory_keys = set()
     for root in packages_dirs:
-        for parts, path in _walk_packages_dir(root):
+        archives, directories = _walk_packages_dir(root)
+        for parts, path in archives:
             key = tuple(part.lower() for part in parts)
+            if key in directory_keys:
+                continue
             surviving.setdefault(key, (parts, path))
+        directory_keys.update(
+            tuple(part.lower() for part in parts)
+            for parts in directories)
     tree = _VirtualNode()
     for parts, path in surviving.values():
         node = tree
