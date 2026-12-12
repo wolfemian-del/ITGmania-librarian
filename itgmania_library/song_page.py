@@ -216,13 +216,16 @@ class SongPage:
                                       font=theme.FONT_BODY, anchor="w")
         self._artist_label.pack(fill="x", padx=pad)
         # Playlist membership (Proposal 0034), under the artist ·
-        # pack line. The label is always packed; a song in no
-        # playlist leaves it empty, so the layout shift is only
-        # the label's own line.
+        # pack line. _fill packs it only when the song belongs to
+        # a playlist: an always-packed empty label would reserve
+        # its line on every page, enough to push the chart list
+        # into scrolling on a short window.
         self._playlists_label = tk.Label(
             window, bg=theme.BG_WINDOW, fg=theme.TEXT_MUTED,
-            font=theme.FONT_BODY, anchor="w")
-        self._playlists_label.pack(fill="x", padx=pad)
+            font=theme.FONT_BODY, anchor="w", justify="left",
+            wraplength=scale_pixels(
+                parse_window_size(theme.SONG_PAGE_GEOMETRY)[0]
+                - 2 * _PAGE_PADX, self.dpi_scale))
         images_row = tk.Frame(window, bg=theme.BG_WINDOW)
         images_row.pack(fill="x", padx=pad, pady=(scale_pixels(10, self.dpi_scale), 0))
         self._image_labels = {}
@@ -303,6 +306,12 @@ class SongPage:
         playlists = song.get("playlists") or []
         self._playlists_label.configure(
             text=f"Playlists: {', '.join(playlists)}" if playlists else "")
+        if playlists:
+            self._playlists_label.pack(
+                fill="x", padx=self._artist_label.pack_info()["padx"],
+                after=self._artist_label)
+        else:
+            self._playlists_label.pack_forget()
         self._images = {}
         banner = self._load_image(
             media.banner, scale_pixels(_BANNER_MAX_WIDTH, self.dpi_scale))

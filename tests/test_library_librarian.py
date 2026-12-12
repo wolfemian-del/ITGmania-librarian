@@ -5973,9 +5973,12 @@ class LiveSongPageDirectTests(unittest.TestCase):
         self.assertEqual(page._music_label["text"], "No music file")
 
     def test_playlists_line_names_membership_and_empties_without_it(self):
-        # Proposal 0034: one label under the artist · pack line;
-        # a song in no playlist (or a dict without the key) leaves
-        # it empty rather than showing a stale membership.
+        # Proposal 0034: one label under the artist · pack line.
+        # A song in no playlist (or a dict without the key) shows
+        # no line at all — the label is unpacked, not merely
+        # emptied, so it reserves no height on the page (an
+        # always-packed empty label pushed the chart list into
+        # scrolling on short windows; windows-ui CI caught it).
         root = self.make_root()
         page = self._page(root)
         song = self._song()
@@ -5984,18 +5987,31 @@ class LiveSongPageDirectTests(unittest.TestCase):
         root.update()
         self.assertEqual(page._playlists_label["text"],
                          "Playlists: Stamina, Warmup")
+        self.assertTrue(page._playlists_label.winfo_ismapped())
         self.assertGreater(page._playlists_label.winfo_rooty(),
                            page._artist_label.winfo_rooty())
+        self.assertGreater(int(page._playlists_label["wraplength"]), 0)
 
         page.show(self._song("Two"), self._media())
         root.update()
         self.assertEqual(page._playlists_label["text"], "")
+        self.assertFalse(page._playlists_label.winfo_ismapped())
 
         song = self._song("Three")
         song["playlists"] = []
         page.show(song, self._media())
         root.update()
         self.assertEqual(page._playlists_label["text"], "")
+        self.assertFalse(page._playlists_label.winfo_ismapped())
+
+        # Membership returning (Previous/Next) packs it again.
+        song = self._song("Four")
+        song["playlists"] = ["Warmup"]
+        page.show(song, self._media())
+        root.update()
+        self.assertEqual(page._playlists_label["text"],
+                         "Playlists: Warmup")
+        self.assertTrue(page._playlists_label.winfo_ismapped())
 
     def test_chart_grid_shows_type_difficulty_meter_bpm_and_grades(self):
         # Issue #259: the grid's columns, with the profile and machine
