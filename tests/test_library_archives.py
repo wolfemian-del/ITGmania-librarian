@@ -201,6 +201,46 @@ class OverlayTests(ArchiveTestCase):
         names = self.listing(packages_dirs=[high, low])
         self.assertEqual(set(names), {"low.png"})
 
+    def test_a_shadowed_file_does_not_block_a_lower_directory(self):
+        # Three roots, one path: the highest root's foo.zip/
+        # directory wins the type, so the middle root's foo.zip
+        # file is shadowed and must not block descent into the
+        # lowest root's foo.zip/ directory.
+        high = self.base / "high"
+        middle = self.base / "middle"
+        low = self.base / "low"
+        _make_archive(high / "foo.zip" / "top.zip",
+                      [("top.png", b"x")])
+        _make_archive(middle / "foo.zip", [("middle.png", b"x")])
+        _make_archive(low / "foo.zip" / "inner.zip",
+                      [("inner.png", b"x")])
+        names = self.listing(packages_dirs=[high, middle, low])
+        self.assertEqual(set(names), {"top.png", "inner.png"})
+        self.assertEqual(
+            set(archives.find_package_archives(
+                [high, middle, low])),
+            {high / "foo.zip" / "top.zip",
+             low / "foo.zip" / "inner.zip"})
+
+    def test_a_shadowed_directory_does_not_resurrect(self):
+        # The mirror: the highest root's foo.zip file wins the
+        # type, so the middle root's foo.zip/ directory is
+        # shadowed and the lowest root's foo.zip/ directory
+        # stays hidden behind the file.
+        high = self.base / "high"
+        middle = self.base / "middle"
+        low = self.base / "low"
+        _make_archive(high / "foo.zip", [("high.png", b"x")])
+        _make_archive(middle / "foo.zip" / "inner.zip",
+                      [("middle.png", b"x")])
+        _make_archive(low / "foo.zip" / "inner.zip",
+                      [("low.png", b"x")])
+        names = self.listing(packages_dirs=[high, middle, low])
+        self.assertEqual(set(names), {"high.png"})
+        self.assertEqual(
+            archives.find_package_archives([high, middle, low]),
+            (high / "foo.zip",))
+
     def test_differently_named_archives_both_list(self):
         high = self.base / "high"
         low = self.base / "low"

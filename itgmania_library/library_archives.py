@@ -339,33 +339,38 @@ def find_package_archives(packages_dirs):
     so a file in a higher-priority root — an archive or any
     plain file — stops the descent into a lower root's
     same-named directory, and archives under it never mount.
-    The survivors are ordered over the merged virtual tree in
-    engine mount order reversed (last mounted wins opens, so it
+    Only the first root that has a path supplies its type: a
+    shadowed file or directory in a middle root neither hides
+    nor resurrects anything in a lower one. The survivors are
+    ordered over the merged virtual tree in engine mount order
+    reversed (last mounted wins opens, so it
     comes first); a per-root walk concatenated in root order is
     a different sequence and not this order.
     """
     surviving = {}
-    directory_keys = set()
-    file_keys = set()
+    # Relative path -> "file" or "directory", recorded only
+    # from the first (highest-priority) root that has the
+    # path, mirroring GetFileType stopping at the first mount.
+    path_types = {}
     for root in packages_dirs:
         archives, directories, files = _walk_packages_dir(root)
         for parts, path in archives:
             key = tuple(part.lower() for part in parts)
-            if key in directory_keys:
+            if path_types.get(key) == "directory":
                 continue
             # A higher root's file at an ancestor path means
             # the merged tree has a file where this root has
             # the directory holding the archive: no descent.
-            if any(key[:depth] in file_keys
+            if any(path_types.get(key[:depth]) == "file"
                    for depth in range(1, len(key))):
                 continue
             surviving.setdefault(key, (parts, path))
-        directory_keys.update(
-            tuple(part.lower() for part in parts)
-            for parts in directories)
-        file_keys.update(
-            tuple(part.lower() for part in parts)
-            for parts in files)
+        for parts in directories:
+            key = tuple(part.lower() for part in parts)
+            path_types.setdefault(key, "directory")
+        for parts in files:
+            key = tuple(part.lower() for part in parts)
+            path_types.setdefault(key, "file")
     tree = _VirtualNode()
     for parts, path in surviving.values():
         node = tree
