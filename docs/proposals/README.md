@@ -44,3 +44,4 @@ line in each file's header is the record; this index summarizes it.
 | [0031](0031-distribution-panel-boundary.md) | Distribution panel boundary: filter reads as getter callbacks | Accepted 2026-12-09 | — |
 | [0032](0032-multi-select-dropdowns.md) | Multi-select library dropdowns: checkbox popups over pick sets | Accepted 2026-12-10 | PR #375 |
 | [0033](0033-packages-archive-listings.md) | Packages archive listings in the explicit-banner step | Accepted 2026-12-11 | PR #383 |
+| [0034](0034-playlist-reading.md) | Playlist reading: a playlist filter dropdown and song-page membership | Accepted 2026-12-12 | PR #385 |
