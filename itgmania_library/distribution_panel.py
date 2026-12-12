@@ -2,10 +2,11 @@
 
 The component owns the panel end to end — its widgets, the chart, the
 click and Clear handlers, and the visibility funnel. Everything it
-needs from the main window arrives through its constructor: three
-getter callbacks for the filter values it reads (proposal 0031), its
-own show/metric variables (the app creates them from saved settings
-and keeps saving them), a way to pull rows when the chart's own metric is
+needs from the main window arrives through its constructor: four
+getter callbacks for the filter values it reads (proposals 0031
+and 0034), its own show/metric variables (the app creates them
+from saved settings and keeps saving them), a way to pull rows
+when the chart's own metric is
 the active filter, a callback that applies a chart filter change as
 one batched update, and the app's settings save. The pure chart
 arithmetic lives in library_distribution.py; this module is the Tk side.
@@ -77,14 +78,16 @@ class DistributionPanel:
     get_difficulty:           returns the difficulty pick set (a frozenset
                               of difficulty names, empty unfiltered)
     get_favorites_only:       returns whether Favorites only is on
+    get_playlist_picks:       returns the playlist pick set (a frozenset
+                              of playlist names, empty unfiltered)
     show_distribution_panel:  the View menu's show/hide variable (shared with the app)
     distribution_metric:      the Meter/Difficulty/BPM selector variable (shared with the app)
     filter_rows:              the app's row filter; called with ignore_metric=<metric>
                               when the chart's own metric is the active filter
-    apply_chart_filter:       applies a (difficulty, query, favorites)
-                              change as one batched update; difficulty
-                              is a pick set, and a value of None is
-                              not written
+    apply_chart_filter:       applies a (difficulty, query, favorites,
+                              playlists) change as one batched update;
+                              difficulty and playlists are pick sets,
+                              and a value of None is not written
     save_settings:            the app's settings save (visibility and metric persist)
     """
 
@@ -93,13 +96,14 @@ class DistributionPanel:
     _dpi_scale = 1.0
 
     def __init__(self, button_factory, get_search_text, get_difficulty,
-                 get_favorites_only,
+                 get_favorites_only, get_playlist_picks,
                  show_distribution_panel, distribution_metric, filter_rows,
                  apply_chart_filter, save_settings, dpi_scale=1.0):
         self._button = button_factory
         self._get_search_text = get_search_text
         self._get_difficulty = get_difficulty
         self._get_favorites_only = get_favorites_only
+        self._get_playlist_picks = get_playlist_picks
         self.show_distribution_panel = show_distribution_panel
         self.distribution_metric = distribution_metric
         self._filter_rows = filter_rows
@@ -252,20 +256,34 @@ class DistributionPanel:
         """
         return checked_picks(self._get_difficulty(), "difficulty")
 
+    def _playlist_picks(self):
+        """The playlist pick set, read through this one place.
+
+        Checked like the difficulty picks: a leftover string
+        getter raises TypeError here instead of naming one
+        playlist per letter in the banner (Proposal 0034).
+        """
+        return checked_picks(self._get_playlist_picks(), "playlist")
+
     def clear_chart_filter(self):
         """Remove every filter the banner names.
 
-        The chart filters (difficulty, meter and BPM) and Favorites
-        only (Proposal 0030): the banner names all of them, so Clear
-        clears all of them, as one batched update.
+        The chart filters (difficulty, meter and BPM), Favorites
+        only (Proposal 0030) and the playlist picks (Proposal
+        0034): the banner names all of them, so Clear clears all
+        of them, as one batched update. A banner naming only
+        playlists still clears — the early return knows about
+        them too.
         """
         decision = chart_clear_decision(self._difficulty_picks(), self._get_search_text())
         favorites = False if self._get_favorites_only() else None
-        if decision is None and favorites is None:
+        playlists = frozenset() if self._playlist_picks() else None
+        if decision is None and favorites is None and playlists is None:
             return
         new_difficulty, new_query = decision if decision else (None, None)
         self._apply_chart_filter(difficulty=new_difficulty,
-                                 query=new_query, favorites=favorites)
+                                 query=new_query, favorites=favorites,
+                                 playlists=playlists)
 
     def _on_chart_click(self, event):
         # xdata and ydata are None when the click is outside the plot area (for example on a row label).
@@ -302,10 +320,17 @@ class DistributionPanel:
 
         # Update active filter banner (every filter narrowing the
         # chart that the banner names: the chart filters, not just
-        # this chart's, and Favorites only — Proposal 0030).
+        # this chart's, Favorites only — Proposal 0030 — and the
+        # playlist picks, Proposal 0034, in name order, which is
+        # the dropdown's choice order).
         active_filters = get_active_chart_filters(self._difficulty_picks(), self._get_search_text())
         if self._get_favorites_only():
             active_filters = [*active_filters, ("Favorites", "only")]
+        playlist_picks = self._playlist_picks()
+        if playlist_picks:
+            active_filters = [
+                *active_filters,
+                ("Playlist", tuple(sorted(playlist_picks)))]
         if active_filters:
             # The Difficulty value is structured (a tuple of picks);
             # the banner text is built here, where it is printed.

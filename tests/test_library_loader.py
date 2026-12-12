@@ -3861,6 +3861,72 @@ class SiblingReadTests(_SwitchFixture, unittest.TestCase):
         self.assertEqual(instance.favorite_songs, {"Pack/Song"})
         self.assertEqual(instance.playlist_names, ["Cool down"])
 
+    def test_playlist_contents_are_read_as_ordered_records(self):
+        # Proposal 0034: names derive from the records mapping, an
+        # empty file is an empty tuple, and an unreadable file is
+        # None — flagged, not empty — while its name still lists.
+        playlists = self.profile_a / "Playlists"
+        (playlists / "Warmup.txt").write_text(
+            "---Start\nPack/Song\nPack/*\nPack/Song\n",
+            encoding="utf-8")
+        (playlists / "Empty.txt").write_text("", encoding="utf-8")
+        (playlists / "Broken.txt").write_bytes(
+            "Pack/Song\n".encode("utf-16"))
+        (playlists / "Notes.md").write_text(
+            "Pack/Song\n", encoding="utf-8")
+        (playlists / "Shouty.TXT").write_text(
+            "Pack/Other\n", encoding="utf-8")
+        rows = self._rows_for(self.stats_a)
+        instance = self._make_loader(rows)
+        instance._read_profile_siblings(str(self.stats_a))
+        self.assertEqual(instance.playlist_names,
+                         ["Broken", "Empty", "Shouty", "Stamina",
+                          "Warmup"])
+        self.assertEqual(
+            [(record.kind, record.raw, record.derived)
+             for record in instance.playlists["Warmup"]],
+            [("section", "---Start", "Start"),
+             ("song", "Pack/Song", "pack/song"),
+             ("wildcard", "Pack/*", "Pack"),
+             ("song", "Pack/Song", "pack/song")])
+        self.assertEqual(instance.playlists["Empty"], ())
+        self.assertIsNone(instance.playlists["Broken"])
+        self.assertEqual(
+            [record.derived for record in instance.playlists["Shouty"]],
+            ["pack/other"])
+        self.assertNotIn("Notes", instance.playlists)
+
+    def test_missing_playlists_folder_reads_as_no_playlists(self):
+        shutil.rmtree(self.profile_a / "Playlists")
+        rows = self._rows_for(self.stats_a)
+        instance = self._make_loader(rows)
+        instance._read_profile_siblings(str(self.stats_a))
+        self.assertEqual(instance.playlists, {})
+        self.assertEqual(instance.playlist_names, [])
+
+    def test_switching_profiles_replaces_the_records_wholesale(self):
+        rows = self._rows_for(self.stats_a)
+        instance = self._make_loader(rows)
+        instance._read_profile_siblings(str(self.stats_a))
+        self.assertEqual(sorted(instance.playlists),
+                         ["Stamina", "Warmup"])
+        instance._read_profile_siblings(str(self.stats_b))
+        self.assertEqual(sorted(instance.playlists), ["Cool down"])
+        self.assertEqual(instance.playlist_names, ["Cool down"])
+        # A hand edit is picked up on the next sibling re-read
+        # (Sync/load/switch all run it).
+        (self.profile_b / "Playlists" / "Cool down.txt").write_text(
+            "Pack/Other\n", encoding="utf-8")
+        (self.profile_b / "Playlists" / "New.txt").write_text(
+            "Pack/Song\n", encoding="utf-8")
+        instance._read_profile_siblings(str(self.stats_b))
+        self.assertEqual(instance.playlist_names,
+                         ["Cool down", "New"])
+        self.assertEqual(
+            [record.derived
+             for record in instance.playlists["Cool down"]],
+            ["pack/other"])
+
     def test_read_runs_on_restore_load_and_sync_and_is_available_before_the_callback(self):
         rows = self._rows_for(self.stats_a)
         # Restore: the snapshot is read at startup, and the set — and

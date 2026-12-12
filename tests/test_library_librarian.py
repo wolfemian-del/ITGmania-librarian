@@ -27,6 +27,7 @@ from itgmania_library import library_stores as stores
 from itgmania_library import library_table
 from itgmania_library import library_librarian as app
 from itgmania_library import theme
+from itgmania_library.library_sources import parse_playlist_text
 from tests.window_fakes import main_window_fake, no_work_area, settle_opening
 
 
@@ -77,7 +78,8 @@ class CourseGeometryAppTests(unittest.TestCase):
         instance._filter = Mock(
             pack_picks=Mock(return_value=frozenset()),
             type_picks=Mock(return_value=frozenset()),
-            difficulty_picks=Mock(return_value=frozenset()))
+            difficulty_picks=Mock(return_value=frozenset()),
+            playlist_picks=Mock(return_value=frozenset()))
         instance.course_geometry = course_geometry
         instance.advanced_search_geometry = None
         instance.song_page_geometry = None
@@ -240,7 +242,8 @@ class AdvancedSearchGeometryAppTests(unittest.TestCase):
         instance._filter = Mock(
             pack_picks=Mock(return_value=frozenset()),
             type_picks=Mock(return_value=frozenset()),
-            difficulty_picks=Mock(return_value=frozenset()))
+            difficulty_picks=Mock(return_value=frozenset()),
+            playlist_picks=Mock(return_value=frozenset()))
         instance.course_geometry = None
         instance.advanced_search_geometry = advanced_search_geometry
         instance.song_page_geometry = song_page_geometry
@@ -437,7 +440,8 @@ class LibrarySnapshotTests(unittest.TestCase):
         instance._filter = Mock(
             pack_picks=Mock(return_value=frozenset()),
             type_picks=Mock(return_value=frozenset()),
-            difficulty_picks=Mock(return_value=frozenset()))
+            difficulty_picks=Mock(return_value=frozenset()),
+            playlist_picks=Mock(return_value=frozenset()))
         instance.status = Mock()
         instance.refresh_table = Mock()
         instance._loaded = Mock()
@@ -484,13 +488,14 @@ class LibrarySnapshotTests(unittest.TestCase):
         instance.pack_filter = Mock()
         instance.type_filter = Mock()
         instance.diff_filter = Mock()
+        instance.playlist_filter = Mock()
         instance.root = Mock()
         instance._filter = app.LibraryFilter(
             instance.search_var, instance.scored_var,
             instance.favorites_var,
             frozenset(), frozenset(), frozenset({"Challenge"}),
             instance.search_entry, instance.root)
-        instance._filter_choices = ([], [], [])
+        instance._filter_choices = ([], [], [], [])
         instance._filter.subscribe(instance._sync_filter_controls)
         instance._filter.subscribe(instance.refresh_table)
         # The panel component, wired to the app the way _build wires it; the Clear
@@ -498,6 +503,7 @@ class LibrarySnapshotTests(unittest.TestCase):
         panel = object.__new__(dp.DistributionPanel)
         panel._get_difficulty = instance._filter.difficulty_picks
         panel._get_favorites_only = instance.favorites_var.get
+        panel._get_playlist_picks = instance._filter.playlist_picks
         panel._get_search_text = instance.search_var.get
         panel._apply_chart_filter = instance._filter.apply_chart_filter
         instance.distribution_panel = panel
@@ -593,7 +599,9 @@ class FilterPersistenceTests(unittest.TestCase):
     chart-clicked Difficulty by the next save."""
 
     @staticmethod
-    def make_loaded_instance(pack="All packs", type_="All types", difficulty="All difficulties"):
+    def make_loaded_instance(pack="All packs", type_="All types",
+                             difficulty="All difficulties",
+                             playlist="All playlists"):
         instance = object.__new__(app.LibraryApp)
         instance.load_button = Mock()
         instance.progress = Mock()
@@ -602,6 +610,7 @@ class FilterPersistenceTests(unittest.TestCase):
         instance.pack_filter = Mock()
         instance.type_filter = Mock()
         instance.diff_filter = Mock()
+        instance.playlist_filter = Mock()
         instance.search_entry = Mock()
         instance.root = Mock()
         instance.search_var = _ValueVar("")
@@ -615,8 +624,10 @@ class FilterPersistenceTests(unittest.TestCase):
             app.read_saved_picks(pack, "All packs"),
             app.read_saved_picks(type_, "All types"),
             app.read_saved_picks(difficulty, "All difficulties"),
-            instance.search_entry, instance.root)
-        instance._filter_choices = ([], [], [])
+            instance.search_entry, instance.root,
+            playlist_picks=app.read_saved_picks(
+                playlist, "All playlists"))
+        instance._filter_choices = ([], [], [], [])
         instance._filter.subscribe(instance._sync_filter_controls)
         instance._filter.subscribe(instance.refresh_table)
         instance.course_builder = None
@@ -647,7 +658,9 @@ class FilterPersistenceTests(unittest.TestCase):
     def test_save_settings_writes_the_filter_keys_and_never_search_text(self):
         with tempfile.TemporaryDirectory() as directory:
             settings_path = Path(directory) / "settings.json"
-            instance = self.make_loaded_instance(pack="Pack2", type_="dance-double", difficulty="Hard")
+            instance = self.make_loaded_instance(
+                pack="Pack2", type_="dance-double", difficulty="Hard",
+                playlist=["Warmup", "Stamina"])
             self.add_save_machinery(instance, settings_path)
 
             instance._save_settings()
@@ -656,8 +669,30 @@ class FilterPersistenceTests(unittest.TestCase):
         self.assertEqual(saved["filter_pack"], ["Pack2"])
         self.assertEqual(saved["filter_type"], ["dance-double"])
         self.assertEqual(saved["filter_difficulty"], ["Hard"])
+        # Playlist picks persist as one sorted list (Proposal 0034).
+        self.assertEqual(saved["filter_playlist"],
+                         ["Stamina", "Warmup"])
         self.assertFalse(any("search" in key for key in saved))
         self.assertNotIn("distinctive-search-text", saved.values())
+
+    def test_a_playlist_tick_replaces_the_set_and_saves_at_once(self):
+        # Proposal 0034: the fourth dropdown's tick rides the same
+        # _on_filter_pick_changed path as the other three.
+        with tempfile.TemporaryDirectory() as directory:
+            settings_path = Path(directory) / "settings.json"
+            instance = self.make_loaded_instance()
+            self.add_save_machinery(instance, settings_path)
+
+            instance._on_filter_pick_changed(
+                "playlist", frozenset({"Warmup", "Stamina"}))
+
+            self.assertEqual(instance._filter.playlist_picks(),
+                             frozenset({"Warmup", "Stamina"}))
+            saved = json.loads(settings_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["filter_playlist"],
+                             ["Stamina", "Warmup"])
+            instance.playlist_filter.set_selected.assert_called_with(
+                frozenset({"Warmup", "Stamina"}))
 
     def test_a_chart_clicked_difficulty_is_captured_by_the_next_save(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -689,6 +724,165 @@ class FilterPersistenceTests(unittest.TestCase):
 
 
 
+
+
+class PlaylistDeliveryTests(unittest.TestCase):
+    """The playlist delivery step on both paths (Proposal 0034 §4/§6):
+    records, choices and pruned picks move with a load and with a
+    Sync/switch, and the Sync/switch step is silent so the
+    preserving refresh keeps the selection."""
+
+    ROWS = [
+        {"Pack": "P", "Type": "dance-single", "Difficulty": "Hard",
+         "Title": "One", "Course path": "P/One", "Grade": ""},
+        {"Pack": "Q", "Type": "dance-single", "Difficulty": "Hard",
+         "Title": "Two", "Course path": "Q/Two", "Grade": ""},
+    ]
+
+    def make_instance(self, picks=frozenset(), playlists=None):
+        instance = object.__new__(app.LibraryApp)
+        instance.pack_filter = Mock()
+        instance.type_filter = Mock()
+        instance.diff_filter = Mock()
+        instance.playlist_filter = Mock()
+        instance.search_entry = Mock()
+        instance.root = Mock()
+        instance.search_var = _ValueVar("")
+        instance.scored_var = _ValueVar(False)
+        instance.favorites_var = _ValueVar(False)
+        instance.show_tree_view = _ValueVar(False)
+        instance.refresh_table = Mock()
+        instance._filter = app.LibraryFilter(
+            instance.search_var, instance.scored_var,
+            instance.favorites_var,
+            frozenset(), frozenset(), frozenset(),
+            instance.search_entry, instance.root,
+            playlist_picks=picks)
+        instance._filter_choices = ([], [], [], [])
+        instance._filter.subscribe(instance._sync_filter_controls)
+        instance._filter.subscribe(instance.refresh_table)
+        instance._loader = Mock(playlists=playlists or {})
+        instance._table = Mock()
+        instance._tree = Mock()
+        instance.song_page = Mock()
+        instance.course_builder = None
+        instance._profile_combo = None
+        instance._refresh_pack_data = Mock()
+        instance._save_settings = Mock()
+        return instance
+
+    def test_a_load_delivers_records_choices_and_prunes_picks(self):
+        instance = self.make_instance(
+            picks=frozenset({"Warmup", "Ghost"}),
+            playlists={
+                "Warmup": parse_playlist_text("P/*\n"),
+                "Stamina": parse_playlist_text("P/One\n")})
+
+        instance._on_library_changed(
+            list(self.ROWS), preserve_selection=False)
+
+        # Records and choices landed; the ghost pick pruned inside
+        # the load's batch, the surviving pick filters the rows.
+        self.assertEqual(instance._filter.playlist_names(),
+                         ["Stamina", "Warmup"])
+        self.assertEqual(instance._filter_choices[3],
+                         ["Stamina", "Warmup"])
+        self.assertEqual(instance._filter.playlist_picks(),
+                         frozenset({"Warmup"}))
+        instance.playlist_filter.set_choices.assert_called_with(
+            ["Stamina", "Warmup"])
+        instance.playlist_filter.set_selected.assert_called_with(
+            frozenset({"Warmup"}))
+        self.assertEqual(
+            [row["Title"] for row in instance._filter.filter_rows()],
+            ["One"])
+        # One batched refresh for the whole load, and the prune
+        # alone saves nothing (the pinned persistence contract).
+        instance.refresh_table.assert_called_once_with()
+        instance._save_settings.assert_not_called()
+
+    def test_a_sync_switch_is_silent_and_prunes_to_the_new_profile(self):
+        # The test the silent-update design rests on: a switch to a
+        # profile without the picked playlist prunes it without a
+        # filter notification (batch() here would refresh with
+        # preserve_selection=False and destroy the selection), then
+        # the preserving refresh draws once.
+        instance = self.make_instance(
+            picks=frozenset({"Warmup", "Stamina"}),
+            playlists={"Stamina": parse_playlist_text("Q/*\n")})
+        instance._filter.set_rows(list(self.ROWS))
+        instance._filter.set_playlists({
+            "Warmup": parse_playlist_text("P/*\n"),
+            "Stamina": parse_playlist_text("P/*\n")})
+        instance._filter_choices = (
+            ["P", "Q"], ["dance-single"], ["Hard"],
+            ["Stamina", "Warmup"])
+        instance.refresh_table.reset_mock()
+        instance.playlist_filter.reset_mock()
+
+        instance._on_library_changed(
+            list(self.ROWS), preserve_selection=True,
+            changed_keys=set())
+
+        instance.refresh_table.assert_not_called()
+        instance._table.refresh_table.assert_called_once_with(
+            preserve_selection=True, changed_keys=set())
+        self.assertEqual(instance._filter.playlist_picks(),
+                         frozenset({"Stamina"}))
+        self.assertEqual(instance._filter_choices[3], ["Stamina"])
+        instance.playlist_filter.set_choices.assert_called_with(
+            ["Stamina"])
+        instance.playlist_filter.set_selected.assert_called_with(
+            frozenset({"Stamina"}))
+        # The surviving pick now means the new profile's list.
+        self.assertEqual(
+            [row["Title"] for row in instance._filter.filter_rows()],
+            ["Two"])
+        instance._save_settings.assert_not_called()
+
+    def test_a_same_named_playlist_keeps_its_pick_across_a_switch(self):
+        instance = self.make_instance(
+            picks=frozenset({"Warmup"}),
+            playlists={"Warmup": parse_playlist_text("Q/Two\n")})
+        instance._filter.set_rows(list(self.ROWS))
+        instance._filter.set_playlists(
+            {"Warmup": parse_playlist_text("P/One\n")})
+        instance._filter_choices = (
+            ["P", "Q"], ["dance-single"], ["Hard"], ["Warmup"])
+        instance.refresh_table.reset_mock()
+
+        instance._on_library_changed(
+            list(self.ROWS), preserve_selection=True,
+            changed_keys=set())
+
+        instance.refresh_table.assert_not_called()
+        self.assertEqual(instance._filter.playlist_picks(),
+                         frozenset({"Warmup"}))
+        self.assertEqual(
+            [row["Title"] for row in instance._filter.filter_rows()],
+            ["Two"])
+
+    def test_a_new_playlist_file_appears_in_the_choices_after_a_sync(self):
+        instance = self.make_instance(playlists={
+            "Warmup": parse_playlist_text("P/One\n"),
+            "Cool down": parse_playlist_text("Q/Two\n")})
+        instance._filter.set_rows(list(self.ROWS))
+        instance._filter.set_playlists(
+            {"Warmup": parse_playlist_text("P/One\n")})
+        instance._filter_choices = (
+            ["P", "Q"], ["dance-single"], ["Hard"], ["Warmup"])
+        instance.refresh_table.reset_mock()
+
+        instance._on_library_changed(
+            list(self.ROWS), preserve_selection=True,
+            changed_keys=set())
+
+        self.assertEqual(instance._filter_choices[3],
+                         ["Cool down", "Warmup"])
+        instance.playlist_filter.set_choices.assert_called_with(
+            ["Cool down", "Warmup"])
+        self.assertEqual(instance._filter.playlist_picks(),
+                         frozenset())
 
 
 class LayoutSeedTests(unittest.TestCase):
@@ -1254,6 +1448,71 @@ class LiveFilterPersistenceTests(unittest.TestCase):
         self.assertEqual(application.diff_filter.label_text(), "Challenge")
         self.assertEqual(len(application._table.tree.get_children()), 1)
 
+    def test_saved_playlist_pick_is_seeded_restored_and_applied(self):
+        # Proposal 0034: the saved pick shows before any load, the
+        # load delivers the profile's playlist choices and keeps
+        # the pick, and the table narrows to the playlist's songs.
+        # The dropdown sits in the second filter row (Q5), below
+        # the first row's controls.
+        settings_path = self.prepare_library(
+            {"filter_playlist": ["Warmup"]},
+            [("One", "P2", "dance-single", "Hard"),
+             ("Two", "P1", "dance-single", "Hard")],
+        )
+        playlists_dir = settings_path.parent / "Playlists"
+        playlists_dir.mkdir()
+        (playlists_dir / "Warmup.txt").write_text(
+            "P2/One\n", encoding="utf-8")
+        (playlists_dir / "Stamina.txt").write_text(
+            "P1/*\n", encoding="utf-8")
+        root = self.make_root()
+        application = self.construct(root, settings_path)
+        self.assertEqual(application.playlist_filter.label_text(),
+                         "Warmup")
+        root.update()
+        self.assertIsNot(
+            application.playlist_filter.button.master,
+            application.pack_filter.button.master)
+        self.assertGreater(
+            application.playlist_filter.button.winfo_rooty(),
+            application.pack_filter.button.winfo_rooty())
+
+        self.pump_until(root, lambda: len(application._loader.rows) == 2)
+        self.pump_until(
+            root,
+            lambda: len(application._table.tree.get_children()) >= 1)
+        for _ in range(10):
+            root.update()
+        self.assertEqual(application.playlist_filter.label_text(),
+                         "Warmup")
+        self.assertEqual(application._filter.playlist_picks(),
+                         frozenset({"Warmup"}))
+        self.assertEqual(application._filter_choices[3],
+                         ["Stamina", "Warmup"])
+        self.assertEqual(len(application._table.tree.get_children()), 1)
+
+        # Unticking the pick from the keyboard saves at once, like
+        # the other dropdowns.
+        control = application.playlist_filter
+        control.button.focus_force()
+        root.update()
+        control.button.event_generate("<Key-space>", when="now")
+        time.sleep(0.15)
+        for _ in range(5):
+            root.update()
+        self.assertTrue(control.is_open())
+        warmup_check = control._popup_checks[2]
+        self.assertEqual(warmup_check["text"], "Warmup")
+        warmup_check.event_generate("<KeyPress-space>", when="now")
+        for _ in range(5):
+            root.update()
+        self.assertEqual(application._filter.playlist_picks(),
+                         frozenset())
+        self.assertEqual(control.label_text(), "All playlists")
+        saved = json.loads(settings_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved.get("filter_playlist"), [])
+        control.close()
+
     def test_multi_pick_settings_round_trip_in_deterministic_order(self):
         # Hand-edited multi-pick lists seed both picks; the next save
         # rewrites them in the deterministic settings order.
@@ -1400,8 +1659,14 @@ class LiveFilterWiringTests(unittest.TestCase):
                 self.assertEqual(application.pack_filter.label_text(),
                                  "All packs")
                 self.assertEqual(
+                    application.playlist_filter.label_text(),
+                    "All playlists")
+                self.assertEqual(
                     application.distribution_panel._get_difficulty,
                     application._filter.difficulty_picks)
+                self.assertEqual(
+                    application.distribution_panel._get_playlist_picks,
+                    application._filter.playlist_picks)
                 self.assertIs(application._filter.scored_var,
                               application.scored_var)
                 self.assertIs(application._filter.favorites_var,
@@ -2884,6 +3149,7 @@ class CourseReloadNotificationTests(unittest.TestCase):
         instance.pack_filter = Mock()
         instance.type_filter = Mock()
         instance.diff_filter = Mock()
+        instance.playlist_filter = Mock()
         instance.status = Mock()
         instance.course_builder = course_builder
         instance.song_page = Mock()
@@ -3305,7 +3571,8 @@ class PerformanceAndExportTests(unittest.TestCase):
             instance._filter = Mock(
                 pack_picks=Mock(return_value=frozenset()),
                 type_picks=Mock(return_value=frozenset()),
-                difficulty_picks=Mock(return_value=frozenset()))
+                difficulty_picks=Mock(return_value=frozenset()),
+            playlist_picks=Mock(return_value=frozenset()))
             instance.course_geometry = None
             instance.advanced_search_geometry = None
             instance.song_page_geometry = None
@@ -3354,7 +3621,8 @@ class PerformanceAndExportTests(unittest.TestCase):
             instance._filter = Mock(
                 pack_picks=Mock(return_value=frozenset()),
                 type_picks=Mock(return_value=frozenset()),
-                difficulty_picks=Mock(return_value=frozenset()))
+                difficulty_picks=Mock(return_value=frozenset()),
+            playlist_picks=Mock(return_value=frozenset()))
             instance.course_geometry = None
             instance.advanced_search_geometry = None
             instance.song_page_geometry = None
@@ -3389,7 +3657,8 @@ class PerformanceAndExportTests(unittest.TestCase):
             instance._filter = Mock(
                 pack_picks=Mock(return_value=frozenset()),
                 type_picks=Mock(return_value=frozenset()),
-                difficulty_picks=Mock(return_value=frozenset()))
+                difficulty_picks=Mock(return_value=frozenset()),
+            playlist_picks=Mock(return_value=frozenset()))
             instance.course_geometry = None
             instance.advanced_search_geometry = None
             instance.song_page_geometry = None
@@ -4048,7 +4317,8 @@ class MainWindowExitSaveTests(unittest.TestCase):
         instance._filter = Mock(
             pack_picks=Mock(return_value=frozenset()),
             type_picks=Mock(return_value=frozenset()),
-            difficulty_picks=Mock(return_value=frozenset()))
+            difficulty_picks=Mock(return_value=frozenset()),
+            playlist_picks=Mock(return_value=frozenset()))
         instance.course_geometry = None
         instance.advanced_search_geometry = None
         instance.song_page_geometry = None
@@ -4337,6 +4607,7 @@ class OpenSongPageTests(unittest.TestCase):
         instance = object.__new__(app.LibraryApp)
         instance._filter = Mock()
         instance._filter.library_rows.return_value = rows
+        instance._filter.playlist_membership.return_value = []
         instance.cache_var = Mock()
         instance.cache_var.get.return_value = cache_dir
         instance.install_songs_var = Mock()
@@ -4380,6 +4651,28 @@ class OpenSongPageTests(unittest.TestCase):
         # The roots are pinned off, so the record is empty.
         self.assertIsNone(media.music)
         self.assertIsNone(media.folder)
+
+    def test_open_song_page_carries_the_playlist_membership(self):
+        # Proposal 0034: the shell asks the filter which of the
+        # loaded profile's playlists contain the song (by Course
+        # path and pack) and hands the names to the page.
+        opened = {"Title": "One", "Artist": "A", "Pack": "P",
+                  "Course path": "P/One", "Music": "song.ogg",
+                  "SongMusic": "song.ogg",
+                  "Banner": "", "Background": "", "Jacket": "",
+                  "CDTitle": "", "SampleStart": 64.58,
+                  "SampleLength": 15.0, "Time": 93.987999}
+        with tempfile.TemporaryDirectory() as tmp:
+            instance = self._instance(
+                [opened], str(Path(tmp) / "Cache" / "Songs"))
+            instance._filter.playlist_membership.return_value = [
+                "Stamina", "Warmup"]
+            with patch.object(app, "song_roots", return_value=[]):
+                instance._open_song_page(opened)
+        instance._filter.playlist_membership.assert_called_once_with(
+            "P/One", "P")
+        song = instance.song_page.show.call_args.args[0]
+        self.assertEqual(song["playlists"], ["Stamina", "Warmup"])
 
     def test_open_song_page_builds_the_media_from_the_opened_chart(self):
         """The media record still reads its music from the opened chart
@@ -5678,6 +5971,68 @@ class LiveSongPageDirectTests(unittest.TestCase):
         page.show(self._song(), self._media())
         root.update()
         self.assertEqual(page._music_label["text"], "No music file")
+
+    def test_playlists_line_names_membership_and_empties_without_it(self):
+        # Proposal 0034: one label under the artist · pack line.
+        # A song in no playlist (or a dict without the key) shows
+        # no line at all — the label is unpacked, not merely
+        # emptied, so it reserves no height on the page (an
+        # always-packed empty label pushed the chart list into
+        # scrolling on short windows; windows-ui CI caught it).
+        root = self.make_root()
+        page = self._page(root)
+        song = self._song()
+        song["playlists"] = ["Stamina", "Warmup"]
+        page.show(song, self._media())
+        root.update()
+        self.assertEqual(page._playlists_label["text"],
+                         "Playlists: Stamina, Warmup")
+        self.assertTrue(page._playlists_label.winfo_ismapped())
+        self.assertGreater(page._playlists_label.winfo_rooty(),
+                           page._artist_label.winfo_rooty())
+        self.assertGreater(int(page._playlists_label["wraplength"]), 0)
+
+        page.show(self._song("Two"), self._media())
+        root.update()
+        self.assertEqual(page._playlists_label["text"], "")
+        self.assertFalse(page._playlists_label.winfo_ismapped())
+
+        song = self._song("Three")
+        song["playlists"] = []
+        page.show(song, self._media())
+        root.update()
+        self.assertEqual(page._playlists_label["text"], "")
+        self.assertFalse(page._playlists_label.winfo_ismapped())
+
+        # Membership returning (Previous/Next) packs it again.
+        song = self._song("Four")
+        song["playlists"] = ["Warmup"]
+        page.show(song, self._media())
+        root.update()
+        self.assertEqual(page._playlists_label["text"],
+                         "Playlists: Warmup")
+        self.assertTrue(page._playlists_label.winfo_ismapped())
+
+    def test_playlists_line_wraps_at_the_actual_window_width(self):
+        # The wraplength follows the window's content width on
+        # resize: at the 560px minimum a long membership list
+        # wraps within 560 - 2*18 = 524px instead of clipping at
+        # the default window's 724px wrap.
+        root = self.make_root()
+        page = self._page(root)
+        song = self._song()
+        song["playlists"] = [f"Playlist number {n}" for n in range(12)]
+        page.show(song, self._media())
+        root.update()
+        page.window.geometry("560x700")
+        root.update()
+        self.assertEqual(page.window.winfo_width(), 560)
+        self.assertEqual(int(page._playlists_label["wraplength"]), 524)
+        self.assertLessEqual(page._playlists_label.winfo_reqwidth(), 524)
+        # Widening back restores the wider wrap.
+        page.window.geometry("760x700")
+        root.update()
+        self.assertEqual(int(page._playlists_label["wraplength"]), 724)
 
     def test_chart_grid_shows_type_difficulty_meter_bpm_and_grades(self):
         # Issue #259: the grid's columns, with the profile and machine

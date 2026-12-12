@@ -18,6 +18,7 @@ from itgmania_library import library_images as images
 from itgmania_library import library_packs as packs
 from itgmania_library import theme
 from itgmania_library.library_filter import LibraryFilter
+from itgmania_library.library_sources import parse_playlist_text
 from itgmania_library.library_tree import LibraryTree
 
 
@@ -450,6 +451,39 @@ class TreeCountTests(unittest.TestCase):
             label.get(),
             "0 songs shown · 1 total — Can't read the value in "
             "meter:abc")
+
+    def test_refresh_appends_the_playlist_hint(self):
+        # Proposal 0034: tree mode must not lose the playlist
+        # hint — the tree is the footer's writer there.
+        rows = [row("Alpha", "Song A", course_path="Alpha/Song A"),
+                row("Beta", "Song B", course_path="Beta/Song B")]
+        label = _ValueVar("0 charts")
+        tree, _, filt = make_tree(
+            rows, {"Alpha": info("Alpha", series="S"),
+                   "Beta": info("Beta", series="S")},
+            count_label=label)
+        filt.set_playlists({"Warmup": parse_playlist_text(
+            "Alpha/Song A\nGhost/Missing\n")})
+        filt.set_picks(playlist=frozenset({"Warmup"}))
+        tree.refresh_tree()
+        self.assertEqual(
+            label.get(),
+            "1 songs shown · 2 total · "
+            "1 playlist entry not matched")
+
+    def test_refresh_reports_an_unreadable_playlist(self):
+        rows = [row("Alpha", "Song A", course_path="Alpha/Song A")]
+        label = _ValueVar("0 charts")
+        tree, _, filt = make_tree(
+            rows, {"Alpha": info("Alpha", series="S")},
+            count_label=label)
+        filt.set_playlists({"Broken": None})
+        filt.set_picks(playlist=frozenset({"Broken"}))
+        tree.refresh_tree()
+        self.assertEqual(
+            label.get(),
+            "0 songs shown · 1 total · "
+            "1 playlist could not be read")
 
     def test_refresh_with_no_count_label_writes_nothing(self):
         tree, _, _ = make_tree([row("Alpha", "Song A")], {})

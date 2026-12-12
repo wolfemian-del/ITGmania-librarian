@@ -5,6 +5,7 @@ Reading Stats.xml, reading the cache, and joining the two.
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import re
 import sys
@@ -452,6 +453,69 @@ def apply_favorite_flags(rows: list[dict], favorite_songs) -> int:
     return changed
 
 
+@dataclasses.dataclass(frozen=True)
+class PlaylistRecord:
+    """One ordered line of a playlist file (Proposal 0034).
+
+    kind is "section", "song" or "wildcard". raw is the line exactly
+    as written (line ending removed, nothing stripped), so records
+    re-emit the file's lines in order, duplicates included, for
+    theme 4's queue and theme 5's writing. derived is the value
+    beside the raw line, never replacing it: a section's usable
+    name (the remainder after "---", trimmed both sides), a
+    wildcard's exact-case pack name, or a song line's match key
+    (backslashes to slashes, empty path parts dropped, casefolded;
+    surrounding spaces stay, so such a line matches nothing).
+    """
+
+    kind: str
+    raw: str
+    derived: str
+
+
+def parse_playlist_text(text: str) -> tuple[PlaylistRecord, ...]:
+    """Parse playlist file text into ordered records (Proposal 0034).
+
+    Pure: text in, records out, in file order. A raw line beginning
+    with "---" is a section marker ("---Warmup" included); its
+    derived name is the remainder trimmed both sides, so a
+    whitespace-only remainder gives an empty name. A line is a
+    wildcard only when the raw line is exactly "<pack name>/*",
+    recognized before any tidying: the pack name is non-empty and
+    holds no path separator, and it keeps its exact case, so
+    "pack/*" for a pack named "Pack", and near-wildcards such as
+    "Pack\\*", "/Pack/*", "Pack//*", "Pack/*/" and "Pack/* ", are
+    song lines that match nothing, as in the game. Every other
+    non-blank line is a song entry whose derived key normalizes
+    backslashes to slashes, drops empty path parts and casefolds;
+    entry lines are not stripped. Blank and whitespace-only lines
+    carry no record. A leading BOM is dropped and CRLF/CR line
+    endings read as LF; neither is held in the records, so a later
+    re-save could change them (theme 5 decides whether to keep
+    them). Title and folder-only lines parse as song entries whose
+    keys match no Course path; they are unsupported, not special.
+    """
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    records = []
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if not line.strip():
+            continue
+        if line.startswith("---"):
+            records.append(PlaylistRecord(
+                "section", line, line[3:].strip()))
+            continue
+        pack = line[:-2] if line.endswith("/*") else ""
+        if pack and "/" not in pack and "\\" not in pack:
+            records.append(PlaylistRecord("wildcard", line, pack))
+            continue
+        parts = [part for part in line.replace("\\", "/").split("/")
+                 if part]
+        records.append(PlaylistRecord(
+            "song", line, "/".join(parts).casefold()))
+    return tuple(records)
+
+
 # The fields _apply_score_fields owns, used to count changed rows.
 _SCORE_FIELDS = ("Score", "Grade", "Best %", "Plays", "Last played",
                  *TAP_FIELDS, "Max combo")
@@ -875,6 +939,7 @@ def _normalized_source_path(path):
 
 
 __all__ = [
+    "PlaylistRecord",
     "PoolParseError",
     "any_scores_match",
     "apply_favorite_flags",
@@ -889,6 +954,7 @@ __all__ = [
     "merge_scores",
     "parse_cache_file",
     "parse_cache_file_task",
+    "parse_playlist_text",
     "profile_display_for",
     "profile_display_values",
     "profile_stats_path",

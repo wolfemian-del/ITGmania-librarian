@@ -18,7 +18,7 @@ from unittest.mock import Mock, patch
 
 from itgmania_library.library_constants import HEADERS, NUMERIC_COLUMNS, TAP_FIELDS
 from itgmania_library.library_geometry import scale_pixels
-from itgmania_library.library_sources import merge_scores
+from itgmania_library.library_sources import merge_scores, parse_playlist_text
 from itgmania_library.library_stores import SettingsStore
 from itgmania_library import library_table as table_module
 from itgmania_library import row_tints
@@ -884,6 +884,61 @@ class InsertBatchProgressTests(unittest.TestCase):
         table.count_label.set.assert_called_once_with(
             "3 charts shown · 3 total — Can't read the value in grade:banana")
 
+    def make_playlist_table(self, playlists, picks):
+        rows = [
+            {"Title": "One", "Pack": "P", "Type": "dance-single",
+             "Difficulty": "Hard", "Time": 60,
+             "Course path": "P/One", "Grade": ""},
+            {"Title": "Two", "Pack": "Q", "Type": "dance-single",
+             "Difficulty": "Hard", "Time": 60,
+             "Course path": "Q/Two", "Grade": ""},
+        ]
+        table, tree = make_table(rows=rows)
+        tree.insert.side_effect = ["item0", "item1"]
+        table._render_generation = 1
+        table._filter.set_playlists(playlists)
+        table._filter.set_picks(playlist=picks)
+        # The pick refreshed the table once already; the tests
+        # below pin the count their own refresh writes.
+        table.count_label.reset_mock()
+        tree.insert.side_effect = ["item0", "item1"]
+        table._render_generation = 1
+        return table, table._filter.filter_rows()
+
+    def test_count_line_appends_the_playlist_hint(self):
+        # Proposal 0034: unresolved entries are counted in the
+        # footer while a playlist filter is active (duplicates
+        # count once — the hint itself is the filter's).
+        table, visible = self.make_playlist_table(
+            {"Warmup": parse_playlist_text(
+                "P/One\nGhost/Missing\nGhost/Missing\n")},
+            frozenset({"Warmup"}))
+        self.assertEqual([row["Title"] for row in visible], ["One"])
+        with patch.object(table_module, "ROW_INSERT_BUDGET_SECONDS", 60):
+            table._insert_batch(visible, 0, 1)
+        table.count_label.set.assert_called_once_with(
+            "1 charts shown · 2 total · "
+            "1 playlist entry not matched")
+
+    def test_count_line_reports_an_unreadable_playlist(self):
+        table, visible = self.make_playlist_table(
+            {"Broken": None}, frozenset({"Broken"}))
+        self.assertEqual(visible, [])
+        table._set_final_count(visible)
+        table.count_label.set.assert_called_once_with(
+            "0 charts shown · 2 total · "
+            "1 playlist could not be read")
+
+    def test_count_line_carries_both_hints(self):
+        table, visible = self.make_playlist_table(
+            {"Warmup": parse_playlist_text("Ghost/Missing\n")},
+            frozenset({"Warmup"}))
+        table._filter.search_var.set("meter:abc")
+        table._set_final_count(visible)
+        table.count_label.set.assert_called_once_with(
+            "0 charts shown · 2 total — Can't read the value in "
+            "meter:abc · 1 playlist entry not matched")
+
     def test_count_line_stays_plain_for_a_readable_filter(self):
         table, rows = self.make_instance()
         table._filter.search_var.set("meter:11")
@@ -1024,7 +1079,8 @@ class RebindingHazardTests(unittest.TestCase):
         instance._filter = Mock(
             pack_picks=Mock(return_value=frozenset()),
             type_picks=Mock(return_value=frozenset()),
-            difficulty_picks=Mock(return_value=frozenset()))
+            difficulty_picks=Mock(return_value=frozenset()),
+            playlist_picks=Mock(return_value=frozenset()))
         instance.course_geometry = None
         instance.advanced_search_geometry = None
         instance.song_page_geometry = None
