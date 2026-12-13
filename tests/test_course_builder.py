@@ -1,5 +1,6 @@
 """Tests for the course builder component (course_builder.py)."""
 import tempfile
+from collections import namedtuple
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -36,6 +37,18 @@ def make_builder(entries=(), library_rows=()):
     builder._tint = row_tints.SelectedRowTint(None)  # as __init__ leaves it (issue #92)
     builder._status = Mock()
     builder._library_rows = lambda: list(library_rows)
+    builder._filtered_rows = None
+    builder._playlist_names = None
+    builder._playlist_records = None
+    builder._chart_picks = None
+    builder._chart_choices = None
+    builder._display_order_rows = None
+    builder._dialog_status_var = Mock()
+    builder._preview_labels = []
+    builder._buttons = {}
+    builder._move_menu = None
+    builder.count_var = None
+    builder.tree = None
     return builder
 
 
@@ -432,6 +445,7 @@ def make_queue_builder(titles):
     builder = make_builder([queue_row(title) for title in titles])
     builder.tree = Mock()
     builder.tree.get_children.return_value = ()
+    builder.tree.selection.return_value = ()
     builder.count_var = Mock()
     return builder
 
@@ -940,3 +954,520 @@ class CourseGeometryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+Record = namedtuple("Record", "kind raw derived")
+
+
+def playlist_record(pack, title):
+    raw = f"{pack}/{title}"
+    return Record("song", raw, raw.casefold())
+
+
+class CourseQueueHelperTests(unittest.TestCase):
+    """Proposal 0035: Clear, Duplicate, Move to top/bottom."""
+
+    def _builder(self, titles):
+        builder = make_queue_builder(titles)
+        builder.window = Mock()
+        builder.window.winfo_exists.return_value = True
+        return builder
+
+    @staticmethod
+    def _titles(builder):
+        return [row["Title"] for row in builder.entries]
+
+    def _remove_first(self, builder):
+        builder.tree.selection.return_value = ("0",)
+        builder.remove_entries()
+
+    def test_duplicate_inserts_copies_after_originals_selected(self):
+        builder = self._builder(["A", "B", "C"])
+        builder.tree.selection.return_value = ("0", "2")
+        builder.duplicate_entries()
+        self.assertEqual(self._titles(builder),
+                         ["A", "A", "B", "C", "C"])
+        builder.tree.selection_set.assert_called_once_with("1", "4")
+
+    def test_duplicate_without_selection_keeps_undo_memory(self):
+        builder = self._builder(["A", "B"])
+        self._remove_first(builder)
+        builder.tree.selection.return_value = ()
+        builder.duplicate_entries()
+        builder.undo_remove()
+        self.assertEqual(self._titles(builder), ["A", "B"])
+
+    def test_move_to_top_and_bottom_block_order_and_selection(self):
+        builder = self._builder(["A", "B", "C", "D"])
+        builder.tree.selection.return_value = ("1", "3")
+        builder.move_to_end(True)
+        self.assertEqual(self._titles(builder), ["B", "D", "A", "C"])
+        builder.tree.selection_set.assert_called_once_with("0", "1")
+        builder.tree.selection.return_value = ("0", "1")
+        builder.move_to_end(False)
+        self.assertEqual(self._titles(builder), ["A", "C", "B", "D"])
+        builder.tree.selection_set.assert_called_with("2", "3")
+
+    def test_move_to_end_noop_at_the_end_keeps_undo_memory(self):
+        builder = self._builder(["A", "B", "C"])
+        self._remove_first(builder)  # queue B, C; removal remembered
+        builder.tree.selection.return_value = ("0",)
+        builder.move_to_end(True)  # B already at the top: no-op
+        builder.undo_remove()
+        self.assertEqual(self._titles(builder), ["A", "B", "C"])
+
+    def test_helpers_forget_the_remembered_removal(self):
+        for act in (
+                lambda b: b.duplicate_entries(),
+                lambda b: b.move_to_end(False)):
+            builder = self._builder(["A", "B", "C"])
+            self._remove_first(builder)
+            builder.tree.selection.return_value = ("0",)
+            act(builder)
+            titles = self._titles(builder)
+            builder.undo_remove()
+            self.assertEqual(self._titles(builder), titles)
+
+    def test_clear_confirms_and_cancels(self):
+        builder = self._builder(["A", "B"])
+        mock_mb = Mock()
+        mock_mb.askyesno.return_value = False
+        with patch.object(course_builder, "messagebox", mock_mb):
+            builder.clear_queue()
+        self.assertEqual(self._titles(builder), ["A", "B"])
+        self.assertIn("2 queued", mock_mb.askyesno.call_args[0][1])
+        mock_mb.askyesno.return_value = True
+        with patch.object(course_builder, "messagebox", mock_mb):
+            builder.clear_queue()
+        self.assertEqual(builder.entries, [])
+
+    def test_clear_forgets_the_remembered_removal(self):
+        builder = self._builder(["A", "B"])
+        self._remove_first(builder)
+        mock_mb = Mock()
+        mock_mb.askyesno.return_value = True
+        with patch.object(course_builder, "messagebox", mock_mb):
+            builder.clear_queue()
+        builder.undo_remove()
+        self.assertEqual(builder.entries, [])
+
+
+class CourseBulkAddTests(unittest.TestCase):
+    """Proposal 0035: Add filtered and Add playlist…."""
+
+    def _builder(self, titles=(), library=()):
+        builder = make_queue_builder(list(titles))
+        builder.window = Mock()
+        builder.window.winfo_exists.return_value = True
+        builder._library_rows = lambda: list(library)
+        builder._display_order_rows = lambda: list(library)
+        return builder
+
+    @staticmethod
+    def _status(builder):
+        return builder._dialog_status_var.set.call_args[0][0]
+
+    def test_add_filtered_appends_in_order_with_duplicates(self):
+        rows = [queue_row("B"), queue_row("A"), queue_row("B")]
+        builder = self._builder(library=rows)
+        builder._filtered_rows = lambda: list(rows)
+        builder.add_filtered()
+        self.assertEqual([r["Title"] for r in builder.entries],
+                         ["B", "A", "B"])
+        self.assertIn("Added 3", self._status(builder))
+
+    def test_add_filtered_empty_says_so_on_status_line(self):
+        builder = self._builder()
+        builder._filtered_rows = lambda: []
+        builder.add_filtered()
+        self.assertEqual(builder.entries, [])
+        self.assertIn("Added 0", self._status(builder))
+
+    def test_add_filtered_threshold_boundary(self):
+        for count, prompts in ((100, False), (101, True)):
+            builder = self._builder()
+            rows = [queue_row(f"S{i}") for i in range(count)]
+            builder._filtered_rows = lambda rows=rows: list(rows)
+            mock_mb = Mock()
+            mock_mb.askyesno.return_value = False
+            with patch.object(course_builder, "messagebox", mock_mb):
+                builder.add_filtered()
+            self.assertEqual(mock_mb.askyesno.called, prompts)
+            self.assertEqual(len(builder.entries),
+                             count if not prompts else 0)
+
+    def _playlist_builder(self, records, library, picks):
+        builder = self._builder(library=library)
+        builder._playlist_names = lambda: ["Mine"]
+        builder._playlist_records = lambda name: records
+        builder._chart_picks = lambda: picks
+        builder._chart_choices = lambda: (["dance-single"], ["Hard"])
+        return builder
+
+    def test_playlist_add_with_picks_set_does_not_ask(self):
+        library = [queue_row("A"), queue_row("B")]
+        records = [playlist_record("PackA", "B"),
+                   playlist_record("PackA", "A")]
+        builder = self._playlist_builder(
+            records, library,
+            (frozenset({"dance-single"}), frozenset({"Hard"})))
+        builder._ask_chart_choice = Mock()
+        builder._pick_playlist = lambda names, on_pick: on_pick("Mine")
+        builder.add_playlist()
+        builder._ask_chart_choice.assert_not_called()
+        self.assertEqual([r["Title"] for r in builder.entries],
+                         ["B", "A"])
+        self.assertEqual(self._status(builder),
+                         "Added 2 charts from Mine.")
+
+    def test_playlist_add_asks_only_for_empty_dimensions(self):
+        library = [queue_row("A")]
+        builder = self._playlist_builder(
+            [playlist_record("PackA", "A")], library,
+            (frozenset({"dance-single"}), frozenset()))
+        asked = {}
+
+        def ask(type_picks, difficulty_picks, on_choice):
+            asked["types"] = type_picks
+            asked["difficulties"] = difficulty_picks
+            on_choice(type_picks, frozenset({"Hard"}))
+
+        builder._ask_chart_choice = ask
+        builder._add_playlist_named("Mine")
+        self.assertEqual(asked["types"], frozenset({"dance-single"}))
+        self.assertEqual(asked["difficulties"], frozenset())
+        self.assertEqual(len(builder.entries), 1)
+
+    def test_playlist_add_any_and_cancel(self):
+        library = [queue_row("A", "Easy"), queue_row("A", "Hard")]
+        builder = self._playlist_builder(
+            [playlist_record("PackA", "A")], library,
+            (frozenset(), frozenset()))
+        builder._ask_chart_choice = (
+            lambda types, difficulties, on_choice:
+            on_choice(frozenset(), frozenset()))
+        builder._add_playlist_named("Mine")
+        self.assertEqual(len(builder.entries), 2)  # Any/Any: every chart
+
+        builder = self._playlist_builder(
+            [playlist_record("PackA", "A")], library,
+            (frozenset(), frozenset()))
+        builder._ask_chart_choice = lambda *args: None  # cancelled
+        builder._add_playlist_named("Mine")
+        self.assertEqual(builder.entries, [])
+
+    def test_playlist_reports_unresolved_capped(self):
+        records = [playlist_record("PackA", f"Missing{i}")
+                   for i in range(25)]
+        builder = self._playlist_builder(
+            records, [], (frozenset({"dance-single"}),
+                          frozenset({"Hard"})))
+        builder._add_playlist_named("Mine")
+        status = self._status(builder)
+        self.assertIn("Added 0 charts from Mine.", status)
+        self.assertIn("PackA/Missing19", status)
+        self.assertNotIn("Missing20", status)
+        self.assertIn("and 5 more", status)
+
+    def test_playlist_zero_and_unreadable_reports(self):
+        picks = (frozenset({"dance-single"}), frozenset({"Hard"}))
+        for records, fragment in (
+                ((), "Added 0 charts from Mine."),
+                ([Record("section", "---Warmup", "Warmup")],
+                 "Added 0 charts from Mine."),
+                (None, "could not be read")):
+            builder = self._playlist_builder(records, [], picks)
+            builder._add_playlist_named("Mine")
+            self.assertEqual(builder.entries, [])
+            self.assertIn(fragment, self._status(builder))
+
+    def test_no_playlists_reports_on_status_line(self):
+        builder = self._playlist_builder(
+            (), [], (frozenset(), frozenset()))
+        builder._playlist_names = lambda: []
+        builder.add_playlist()
+        self.assertIn("no playlists", self._status(builder))
+
+    def test_large_playlist_confirmation_names_unresolved(self):
+        library = [queue_row(f"S{i}") for i in range(101)]
+        records = [playlist_record("PackA", f"S{i}") for i in range(101)]
+        records.append(playlist_record("PackA", "Missing"))
+        builder = self._playlist_builder(
+            records, library,
+            (frozenset({"dance-single"}), frozenset({"Hard"})))
+        mock_mb = Mock()
+        mock_mb.askyesno.return_value = False
+        with patch.object(course_builder, "messagebox", mock_mb):
+            builder._add_playlist_named("Mine")
+        self.assertEqual(builder.entries, [])  # cancel appends nothing
+        description = mock_mb.askyesno.call_args[0][1]
+        self.assertIn("101 charts from Mine", description)
+        self.assertIn("1 playlist entry", description)
+
+    def test_callback_liveness_all_six(self):
+        # Every callback is read at click time, not captured at
+        # construction (Proposal 0035): change each source after
+        # the builder exists and the next add sees the new values.
+        state = {
+            "filtered": [queue_row("Old")],
+            "names": ["Old list"],
+            "records": [playlist_record("PackA", "Old")],
+            "picks": (frozenset({"dance-single"}), frozenset({"Easy"})),
+            "choices": (["dance-single"], ["Easy"]),
+            "library": [queue_row("Old", "Easy")],
+            "display": [queue_row("Old", "Easy")],
+        }
+        builder = self._builder()
+        builder._filtered_rows = lambda: list(state["filtered"])
+        builder._playlist_names = lambda: list(state["names"])
+        builder._playlist_records = lambda name: state["records"]
+        builder._chart_picks = lambda: state["picks"]
+        builder._chart_choices = lambda: state["choices"]
+        builder._library_rows = lambda: list(state["library"])
+        builder._display_order_rows = lambda: list(state["display"])
+
+        state["filtered"] = [queue_row("New")]
+        builder.add_filtered()
+        self.assertEqual(builder.entries[-1]["Title"], "New")
+
+        state["names"] = ["New list"]
+        state["records"] = [playlist_record("PackA", "New")]
+        state["picks"] = (frozenset({"dance-single"}),
+                          frozenset({"Hard"}))
+        state["library"] = [queue_row("New", "Hard")]
+        state["display"] = [queue_row("New", "Hard")]
+        seen_names = []
+        builder._pick_playlist = (
+            lambda names, on_pick: (seen_names.extend(names),
+                                    on_pick(names[0])))
+        builder.add_playlist()
+        self.assertEqual(seen_names, ["New list"])
+        self.assertEqual(builder.entries[-1]["Title"], "New")
+        self.assertIn("from New list", self._status(builder))
+
+        # Chart choices are read when the ask dialog opens.
+        state["picks"] = (frozenset(), frozenset({"Hard"}))
+        state["choices"] = (["dance-double"], ["Hard"])
+        asked_choices = []
+        real_ask = builder._ask_chart_choice
+
+        def ask(type_picks, difficulty_picks, on_choice):
+            asked_choices.append(builder._chart_choices())
+            on_choice(frozenset({"dance-single"}), difficulty_picks)
+
+        builder._ask_chart_choice = ask
+        builder._add_playlist_named("New list")
+        self.assertEqual(asked_choices, [(["dance-double"], ["Hard"])])
+
+
+class CoursePreviewTests(unittest.TestCase):
+    """Proposal 0035: the live validation preview."""
+
+    def _builder(self, titles, library=()):
+        builder = make_queue_builder(list(titles))
+        builder.window = Mock()
+        builder.window.winfo_exists.return_value = True
+        builder._library_rows = lambda: list(library)
+        builder._preview_labels = [Mock(), Mock(), Mock()]
+        return builder
+
+    @staticmethod
+    def _lines(builder):
+        return [label.configure.call_args.kwargs["text"]
+                for label in builder._preview_labels]
+
+    def test_summary_includes_meter_range(self):
+        builder = self._builder(["A", "B"])
+        builder.entries[0]["Meter"] = "9"
+        builder.entries[1]["Meter"] = "13"
+        builder.refresh_queue()
+        self.assertEqual(
+            builder.count_var.set.call_args[0][0],
+            "2 charts · 2:00 total · meters 9–13")
+
+    def test_summary_without_meters(self):
+        builder = self._builder(["A"])
+        builder.entries[0]["Meter"] = ""
+        builder.refresh_queue()
+        self.assertEqual(builder.count_var.set.call_args[0][0],
+                         "1 charts · 1:00 total")
+
+    def test_preview_shows_issues_capped_at_four_lines(self):
+        library = [queue_row("A"), queue_row("B", "Hard")]
+        library[1]["Type"] = "dance-double"
+        builder = self._builder(["A", "A"], library=library)
+        builder.entries.append(dict(library[1]))
+        builder.entries.append(queue_row("Gone"))
+        builder.refresh_queue()
+        lines = self._lines(builder)
+        self.assertEqual(len(lines), 3)  # + summary = 4 reserved lines
+        self.assertIn("Mixed chart types", lines[0])
+        self.assertTrue(lines[2].startswith("and "))
+        self.assertIn("more issues", lines[2])
+
+    def test_preview_recomputes_on_helper_and_reload_keep(self):
+        library = [queue_row("A"), queue_row("B")]
+        builder = self._builder(["A", "B"], library=library)
+        builder.tree.selection.return_value = ("0",)
+        builder.duplicate_entries()
+        self.assertTrue(any("duplicate" in line
+                            for line in self._lines(builder)))
+        # Reload-keep: the library loses B, stale shows at once and
+        # the selection is preserved.
+        builder._library_rows = lambda: [queue_row("A")]
+        builder.tree.selection.return_value = ("1",)
+        mock_mb = Mock()
+        mock_mb.askyesno.return_value = False
+        with patch.object(course_builder, "messagebox", mock_mb):
+            builder.on_library_reloaded()
+        self.assertTrue(any("no longer in the library" in line
+                            for line in self._lines(builder)))
+        builder.tree.selection_set.assert_called_with("1")
+
+    def test_ambiguity_save_listing_capped_at_twenty(self):
+        entries = []
+        library = []
+        for i in range(25):
+            entry = queue_row(f"S{i}")
+            entries.append(entry)
+            library.append(entry)
+            library.append({**entry, "Type": "dance-double"})
+        builder = make_builder(entries, library)
+        mock_mb = Mock()
+        mock_mb.askyesno.return_value = True
+        with patch.object(course_builder, "messagebox", mock_mb):
+            self.assertTrue(builder.validate("Title"))
+        # Mixed types asks first only if entries mix; here all are
+        # dance-single, so the one ask is the ambiguity listing.
+        description = mock_mb.askyesno.call_args[0][1]
+        self.assertIn("S19 — Hard", description)
+        self.assertNotIn("S20 — Hard", description)
+        self.assertIn("and 5 more", description)
+
+
+class CourseBuilderLayoutTests(unittest.TestCase):
+    """Proposal 0035: every control fits at the 700x440 minimum."""
+
+    def _open_with_mock_tk(self, **callbacks):
+        buttons = {}
+
+        def factory(parent, text, command, primary=False):
+            button = Mock()
+            buttons[text] = button
+            return button
+
+        builder = CourseBuilder(
+            parent=main_window_fake(), status=Mock(),
+            button_factory=factory, selected_rows=lambda: [],
+            library_rows=lambda: [], **callbacks)
+        mock_tk = Mock()
+        mock_tk.Toplevel.return_value = Mock()
+        mock_ttk = Mock()
+        mock_ttk.Treeview.return_value.get_children.return_value = ()
+        with patch.object(course_builder, "tk", mock_tk), \
+                patch.object(course_builder, "ttk", mock_ttk):
+            builder.open_dialog()
+        return builder, buttons
+
+    def test_bare_builder_disables_new_add_buttons(self):
+        _, buttons = self._open_with_mock_tk()
+        for text in ("Add filtered", "Add playlist…"):
+            buttons[text].configure.assert_called_once_with(
+                state="disabled")
+        for text in ("Add selected charts", "Remove", "Duplicate",
+                     "Move to ▾", "Clear", "Save new .CRS…"):
+            buttons[text].configure.assert_not_called()
+
+    def test_playlist_button_disabled_if_any_callback_missing(self):
+        callbacks = {
+            "filtered_rows": lambda: [],
+            "playlist_names": lambda: [],
+            "playlist_records": lambda name: (),
+            "chart_picks": lambda: (frozenset(), frozenset()),
+            "chart_choices": lambda: ([], []),
+            # display_order_rows missing
+        }
+        _, buttons = self._open_with_mock_tk(**callbacks)
+        buttons["Add filtered"].configure.assert_not_called()
+        buttons["Add playlist…"].configure.assert_called_once_with(
+            state="disabled")
+
+    def test_every_control_fits_at_minimum_size_live(self):
+        """Live Tk: requested size, no overlap, 3 queue rows at 700x440.
+
+        Loads the bundled-font theme names before measuring and
+        restores them afterwards, since the theme otherwise keeps
+        Segoe metrics the owner never sees (Proposal 0035). This
+        file must be in the windows-ui CI job or the test runs
+        nowhere in CI — the workflow edit is the owner's manual
+        step, named in the implementation PR.
+        """
+        if course_builder.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = course_builder.tk.Tk()
+        except course_builder.tk.TclError:
+            self.skipTest("No display available for Tk")
+        theme.apply_fonts(barlow=True, wendy=True)
+        self.addCleanup(theme.apply_fonts, barlow=False, wendy=False)
+        self.addCleanup(root.destroy)
+        tk = course_builder.tk
+
+        def factory(parent, text, command, primary=False):
+            return tk.Button(
+                parent, text=text, command=command,
+                bg=theme.ACCENT_BG if primary else theme.BG_BUTTON,
+                fg=theme.TEXT_ON_ACCENT, relief="flat",
+                padx=theme.BUTTON_PADX, pady=theme.BUTTON_PADY,
+                font=theme.FONT_BODY_BOLD, cursor="hand2")
+
+        entries = [queue_row(f"S{i}") for i in range(6)]
+        builder = CourseBuilder(
+            parent=root, status=tk.StringVar(), button_factory=factory,
+            selected_rows=lambda: list(entries),
+            library_rows=lambda: list(entries),
+            filtered_rows=lambda: list(entries),
+            playlist_names=lambda: ["Mine"],
+            playlist_records=lambda name: (),
+            chart_picks=lambda: (frozenset(), frozenset()),
+            chart_choices=lambda: (["dance-single"], ["Hard"]),
+            display_order_rows=lambda: list(entries))
+        builder.open_dialog()
+        builder._set_dialog_status("Added 6 charts from Mine.")
+        builder.window.geometry("700x440+0+0")
+        root.update_idletasks()
+        root.update()
+
+        window = builder.window
+        self.assertEqual((window.winfo_width(), window.winfo_height()),
+                         (700, 440))
+        rects = {}
+        for text, button in builder._buttons.items():
+            self.assertTrue(button.winfo_ismapped(), text)
+            self.assertGreaterEqual(button.winfo_width(),
+                                    button.winfo_reqwidth(), text)
+            self.assertGreaterEqual(button.winfo_height(),
+                                    button.winfo_reqheight(), text)
+            x = button.winfo_rootx() - window.winfo_rootx()
+            y = button.winfo_rooty() - window.winfo_rooty()
+            self.assertGreaterEqual(x, 0, text)
+            self.assertGreaterEqual(y, 0, text)
+            self.assertLessEqual(x + button.winfo_width(), 700, text)
+            self.assertLessEqual(y + button.winfo_height(), 440, text)
+            rects[text] = (x, y, x + button.winfo_width(),
+                           y + button.winfo_height())
+        texts = sorted(rects)
+        for i, first in enumerate(texts):
+            for second in texts[i + 1:]:
+                a, b = rects[first], rects[second]
+                overlap = (a[0] < b[2] and b[0] < a[2]
+                           and a[1] < b[3] and b[1] < a[3])
+                self.assertFalse(overlap, f"{first} overlaps {second}")
+        # At least three whole queue rows visible under the full
+        # reserved preview and a one-line status.
+        for label in builder._preview_labels:
+            self.assertGreater(label.winfo_height(), 0)
+        bbox = builder.tree.bbox("2")
+        self.assertTrue(bbox, "third queue row is not visible")
+        self.assertLessEqual(bbox[1] + bbox[3],
+                             builder.tree.winfo_height())

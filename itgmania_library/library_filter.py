@@ -34,6 +34,7 @@ import collections
 import contextlib
 
 from itgmania_library.library_constants import DIFFICULTY_ORDER
+from itgmania_library.library_course import difficulty_key
 from itgmania_library.library_format import difficulty_sort_key
 from itgmania_library.library_search import (
     CHART_FILTER_FIELDS,
@@ -43,12 +44,6 @@ from itgmania_library.library_search import (
 )
 
 SEARCH_DEBOUNCE_MS = 200
-
-
-def difficulty_key(name) -> str:
-    """The comparison key for a difficulty name: stripped and casefolded
-    (issue #172), so "Hard", "hard" and "Hard " are one pick."""
-    return str(name or "").strip().casefold()
 
 
 def checked_picks(picks, name: str) -> frozenset:

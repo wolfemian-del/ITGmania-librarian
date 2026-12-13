@@ -617,7 +617,18 @@ class LibraryTable:
         the Treeview back, and later callers (multi-select, theme 6
         recommendations) can share it.
         """
-        visible = self._filter.filter_rows()
+        return self.sorted_rows(self._filter.filter_rows())
+
+    def sorted_rows(self, rows):
+        """Rows in the table's current sort order (Proposal 0035).
+
+        The sort display_rows renders, extracted so the course
+        builder's playlist expansion orders wildcard songs and a
+        song's charts by the same table sort; the two orders cannot
+        drift because there is one implementation. Read-only: the
+        input list is not mutated.
+        """
+        visible = list(rows)
         for column, descending in reversed(self._sort_keys):
             present = [row for row in visible if row.get(column) not in (None, "")]
             missing = [row for row in visible if row.get(column) in (None, "")]

@@ -200,6 +200,16 @@ class CourseGeometryAppTests(unittest.TestCase):
             self.assertEqual(application.course_builder._placement.saved_geometry, "900x620+30+40")
             self.assertEqual(application.course_builder._placement._report_geometry,
                              application._course_geometry_changed)
+            # Proposal 0035 wiring guard: all six callbacks supplied,
+            # so a None default cannot silently ship disabled buttons.
+            builder = application.course_builder
+            for callback in (builder._filtered_rows,
+                             builder._playlist_names,
+                             builder._playlist_records,
+                             builder._chart_picks,
+                             builder._chart_choices,
+                             builder._display_order_rows):
+                self.assertIsNotNone(callback)
         finally:
             root.destroy()
 

@@ -1,11 +1,26 @@
-"""The .crs text format."""
+"""The .crs text format, plus the pure queue helpers behind the builder.
+
+Proposal 0035 added the queue logic that needs no window: expanding a
+playlist's ordered records into chart rows (expand_playlist) and
+validating a queue against the library (validate_queue). Both live
+here at layer 0 beside find_ambiguous_course_entries, taking records
+and rows as data; difficulty_key moved down with them so the filter
+(layer 2) and expansion share one difficulty comparison.
+"""
 
 from __future__ import annotations
 
 import re
+from typing import NamedTuple
 
 
 COURSE_UNSAFE_CHARS = (";", ":", "\r", "\n")
+
+
+def difficulty_key(name) -> str:
+    """The comparison key for a difficulty name: stripped and casefolded
+    (issue #172), so "Hard", "hard" and "Hard " are one pick."""
+    return str(name or "").strip().casefold()
 
 
 def course_song_line(course_path: str, difficulty: str) -> str:
@@ -95,6 +110,192 @@ def find_ambiguous_course_entries(entries: list[dict], library_rows: list[dict])
         if cross_type or (difficulty == "edit" and same_type_edits > 1):
             flagged.append(entry)
     return flagged
+
+
+def mixed_chart_types(entries: list[dict]) -> list[str]:
+    """The distinct chart types in a queue, sorted (Proposal 0035).
+
+    The one mixed-type rule: the validation preview and the save-time
+    confirmation both read it, so they can never disagree about what
+    counts as mixed. Blank types are ignored, as the save dialog
+    always has.
+    """
+    return sorted({row.get("Type", "") for row in entries if row.get("Type")})
+
+
+def _chart_identity(row: dict) -> tuple:
+    """A queued chart's identity for duplicate/stale checks (Proposal 0035).
+
+    Course path exact as stored, Type and Difficulty folded the way
+    find_ambiguous_course_entries folds them, Chart exact — so two
+    distinct Edit charts of one song are different identities, and
+    one disappearing while the other remains reads as stale.
+    """
+    return (
+        row.get("Course path", ""),
+        str(row.get("Type", "")).strip().casefold(),
+        difficulty_key(row.get("Difficulty", "")),
+        row.get("Chart", ""),
+    )
+
+
+class QueueIssue(NamedTuple):
+    """One validation-preview issue: what kind, how serious, what to say.
+
+    Severity is today's save-time policy made predictable (Proposal
+    0035): empty/unsafe block a save, mixed-types/ambiguous ask
+    "save anyway?", duplicates/stale are notes that never prompt.
+    """
+
+    kind: str       # empty | unsafe | mixed-types | ambiguous | duplicates | stale
+    severity: str   # blocking | confirm | note
+    message: str
+
+
+def validate_queue(entries: list[dict],
+                   library_rows: list[dict]) -> tuple[QueueIssue, ...]:
+    """Validate a course queue against the library (Proposal 0035).
+
+    The shared entry-validation seam: the builder's live preview
+    renders these issues, and open-and-edit will reuse them. Course
+    title/header validation is deliberately not here — appends need
+    no title, and that check stays at save time. Issues come back
+    blocking first, then confirm, then note, so a capped preview
+    shows the most serious lines.
+    """
+    issues = []
+    if not entries:
+        issues.append(QueueIssue(
+            "empty", "blocking", "Add at least one chart to the course."))
+    else:
+        error = validate_course_fields(entries)
+        if error:
+            issues.append(QueueIssue("unsafe", "blocking", error))
+    types = mixed_chart_types(entries)
+    if len(types) > 1:
+        issues.append(QueueIssue(
+            "mixed-types", "confirm",
+            "Mixed chart types (" + ", ".join(types) + "): a .CRS entry "
+            "stores the song and difficulty, not the chart type."))
+    ambiguous = find_ambiguous_course_entries(entries, library_rows)
+    if ambiguous:
+        count = len(ambiguous)
+        issues.append(QueueIssue(
+            "ambiguous", "confirm",
+            f"{count} entr{'y' if count == 1 else 'ies'} match"
+            f"{'es' if count == 1 else ''} more than one chart in the "
+            "library, so the .CRS line does not say which was picked."))
+    identities = [_chart_identity(row) for row in entries]
+    duplicates = len(identities) - len(set(identities))
+    if duplicates:
+        issues.append(QueueIssue(
+            "duplicates", "note",
+            f"{duplicates} duplicate chart(s) in the queue."))
+    library_identities = {_chart_identity(row) for row in library_rows}
+    stale = sum(1 for identity in identities
+                if identity not in library_identities)
+    if stale:
+        issues.append(QueueIssue(
+            "stale", "note",
+            f"{stale} queued chart(s) changed or no longer in the library."))
+    severity_order = {"blocking": 0, "confirm": 1, "note": 2}
+    issues.sort(key=lambda issue: severity_order[issue.severity])
+    return tuple(issues)
+
+
+def expand_playlist(records, library_rows, display_order_rows,
+                    type_picks, difficulty_picks):
+    """Expand a playlist's ordered records into chart rows (Proposal 0035).
+
+    Returns (rows, unresolved): the chart rows to append, in playlist
+    file order, and the raw lines that contributed nothing, in record
+    order. Records are read duck-typed (kind/raw/derived, Proposal
+    0034) and never mutated; row dicts are not mutated either.
+
+    Chart choice is the filter's matching: Type exact, Difficulty by
+    difficulty_key, OR within a pick set and AND across. An empty
+    pick set means Any — no restriction on that dimension. A song
+    record matches by casefolded Course path against its derived
+    key and contributes every matching chart in display order. A
+    wildcard record matches its pack exact-case and contributes the
+    pack's songs kept together — distinct songs by first appearance
+    among the rows matching the choice in display order (a
+    non-matching chart must not decide a song's place), each song's
+    matching charts in that song's display order — at the record's
+    position. Sections add nothing. Duplicate occurrences and
+    repeated wildcards expand again.
+    """
+    type_picks = frozenset(type_picks)
+    difficulty_keys = frozenset(
+        difficulty_key(pick) for pick in difficulty_picks)
+
+    def matches(row):
+        if type_picks and row.get("Type") not in type_picks:
+            return False
+        if difficulty_keys and difficulty_key(
+                row.get("Difficulty", "")) not in difficulty_keys:
+            return False
+        return True
+
+    # Display position per row, so a song's charts and a wildcard's
+    # songs order by the table's sort. Rows are the same dicts the
+    # table sorted, but an equal dict from elsewhere still finds its
+    # place by identity; anything unlisted keeps library order last.
+    position_by_id = {}
+    position_by_identity = {}
+    for index, row in enumerate(display_order_rows):
+        position_by_id.setdefault(id(row), index)
+        position_by_identity.setdefault(_chart_identity(row), index)
+    fallback = len(display_order_rows)
+
+    def position(row, library_index):
+        if id(row) in position_by_id:
+            return position_by_id[id(row)]
+        return position_by_identity.get(
+            _chart_identity(row), fallback + library_index)
+
+    # Index once per expansion: by song (casefolded path) and by pack
+    # (exact case), each list already in display order.
+    by_song: dict[str, list] = {}
+    by_pack: dict[str, list] = {}
+    indexed = sorted(
+        ((position(row, index), row)
+         for index, row in enumerate(library_rows)),
+        key=lambda pair: pair[0])
+    for _, row in indexed:
+        course_path = row.get("Course path")
+        if isinstance(course_path, str) and course_path:
+            by_song.setdefault(course_path.casefold(), []).append(row)
+        pack = row.get("Pack")
+        if isinstance(pack, str) and pack:
+            by_pack.setdefault(pack, []).append(row)
+
+    rows = []
+    unresolved = []
+    for record in records:
+        if record.kind == "section":
+            continue
+        if record.kind == "song":
+            chosen = [row for row in by_song.get(record.derived, [])
+                      if matches(row)]
+        elif record.kind == "wildcard":
+            matching = [row for row in by_pack.get(record.derived, [])
+                        if matches(row)]
+            # Keep each song together: group the matching rows by
+            # song, songs in first-appearance order among the
+            # matching rows, charts in display order within a song.
+            songs: dict[str, list] = {}
+            for row in matching:
+                songs.setdefault(row.get("Course path", ""), []).append(row)
+            chosen = [row for song_rows in songs.values()
+                      for row in song_rows]
+        else:
+            chosen = []
+        if chosen:
+            rows.extend(chosen)
+        else:
+            unresolved.append(record.raw)
+    return rows, unresolved
 
 
 def _strip_course_comments(text: str) -> str:
@@ -192,12 +393,17 @@ def course_append_bytes(existing: bytes, song_lines: list[str]) -> bytes:
 
 __all__ = [
     "COURSE_UNSAFE_CHARS",
+    "QueueIssue",
     "course_append_bytes",
     "course_song_line",
     "course_song_lines",
     "course_trailing_risk",
+    "difficulty_key",
+    "expand_playlist",
     "find_ambiguous_course_entries",
     "format_new_course",
+    "mixed_chart_types",
     "parse_course_text",
     "validate_course_fields",
+    "validate_queue",
 ]

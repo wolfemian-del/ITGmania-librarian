@@ -38,6 +38,7 @@ TEXT_FIELD_LABEL = "#bdc9d5"  # labels beside input boxes
 TEXT_MUTED = "#9eacbb"        # secondary text, chart ticks
 TEXT_HINT = "#607285"         # hints and "to" between range boxes
 TEXT_FOOTER = "#6f7e8e"       # footer text
+TEXT_ERROR = "#fb7185"        # blocking validation issues (course preview)
 TEXT_DISABLED = "#8794a3"     # disabled drop-down
 WHITE = "#ffffff"             # highlighted chart bar outline, selected drop-down text
 TEXT_ON_ACCENT = "white"      # text on buttons and on the selected table row

@@ -1,4 +1,6 @@
+import copy
 import unittest
+from collections import namedtuple
 
 from itgmania_library import library_course as data
 
@@ -287,3 +289,217 @@ class CourseAppendTests(unittest.TestCase):
         existing = b"#COURSE:Existing;\n// #SONG:Pack/Old:Hard;\n"
         with self.assertRaisesRegex(ValueError, "at least one #SONG"):
             data.course_append_bytes(existing, ["#SONG:Pack/Two:Challenge:;"])
+
+
+Record = namedtuple("Record", "kind raw derived")
+
+
+def chart(pack, title, difficulty="Hard", chart_type="dance-single",
+          meter="10", chart_name=""):
+    return {"Pack": pack, "Title": title, "Type": chart_type,
+            "Difficulty": difficulty, "Meter": meter, "Time": 60,
+            "Chart": chart_name, "Course path": f"{pack}/{title}"}
+
+
+def song_record(pack, title):
+    raw = f"{pack}/{title}"
+    return Record("song", raw, raw.casefold())
+
+
+class ExpandPlaylistTests(unittest.TestCase):
+    """Proposal 0035: playlist records expand in file order."""
+
+    def expand(self, records, rows, display=None, types=(), difficulties=()):
+        return data.expand_playlist(
+            records, rows, rows if display is None else display,
+            frozenset(types), frozenset(difficulties))
+
+    def test_file_order_duplicates_and_sections(self):
+        rows = [chart("P", "A"), chart("P", "B")]
+        records = [Record("section", "---Warmup", "Warmup"),
+                   song_record("P", "B"), song_record("P", "A"),
+                   song_record("P", "B")]
+        chosen, unresolved = self.expand(records, rows)
+        self.assertEqual([row["Title"] for row in chosen], ["B", "A", "B"])
+        self.assertEqual(unresolved, [])
+
+    def test_song_match_casefolded_and_all_matching_charts(self):
+        rows = [chart("P", "A", "Hard"), chart("P", "A", "Challenge"),
+                chart("P", "A", "Hard", "dance-double")]
+        record = Record("song", "p/a", "p/a")
+        chosen, _ = self.expand([record], rows, types={"dance-single"})
+        self.assertEqual([row["Difficulty"] for row in chosen],
+                         ["Hard", "Challenge"])
+
+    def test_type_exact_difficulty_folded_or_within_and_across(self):
+        rows = [chart("P", "A", "hard"), chart("P", "A", "Challenge"),
+                chart("P", "A", "Hard", "dance-double"),
+                chart("P", "A", "Easy")]
+        chosen, _ = self.expand(
+            [song_record("P", "A")], rows,
+            types={"dance-single"}, difficulties={"Hard", "challenge"})
+        self.assertEqual([row["Difficulty"] for row in chosen],
+                         ["hard", "Challenge"])
+        # Type matching is exact: a differently-cased type pick
+        # matches nothing, as in the filter.
+        chosen, unresolved = self.expand(
+            [song_record("P", "A")], rows, types={"Dance-Single"})
+        self.assertEqual(chosen, [])
+        self.assertEqual(unresolved, ["P/A"])
+
+    def test_empty_pick_sets_mean_any(self):
+        rows = [chart("P", "A", "Easy"), chart("P", "A", "Hard",
+                                              "dance-double")]
+        chosen, unresolved = self.expand([song_record("P", "A")], rows)
+        self.assertEqual(len(chosen), 2)
+        self.assertEqual(unresolved, [])
+
+    def test_unresolved_kinds_in_record_order_with_raw_lines(self):
+        rows = [chart("P", "A", "Easy")]
+        records = [
+            song_record("P", "Missing"),                 # absent song
+            song_record("P", "A"),                       # no Hard chart
+            Record("wildcard", "Nope/*", "Nope"),        # absent pack
+            Record("wildcard", "P/*", "P"),              # pack, no match
+            Record("song", "Just A Title", "just a title"),
+            Record("song", " P/A", " p/a"),              # surrounding space
+        ]
+        chosen, unresolved = self.expand(
+            records, rows, difficulties={"Hard"})
+        self.assertEqual(chosen, [])
+        self.assertEqual(unresolved, [
+            "P/Missing", "P/A", "Nope/*", "P/*", "Just A Title", " P/A"])
+
+    def test_wildcard_exact_case_pack_only(self):
+        rows = [chart("Pack", "A")]
+        chosen, unresolved = self.expand(
+            [Record("wildcard", "pack/*", "pack")], rows)
+        self.assertEqual(chosen, [])
+        self.assertEqual(unresolved, ["pack/*"])
+        chosen, unresolved = self.expand(
+            [Record("wildcard", "Pack/*", "Pack")], rows)
+        self.assertEqual([row["Title"] for row in chosen], ["A"])
+        self.assertEqual(unresolved, [])
+
+    def test_wildcard_at_its_position_and_repeated(self):
+        rows = [chart("P", "A"), chart("Q", "X")]
+        records = [song_record("Q", "X"), Record("wildcard", "P/*", "P"),
+                   Record("wildcard", "P/*", "P")]
+        chosen, _ = self.expand(records, rows)
+        self.assertEqual([row["Title"] for row in chosen],
+                         ["X", "A", "A"])
+
+    def test_wildcard_songs_kept_together_over_interleaved_sort(self):
+        # Display order interleaves the songs (sorted by Meter):
+        # Alpha 9, Bravo 10, Bravo 11, Alpha 12. Song-together
+        # order keeps Alpha's charts adjacent.
+        alpha9 = chart("P", "Alpha", "Hard", meter="9")
+        bravo10 = chart("P", "Bravo", "Hard", meter="10")
+        bravo11 = chart("P", "Bravo", "Challenge", meter="11")
+        alpha12 = chart("P", "Alpha", "Challenge", meter="12")
+        display = [alpha9, bravo10, bravo11, alpha12]
+        chosen, _ = self.expand(
+            [Record("wildcard", "P/*", "P")],
+            [alpha12, bravo11, alpha9, bravo10], display=display)
+        self.assertEqual(
+            [(row["Title"], row["Meter"]) for row in chosen],
+            [("Alpha", "9"), ("Alpha", "12"),
+             ("Bravo", "10"), ("Bravo", "11")])
+
+    def test_wildcard_song_order_ignores_non_matching_charts(self):
+        # Alpha's Easy 1 sorts first overall, but the choice is
+        # Hard, where Bravo 10 precedes Alpha 12 — the queue must
+        # not contradict the filtered table (Proposal 0035).
+        alpha_easy = chart("P", "Alpha", "Easy", meter="1")
+        bravo_hard = chart("P", "Bravo", "Hard", meter="10")
+        alpha_hard = chart("P", "Alpha", "Hard", meter="12")
+        display = [alpha_easy, bravo_hard, alpha_hard]
+        chosen, _ = self.expand(
+            [Record("wildcard", "P/*", "P")], display,
+            display=display, difficulties={"Hard"})
+        self.assertEqual([row["Title"] for row in chosen],
+                         ["Bravo", "Alpha"])
+
+    def test_song_charts_follow_display_order(self):
+        hard = chart("P", "A", "Hard")
+        easy = chart("P", "A", "Easy")
+        chosen, _ = self.expand(
+            [song_record("P", "A")], [hard, easy], display=[easy, hard])
+        self.assertEqual([row["Difficulty"] for row in chosen],
+                         ["Easy", "Hard"])
+
+    def test_records_and_rows_unmutated(self):
+        rows = [chart("P", "A"), chart("P", "B")]
+        records = [song_record("P", "A"), Record("wildcard", "P/*", "P")]
+        rows_before = copy.deepcopy(rows)
+        records_before = list(records)
+        self.expand(records, rows)
+        self.assertEqual(rows, rows_before)
+        self.assertEqual(records, records_before)
+
+
+class ValidateQueueTests(unittest.TestCase):
+    """Proposal 0035: issue kinds and the pinned severity mapping."""
+
+    def kinds(self, entries, library):
+        return [(issue.kind, issue.severity)
+                for issue in data.validate_queue(entries, library)]
+
+    def test_empty_queue_is_blocking(self):
+        self.assertEqual(self.kinds([], []), [("empty", "blocking")])
+
+    def test_unsafe_entry_is_blocking(self):
+        entry = chart("P", "A")
+        entry["Course path"] = "P//A"
+        self.assertIn(("unsafe", "blocking"), self.kinds([entry], [entry]))
+
+    def test_missing_difficulty_is_unsafe(self):
+        entry = chart("P", "A", difficulty="")
+        self.assertIn(("unsafe", "blocking"), self.kinds([entry], [entry]))
+
+    def test_mixed_types_is_confirm(self):
+        entries = [chart("P", "A"), chart("P", "B",
+                                          chart_type="dance-double")]
+        self.assertEqual(self.kinds(entries, entries),
+                         [("mixed-types", "confirm")])
+
+    def test_ambiguous_is_confirm(self):
+        entry = chart("P", "A")
+        library = [entry, chart("P", "A", chart_type="dance-double")]
+        self.assertIn(("ambiguous", "confirm"),
+                      self.kinds([entry], library))
+
+    def test_duplicates_count_extra_occurrences_as_note(self):
+        entry = chart("P", "A")
+        issues = data.validate_queue([entry, entry, entry], [entry])
+        self.assertEqual([(i.kind, i.severity) for i in issues],
+                         [("duplicates", "note")])
+        self.assertIn("2 duplicate", issues[0].message)
+
+    def test_distinct_edits_are_not_duplicates(self):
+        one = chart("P", "A", "Edit", chart_name="One")
+        two = chart("P", "A", "Edit", chart_name="Two")
+        kinds = self.kinds([one, two], [one, two])
+        self.assertNotIn(("duplicates", "note"), kinds)
+        # Their identical .CRS line is still ambiguous.
+        self.assertIn(("ambiguous", "confirm"), kinds)
+
+    def test_stale_when_one_edit_of_two_disappears(self):
+        one = chart("P", "A", "Edit", chart_name="One")
+        two = chart("P", "A", "Edit", chart_name="Two")
+        issues = data.validate_queue([one, two], [one])
+        stale = [i for i in issues if i.kind == "stale"]
+        self.assertEqual(len(stale), 1)
+        self.assertEqual(stale[0].severity, "note")
+        self.assertIn("changed or no longer in the library",
+                      stale[0].message)
+
+    def test_clean_queue_has_no_issues(self):
+        entry = chart("P", "A")
+        self.assertEqual(data.validate_queue([entry], [entry]), ())
+
+    def test_blocking_issues_come_first(self):
+        entry = chart("P", "A")
+        entry["Course path"] = "P//A"
+        issues = data.validate_queue([entry, entry], [])
+        self.assertEqual(issues[0].severity, "blocking")

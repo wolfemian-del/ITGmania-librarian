@@ -643,11 +643,26 @@ class LibraryApp:
         # before any save can run, so a session that never opens the dialog carries the stored
         # value through unchanged.
         self.course_geometry = self._valid_course_geometry(self.saved_settings.get("course_geometry"))
-        self.course_builder = CourseBuilder(self.root, self.status, self._button, self._selected_rows_for_course,
-                                            self._library_rows_for_course,
-                                            saved_geometry=self.course_geometry,
-                                            report_geometry=self._course_geometry_changed,
-                                            dpi_scale=self._dpi_scale)
+        # The Proposal 0035 inputs are lambdas evaluated at click
+        # time: the builder is built here, before the filter and
+        # table exist, so bound methods captured now would read
+        # state that is not there yet.
+        self.course_builder = CourseBuilder(
+            self.root, self.status, self._button,
+            self._selected_rows_for_course,
+            self._library_rows_for_course,
+            saved_geometry=self.course_geometry,
+            report_geometry=self._course_geometry_changed,
+            dpi_scale=self._dpi_scale,
+            filtered_rows=lambda: self._table.display_rows(),
+            playlist_names=lambda: self._filter.playlist_names(),
+            playlist_records=lambda name: self._filter.playlist_records(name),
+            chart_picks=lambda: (self._filter.type_picks(),
+                                 self._filter.difficulty_picks()),
+            chart_choices=lambda: compute_choices(
+                self._library_rows_for_course())[1:],
+            display_order_rows=lambda: self._table.sorted_rows(
+                self._library_rows_for_course()))
         # The Advanced Search component (advanced_search.py): it edits the search variable's
         # text through its field form; the Advanced… button below calls its open_dialog directly.
         self.advanced_search_geometry = self._valid_advanced_search_geometry(
