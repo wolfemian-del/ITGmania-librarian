@@ -1452,8 +1452,9 @@ class LiveFilterPersistenceTests(unittest.TestCase):
         # Proposal 0034: the saved pick shows before any load, the
         # load delivers the profile's playlist choices and keeps
         # the pick, and the table narrows to the playlist's songs.
-        # The dropdown sits in the second filter row (Q5), below
-        # the first row's controls.
+        # The dropdown sits in the second filter row with the
+        # other filter controls, below the search row
+        # (Proposal 0034 Q5; issue #386).
         settings_path = self.prepare_library(
             {"filter_playlist": ["Warmup"]},
             [("One", "P2", "dance-single", "Hard"),
@@ -1470,12 +1471,12 @@ class LiveFilterPersistenceTests(unittest.TestCase):
         self.assertEqual(application.playlist_filter.label_text(),
                          "Warmup")
         root.update()
-        self.assertIsNot(
+        self.assertIs(
             application.playlist_filter.button.master,
             application.pack_filter.button.master)
         self.assertGreater(
             application.playlist_filter.button.winfo_rooty(),
-            application.pack_filter.button.winfo_rooty())
+            application.search_entry.winfo_rooty())
 
         self.pump_until(root, lambda: len(application._loader.rows) == 2)
         self.pump_until(
@@ -1698,6 +1699,76 @@ class LiveFilterWiringTests(unittest.TestCase):
                 saved = json.loads(settings_path.read_text(encoding="utf-8"))
                 self.assertNotIn("filter_favorites", saved)
                 self.assertNotIn("favorites_only", saved)
+        finally:
+            root.destroy()
+
+    def test_every_bar_control_is_mapped_at_900px(self):
+        """Issue #386: at the 900-pixel minimum window every
+        search/action and filter control is mapped and inside
+        the window, even with every dropdown label maxed."""
+        if app.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError:
+            self.skipTest("No display available for Tk")
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                settings_path = Path(directory) / "settings.json"
+                settings_path.write_text("{}", encoding="utf-8")
+                with patch.object(app.LibraryApp, "_settings_file_path",
+                                 staticmethod(lambda: settings_path)):
+                    application = app.LibraryApp(root)
+                long_name = "A very long name that crowds the bar"
+                for control in (application.pack_filter,
+                                application.type_filter,
+                                application.diff_filter,
+                                application.playlist_filter):
+                    control.set_choices([long_name, "Other"])
+                    control.set_selected({long_name, "Other"})
+                    self.assertLessEqual(
+                        len(control.label_text()), 14)
+                # The minimum window size, DPI-scaled: 900x550
+                # at 100% scaling.
+                min_width, min_height = root.minsize()
+                root.geometry(f"{min_width}x{min_height}+0+0")
+                root.update()
+                controls = [
+                    application.search_entry,
+                    application.advanced_button,
+                    application.load_button,
+                    application.export_button,
+                    application._course_button,
+                    application.dist_button,
+                    application.pack_filter.button,
+                    application.type_filter.button,
+                    application.diff_filter.button,
+                    application.playlist_filter.button,
+                    application.scored_check,
+                    application.favorites_check,
+                ]
+                for control in controls:
+                    self.assertTrue(
+                        control.winfo_ismapped(),
+                        f"{control} is not mapped at 900px")
+                    self.assertLessEqual(
+                        control.winfo_rootx()
+                        + control.winfo_width(),
+                        root.winfo_rootx() + min_width,
+                        f"{control} extends past the minimum "
+                        "window width")
+                # Search and actions share row one; the filter
+                # controls share row two.
+                self.assertIs(application.advanced_button.master,
+                              application.search_entry.master)
+                self.assertIs(application.load_button.master,
+                              application.search_entry.master)
+                self.assertIs(application.dist_button.master,
+                              application.search_entry.master)
+                self.assertIs(application.scored_check.master,
+                              application.pack_filter.button.master)
+                self.assertIsNot(application.pack_filter.button.master,
+                                 application.search_entry.master)
         finally:
             root.destroy()
 

@@ -446,6 +446,10 @@ class LibraryApp:
         # delegates and the buttons read this attribute only when clicked,
         # and Tk delivers no click before mainloop (proposal 0014).
         self._loader = None  # the load/sync engine, built by _init_loader
+        self.advanced_button = None
+        self.export_button = None
+        self.scored_check = None
+        self.favorites_check = None
         self.pack_filter = None
         self.type_filter = None
         self.diff_filter = None
@@ -659,23 +663,56 @@ class LibraryApp:
         tk.Label(bar, text="Search", fg=theme.TEXT_MUTED, bg=theme.BG_WINDOW, font=theme.FONT_BODY).pack(side="left", padx=(0, scale_pixels(6, self._dpi_scale)))
         self.search_entry = self._entry(bar, "", self.search_var)
         self.search_entry.pack(side="left", fill="x", expand=True, padx=(0, scale_pixels(4, self._dpi_scale)))
-        self._button(bar, "Advanced…", self.advanced_search.open_dialog).pack(side="left", padx=(0, scale_pixels(8, self._dpi_scale)))
-        # The filter dropdowns (proposal 0032): a MultiSelectButton
-        # each, in the same filter-bar spots the comboboxes held.
-        # A user tick in one replaces that pick set and saves the
-        # settings at once (proposals 0006, 0032); a chart click or
-        # a load prune updates the controls silently through the
-        # filter subscription below.
+        self.advanced_button = self._button(
+            bar, "Advanced…", self.advanced_search.open_dialog)
+        self.advanced_button.pack(
+            side="left", padx=(0, scale_pixels(8, self._dpi_scale)))
+        self.load_button = self._button(
+            bar, "Load / refresh", self.load_data, primary=True)
+        self.load_button.pack(
+            side="left", padx=scale_pixels(4, self._dpi_scale))
+        self.export_button = self._button(
+            bar, "Export CSV", self.export_csv)
+        self.export_button.pack(
+            side="left", padx=scale_pixels(4, self._dpi_scale))
+        self._course_button = self._button(
+            bar, "Build course…", self.course_builder.open_dialog)
+        self._course_button.pack(
+            side="left", padx=scale_pixels(4, self._dpi_scale))
+        # The filter controls sit in a second row (issue #386):
+        # search and the action buttons keep the first row, so
+        # every control stays reachable at the 900-pixel minimum
+        # window width instead of the row overflowing and Tk
+        # leaving the rightmost buttons unmapped. The
+        # Distribution button still joins the first row further
+        # down. The frame packs after the first row and before
+        # the content frame below, which is what places it
+        # between them.
+        filter_bar = tk.Frame(
+            self.root, bg=theme.BG_WINDOW,
+            padx=scale_pixels(18, self._dpi_scale))
+        filter_bar.pack(
+            fill="x", pady=(0, scale_pixels(12, self._dpi_scale)))
+        # The filter dropdowns (proposals 0032, 0034): a
+        # MultiSelectButton each. A user tick in one replaces
+        # that pick set and saves the settings at once
+        # (proposals 0006, 0032); a chart click or a load prune
+        # updates the controls silently through the filter
+        # subscription below. Before any load their choices are
+        # empty and they show the saved picks' summary or their
+        # "All …" label; each delivery sets the choices.
         self.pack_filter = MultiSelectButton(
-            bar, choices=[], selected=self._initial_pack_picks,
+            filter_bar, choices=[],
+            selected=self._initial_pack_picks,
             empty_label="All packs",
             on_change=lambda picks: self._on_filter_pick_changed(
                 "pack", picks),
             button_factory=self._button, dpi_scale=self._dpi_scale)
         self.pack_filter.button.pack(
-            side="left", padx=scale_pixels(4, self._dpi_scale))
+            side="left", padx=(0, scale_pixels(4, self._dpi_scale)))
         self.type_filter = MultiSelectButton(
-            bar, choices=[], selected=self._initial_type_picks,
+            filter_bar, choices=[],
+            selected=self._initial_type_picks,
             empty_label="All types",
             on_change=lambda picks: self._on_filter_pick_changed(
                 "type", picks),
@@ -683,52 +720,41 @@ class LibraryApp:
         self.type_filter.button.pack(
             side="left", padx=scale_pixels(4, self._dpi_scale))
         self.diff_filter = MultiSelectButton(
-            bar, choices=[], selected=self._initial_difficulty_picks,
+            filter_bar, choices=[],
+            selected=self._initial_difficulty_picks,
             empty_label="All difficulties",
             on_change=lambda picks: self._on_filter_pick_changed(
                 "difficulty", picks),
             button_factory=self._button, dpi_scale=self._dpi_scale)
         self.diff_filter.button.pack(
             side="left", padx=scale_pixels(4, self._dpi_scale))
-        tk.Checkbutton(bar, text="Scored only", variable=self.scored_var, bg=theme.BG_WINDOW, fg=theme.TEXT_LABEL,
-                       activebackground=theme.BG_WINDOW, activeforeground=theme.TEXT_ON_ACCENT, selectcolor=theme.BG_INPUT,
-                       font=theme.FONT_BODY).pack(side="left", padx=scale_pixels(9, self._dpi_scale))
-        tk.Checkbutton(bar, text="Favorites only", variable=self.favorites_var,
-                       bg=theme.BG_WINDOW, fg=theme.TEXT_LABEL,
-                       activebackground=theme.BG_WINDOW,
-                       activeforeground=theme.TEXT_ON_ACCENT,
-                       selectcolor=theme.BG_INPUT,
-                       font=theme.FONT_BODY).pack(
-                           side="left", padx=scale_pixels(9, self._dpi_scale))
-        self.load_button = self._button(bar, "Load / refresh", self.load_data, primary=True)
-        self.load_button.pack(side="left", padx=scale_pixels(4, self._dpi_scale))
-        self._button(bar, "Export CSV", self.export_csv).pack(side="left", padx=scale_pixels(4, self._dpi_scale))
-        self._course_button = self._button(bar, "Build course…", self.course_builder.open_dialog)
-        self._course_button.pack(side="left", padx=scale_pixels(4, self._dpi_scale))
-        # The playlist dropdown (Proposal 0034) sits in a second
-        # filter row: the first row already overflows the minimum
-        # window width, so a fourth dropdown there would push
-        # reachable controls off the edge (Q5). Before any load its
-        # choices are empty and it shows the saved picks' summary
-        # or "All playlists"; each delivery sets the loaded
-        # profile's names. The frame packs after the first row and
-        # before the content frame below, which is what places it
-        # between them; the Distribution button still joins the
-        # first row further down.
-        playlist_bar = tk.Frame(
-            self.root, bg=theme.BG_WINDOW,
-            padx=scale_pixels(18, self._dpi_scale))
-        playlist_bar.pack(
-            fill="x", pady=(0, scale_pixels(12, self._dpi_scale)))
         self.playlist_filter = MultiSelectButton(
-            playlist_bar, choices=[],
+            filter_bar, choices=[],
             selected=self._initial_playlist_picks,
             empty_label="All playlists",
             on_change=lambda picks: self._on_filter_pick_changed(
                 "playlist", picks),
             button_factory=self._button, dpi_scale=self._dpi_scale)
         self.playlist_filter.button.pack(
-            side="left", padx=(0, scale_pixels(4, self._dpi_scale)))
+            side="left", padx=scale_pixels(4, self._dpi_scale))
+        self.scored_check = tk.Checkbutton(
+            filter_bar, text="Scored only",
+            variable=self.scored_var, bg=theme.BG_WINDOW,
+            fg=theme.TEXT_LABEL,
+            activebackground=theme.BG_WINDOW,
+            activeforeground=theme.TEXT_ON_ACCENT,
+            selectcolor=theme.BG_INPUT, font=theme.FONT_BODY)
+        self.scored_check.pack(
+            side="left", padx=scale_pixels(9, self._dpi_scale))
+        self.favorites_check = tk.Checkbutton(
+            filter_bar, text="Favorites only",
+            variable=self.favorites_var, bg=theme.BG_WINDOW,
+            fg=theme.TEXT_LABEL,
+            activebackground=theme.BG_WINDOW,
+            activeforeground=theme.TEXT_ON_ACCENT,
+            selectcolor=theme.BG_INPUT, font=theme.FONT_BODY)
+        self.favorites_check.pack(
+            side="left", padx=scale_pixels(9, self._dpi_scale))
         # The filter pipeline (proposal 0009 Step 5): constructed once the search bar
         # widgets it takes exist. It installs the variable traces itself; the app
         # subscribes the table refresh to its change notification.

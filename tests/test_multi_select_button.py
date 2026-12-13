@@ -406,7 +406,7 @@ class MultiSelectButtonTests(unittest.TestCase):
     def test_long_pick_name_is_truncated_on_the_button(self):
         long_name = "A very long pack name that crowds the bar"
         control = self._control(choices=[long_name], selected={long_name})
-        self.assertLessEqual(len(control.label_text()), 24)
+        self.assertLessEqual(len(control.label_text()), 14)
         self.assertTrue(control.label_text().endswith("…"))
         # The tooltip keeps the full name.
         self.assertEqual(control.tooltip_text(), long_name)
@@ -415,7 +415,7 @@ class MultiSelectButtonTests(unittest.TestCase):
         control = self._control(
             choices=[long_name, "Pack2"],
             selected={long_name, "Pack2"})
-        self.assertLessEqual(len(control.label_text()), 24)
+        self.assertLessEqual(len(control.label_text()), 14)
         self.assertTrue(control.label_text().endswith("… +1"))
         self.assertEqual(
             control.tooltip_text(), f"{long_name}, Pack2")

@@ -49,8 +49,10 @@ _MAX_POPUP_WIDTH = 420
 _TOOLTIP_DELAY_MS = 500
 # The longest button label, in characters; a longer pick is
 # truncated with an ellipsis (the tooltip keeps the full name),
-# so a long pack name cannot crowd out the filter bar.
-_MAX_LABEL_CHARS = 24
+# so a long pack name cannot crowd out the filter bar. 14 keeps
+# the filter row inside the 900-pixel minimum window even with
+# every dropdown's label maxed (issue #386).
+_MAX_LABEL_CHARS = 14
 
 
 def _plain_button(parent, text, command):

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- At the smallest window size, some buttons were cut off or missing entirely: the search row asked for more width than the 900-pixel minimum window has, so **Export CSV**, **Build course…**, and the Distribution toggle could be unreachable. The filter controls now sit together on a second row under the search and action buttons, and a long pick name on a filter button is shortened sooner (hovering still shows the full picks), so every control stays reachable at the minimum size. (Issue #386.)
+
 ### Documentation
 
 - The README is now a short overview with install instructions; the full user documentation moved to `docs/USER_GUIDE.md` and the development notes to `docs/DEVELOPMENT.md`. (Issue #353.)
