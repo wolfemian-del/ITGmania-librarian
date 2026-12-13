@@ -10,6 +10,7 @@ from itgmania_library import library_course
 from itgmania_library import row_tints
 from itgmania_library import theme
 from itgmania_library.course_builder import CourseBuilder
+from itgmania_library.library_fonts import load_fonts
 from itgmania_library.window_placement import WindowPlacement
 from tests.window_fakes import main_window_fake, no_work_area, settle_opening
 
@@ -44,6 +45,7 @@ def make_builder(entries=(), library_rows=()):
     builder._chart_choices = None
     builder._display_order_rows = None
     builder._dialog_status_var = Mock()
+    builder._status_text = None
     builder._preview_labels = []
     builder._buttons = {}
     builder._move_menu = None
@@ -989,6 +991,15 @@ class CourseQueueHelperTests(unittest.TestCase):
                          ["A", "A", "B", "C", "C"])
         builder.tree.selection_set.assert_called_once_with("1", "4")
 
+    def test_duplicate_copy_is_equal_but_not_the_same_object(self):
+        builder = self._builder(["A"])
+        builder.tree.selection.return_value = ("0",)
+        builder.duplicate_entries()
+        self.assertEqual(builder.entries[0], builder.entries[1])
+        self.assertIsNot(builder.entries[0], builder.entries[1])
+        builder.entries[1]["Title"] = "Changed"
+        self.assertEqual(builder.entries[0]["Title"], "A")
+
     def test_duplicate_without_selection_keeps_undo_memory(self):
         builder = self._builder(["A", "B"])
         self._remove_first(builder)
@@ -1245,19 +1256,22 @@ class CourseBulkAddTests(unittest.TestCase):
         self.assertEqual(builder.entries[-1]["Title"], "New")
         self.assertIn("from New list", self._status(builder))
 
-        # Chart choices are read when the ask dialog opens.
-        state["picks"] = (frozenset(), frozenset({"Hard"}))
-        state["choices"] = (["dance-double"], ["Hard"])
-        asked_choices = []
-        real_ask = builder._ask_chart_choice
-
-        def ask(type_picks, difficulty_picks, on_choice):
-            asked_choices.append(builder._chart_choices())
-            on_choice(frozenset({"dance-single"}), difficulty_picks)
-
-        builder._ask_chart_choice = ask
+        # Display order is observable: a wildcard add follows the
+        # current table sort, and reversing it reverses the add.
+        state["records"] = [Record("wildcard", "PackA/*", "PackA")]
+        state["picks"] = (frozenset({"dance-single"}),
+                          frozenset({"Hard"}))
+        state["library"] = [queue_row("A"), queue_row("B")]
+        state["display"] = [queue_row("B"), queue_row("A")]
         builder._add_playlist_named("New list")
-        self.assertEqual(asked_choices, [(["dance-double"], ["Hard"])])
+        self.assertEqual(
+            [row["Title"] for row in builder.entries[-2:]], ["B", "A"])
+        state["display"] = [queue_row("A"), queue_row("B")]
+        builder._add_playlist_named("New list")
+        self.assertEqual(
+            [row["Title"] for row in builder.entries[-2:]], ["A", "B"])
+        # Chart choices liveness through the real ask dialog is
+        # pinned live in CourseBuilderLayoutTests.
 
 
 class CoursePreviewTests(unittest.TestCase):
@@ -1302,8 +1316,15 @@ class CoursePreviewTests(unittest.TestCase):
         lines = self._lines(builder)
         self.assertEqual(len(lines), 3)  # + summary = 4 reserved lines
         self.assertIn("Mixed chart types", lines[0])
-        self.assertTrue(lines[2].startswith("and "))
-        self.assertIn("more issues", lines[2])
+        self.assertEqual(lines[2], "and 1 more issues")
+        colors = [label.configure.call_args.kwargs["fg"]
+                  for label in builder._preview_labels]
+        self.assertEqual(colors[0], theme.TEXT_MUTED)  # confirm, not blocking
+        builder.entries[0]["Course path"] = "PackA/A // unsafe"
+        builder.refresh_queue()
+        colors = [label.configure.call_args.kwargs["fg"]
+                  for label in builder._preview_labels]
+        self.assertEqual(colors[0], theme.TEXT_ERROR)  # blocking first
 
     def test_preview_recomputes_on_helper_and_reload_keep(self):
         library = [queue_row("A"), queue_row("B")]
@@ -1316,13 +1337,14 @@ class CoursePreviewTests(unittest.TestCase):
         # the selection is preserved.
         builder._library_rows = lambda: [queue_row("A")]
         builder.tree.selection.return_value = ("1",)
+        builder.tree.selection_set.reset_mock()
         mock_mb = Mock()
         mock_mb.askyesno.return_value = False
         with patch.object(course_builder, "messagebox", mock_mb):
             builder.on_library_reloaded()
         self.assertTrue(any("no longer in the library" in line
                             for line in self._lines(builder)))
-        builder.tree.selection_set.assert_called_with("1")
+        builder.tree.selection_set.assert_called_once_with("1")
 
     def test_ambiguity_save_listing_capped_at_twenty(self):
         entries = []
@@ -1408,8 +1430,12 @@ class CourseBuilderLayoutTests(unittest.TestCase):
             root = course_builder.tk.Tk()
         except course_builder.tk.TclError:
             self.skipTest("No display available for Tk")
-        theme.apply_fonts(barlow=True, wendy=True)
+        loaded = load_fonts()
+        theme.apply_fonts(barlow=loaded.barlow, wendy=loaded.wendy)
         self.addCleanup(theme.apply_fonts, barlow=False, wendy=False)
+        style = course_builder.ttk.Style(root)
+        style.configure("Treeview", rowheight=theme.TABLE_ROW_HEIGHT,
+                        font=theme.FONT_BODY)
         self.addCleanup(root.destroy)
         tk = course_builder.tk
 
@@ -1471,3 +1497,128 @@ class CourseBuilderLayoutTests(unittest.TestCase):
         self.assertTrue(bbox, "third queue row is not visible")
         self.assertLessEqual(bbox[1] + bbox[3],
                              builder.tree.winfo_height())
+        # A long Not matched report scrolls in its capped box and
+        # must not push any button off the minimum-size window.
+        long_lines = ", ".join(
+            f"Some Long Pack Name {i}/Some Long Song Title {i}"
+            for i in range(20))
+        builder._set_dialog_status(
+            f"Added 0 charts from Mine.\nNot matched: {long_lines}")
+        root.update_idletasks()
+        root.update()
+        self.assertEqual(int(builder._status_text.cget("height")), 3)
+        for text, button in builder._buttons.items():
+            self.assertTrue(button.winfo_ismapped(), text)
+            self.assertGreaterEqual(button.winfo_width(),
+                                    button.winfo_reqwidth(), text)
+            self.assertGreaterEqual(button.winfo_height(),
+                                    button.winfo_reqheight(), text)
+
+
+    def test_real_picker_ask_dialog_and_move_menu_live(self):
+        """Live Tk: picker picks the chosen playlist (not always the
+        first), the ask dialog offers the current chart choices and
+        Any resolves to no restriction, Move to menu entries move to
+        the named ends, and the picker holds a grab while open."""
+        if course_builder.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = course_builder.tk.Tk()
+        except course_builder.tk.TclError:
+            self.skipTest("No display available for Tk")
+        self.addCleanup(root.destroy)
+        tk = course_builder.tk
+        ttk = course_builder.ttk
+
+        def factory(parent, text, command, primary=False):
+            return tk.Button(parent, text=text, command=command,
+                             font=theme.FONT_BODY_BOLD)
+
+        library = [queue_row("A"), queue_row("B")]
+        library[1]["Type"] = "dance-double"
+        records = {"First": [playlist_record("PackA", "A")],
+                   "Second": [playlist_record("PackA", "B")]}
+        choices = {"value": (["dance-single"], ["Hard"])}
+        builder = CourseBuilder(
+            parent=root, status=tk.StringVar(), button_factory=factory,
+            selected_rows=lambda: [], library_rows=lambda: list(library),
+            filtered_rows=lambda: list(library),
+            playlist_names=lambda: ["First", "Second"],
+            playlist_records=lambda name: records[name],
+            chart_picks=lambda: (frozenset({"dance-double"}),
+                                 frozenset({"Hard"})),
+            chart_choices=lambda: choices["value"],
+            display_order_rows=lambda: list(library))
+        builder.open_dialog()
+        root.update()
+
+        def descendants(widget):
+            found = []
+            for child in widget.winfo_children():
+                found.append(child)
+                found.extend(descendants(child))
+            return found
+
+        def dialog_widgets():
+            tops = [w for w in descendants(root)
+                    if isinstance(w, tk.Toplevel) and w is not builder.window]
+            self.assertEqual(len(tops), 1)
+            return tops[0], descendants(tops[0])
+
+        # Picker: choose the second playlist; grab is held.
+        builder.add_playlist()
+        root.update()
+        picker, widgets = dialog_widgets()
+        self.assertEqual(str(picker.grab_current()), str(picker))
+        listbox = next(w for w in widgets if isinstance(w, tk.Listbox))
+        listbox.selection_clear(0, "end")
+        listbox.selection_set(1)
+        next(w for w in widgets
+             if isinstance(w, tk.Button) and w.cget("text") == "Add").invoke()
+        root.update()
+        self.assertEqual([r["Title"] for r in builder.entries], ["B"])
+
+        # Ask dialog: choices changed after construction are offered;
+        # Any adds every type, a named choice restricts to it.
+        choices["value"] = (["dance-single", "dance-double"], ["Hard"])
+        builder._chart_picks = lambda: (frozenset(), frozenset({"Hard"}))
+        records["Second"] = [playlist_record("PackA", "A"),
+                             playlist_record("PackA", "B")]
+        builder._add_playlist_named("Second")
+        root.update()
+        _ask, widgets = dialog_widgets()
+        combo = next(w for w in widgets if isinstance(w, ttk.Combobox))
+        self.assertEqual(list(combo.cget("values")),
+                         ["Any", "dance-single", "dance-double"])
+        combo.set("dance-single")
+        next(w for w in widgets
+             if isinstance(w, tk.Button) and w.cget("text") == "Add").invoke()
+        root.update()
+        self.assertEqual(builder.entries[-1]["Title"], "A")
+        self.assertEqual(len(builder.entries), 2)  # B (double) not added
+
+        # Any resolves to no restriction, not a literal "Any" type.
+        builder._add_playlist_named("Second")
+        root.update()
+        _ask, widgets = dialog_widgets()
+        combo = next(w for w in widgets if isinstance(w, ttk.Combobox))
+        combo.set("Any")
+        next(w for w in widgets
+             if isinstance(w, tk.Button) and w.cget("text") == "Add").invoke()
+        root.update()
+        self.assertEqual([r["Title"] for r in builder.entries[-2:]],
+                         ["A", "B"])
+        builder.entries = builder.entries[:2]
+        builder.refresh_queue()
+
+        # Move to menu: top and bottom are not swapped.
+        builder.tree.selection_set("1")
+        builder._move_menu.invoke(0)  # Move to top
+        root.update()
+        self.assertEqual([r["Title"] for r in builder.entries],
+                         ["A", "B"])
+        builder.tree.selection_set("0")
+        builder._move_menu.invoke(1)  # Move to bottom
+        root.update()
+        self.assertEqual([r["Title"] for r in builder.entries],
+                         ["B", "A"])

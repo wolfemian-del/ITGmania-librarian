@@ -10,10 +10,11 @@ from __future__ import annotations
 import re
 try:
     import tkinter as tk
-    from tkinter import filedialog, messagebox, ttk
+    from tkinter import filedialog, font as tkfont, messagebox, ttk
 except ImportError:
     tk = None
     filedialog = None
+    tkfont = None
     messagebox = None
     ttk = None
 
@@ -111,6 +112,7 @@ class CourseBuilder:
         # (Proposal 0035), built in open_dialog; the report text
         # persists until the next add replaces it.
         self._dialog_status_var = None
+        self._status_text = None
         self._preview_labels = []
         self._buttons = {}
         self._move_menu = None
@@ -143,7 +145,7 @@ class CourseBuilder:
         self.entries: list[dict] = []
         self._last_removal = None  # a reopened window starts a fresh queue, with nothing to undo
 
-        side_pad = scale_pixels(18, self._dpi_scale)
+        side_pad = scale_pixels(12, self._dpi_scale)
         tk.Label(window, text="Build a new course", fg=theme.TEXT_TITLE,
                  bg=theme.BG_WINDOW, font=theme.FONT_COURSE_TITLE).pack(
                      anchor="w", padx=side_pad,
@@ -201,7 +203,7 @@ class CourseBuilder:
         self.tree.bind("<Control-z>", self._undo_on_key)
         self.tree.bind("<Control-Z>", self._undo_on_key)
 
-        gap = scale_pixels(8, self._dpi_scale)
+        gap = scale_pixels(6, self._dpi_scale)
         self._buttons = {}
 
         def make_button(parent, text, command, primary=False, enabled=True):
@@ -213,7 +215,7 @@ class CourseBuilder:
 
         # Row 1: the three add sources, then the save actions.
         row1 = tk.Frame(window, bg=theme.BG_WINDOW, padx=side_pad,
-                        pady=scale_pixels(6, self._dpi_scale))
+                        pady=scale_pixels(3, self._dpi_scale))
         make_button(row1, "Add selected charts", self.add_selected,
                     primary=True).pack(side="left")
         make_button(row1, "Add filtered", self.add_filtered,
@@ -235,7 +237,7 @@ class CourseBuilder:
         # as two buttons the row measured wider than the minimum
         # window (Proposal 0035).
         row2 = tk.Frame(window, bg=theme.BG_WINDOW, padx=side_pad,
-                        pady=scale_pixels(6, self._dpi_scale))
+                        pady=scale_pixels(3, self._dpi_scale))
         make_button(row2, "Remove", self.remove_entries).pack(side="left")
         make_button(row2, "Undo remove", self.undo_remove).pack(
             side="left", padx=(gap, 0))
@@ -264,36 +266,47 @@ class CourseBuilder:
         self.count_var = tk.StringVar(value="0 charts · 0:00 total")
         summary = tk.Label(preview, textvariable=self.count_var,
                            fg=theme.TEXT_MUTED, bg=theme.BG_WINDOW,
-                           font=theme.FONT_BODY, anchor="w")
+                           font=theme.FONT_SMALL, anchor="w")
         summary.pack(fill="x")
         self._preview_labels = []
         for _ in range(3):
             label = tk.Label(preview, text="", fg=theme.TEXT_MUTED,
-                             bg=theme.BG_WINDOW, font=theme.FONT_BODY,
+                             bg=theme.BG_WINDOW, font=theme.FONT_SMALL,
                              anchor="w")
             label.pack(fill="x")
             self._preview_labels.append(label)
 
-        # The dialog's own status line: add reports land here, where
+        # The dialog's own status report: add reports land here, where
         # the builder cannot cover them, not in the main window's
         # status variable and not in a message box (Proposal 0035).
+        # A read-only text box capped at three lines with a scrollbar:
+        # a long "Not matched" list scrolls inside it instead of
+        # growing until it pushes the add/save buttons off the
+        # minimum-size window (PR #390 panel).
         self._dialog_status_var = tk.StringVar(value="")
-        status_label = tk.Label(
-            window, textvariable=self._dialog_status_var,
+        status_frame = tk.Frame(window, bg=theme.BG_WINDOW)
+        status_text = tk.Text(
+            status_frame, height=1, wrap="word",
             fg=theme.TEXT_MUTED, bg=theme.BG_WINDOW,
-            font=theme.FONT_BODY, anchor="w", justify="left",
-            wraplength=scale_pixels(664, self._dpi_scale))
-        self._status_label = status_label
+            font=theme.FONT_SMALL, relief="flat", borderwidth=0,
+            highlightthickness=0, padx=0, pady=0,
+            insertwidth=0, takefocus=0)
+        status_scroll = ttk.Scrollbar(
+            status_frame, orient="vertical", command=status_text.yview)
+        status_text.configure(yscrollcommand=status_scroll.set,
+                              state="disabled")
+        status_text.grid(row=0, column=0, sticky="ew")
+        status_scroll.grid(row=0, column=1, sticky="ns")
+        status_frame.grid_columnconfigure(0, weight=1)
+        # The scrollbar's own requested height would otherwise
+        # inflate the frame past the capped text height.
+        status_frame.grid_propagate(False)
+        status_frame.configure(
+            height=scale_pixels(20, self._dpi_scale))
+        self._status_text = status_text
+        self._status_frame = status_frame
 
-        def _wrap_status(event):
-            if event.widget is window:
-                status_label.configure(
-                    wraplength=max(scale_pixels(100, self._dpi_scale),
-                                   event.width - 2 * side_pad))
-
-        window.bind("<Configure>", _wrap_status)
-
-        status_label.pack(side="bottom", fill="x", padx=side_pad,
+        status_frame.pack(side="bottom", fill="x", padx=side_pad,
                           pady=(0, scale_pixels(8, self._dpi_scale)))
         preview.pack(side="bottom", fill="x")
         row2.pack(side="bottom", fill="x")
@@ -482,6 +495,9 @@ class CourseBuilder:
             side="right", padx=(0, scale_pixels(8, self._dpi_scale)))
         listbox.bind("<Double-Button-1>", choose)
         dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        # Modal while open: a second click on Add playlist... must
+        # not stack a second picker behind this one.
+        dialog.grab_set()
         dialog.focus_force()
         listbox.focus_set()
 
@@ -572,6 +588,7 @@ class CourseBuilder:
         self._button(buttons, "Add", choose, primary=True).pack(
             side="right", padx=(0, scale_pixels(8, self._dpi_scale)))
         dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        dialog.grab_set()
         dialog.focus_force()
 
     def _expand_and_add(self, name, records, type_picks, difficulty_picks):
@@ -666,9 +683,41 @@ class CourseBuilder:
             label.configure(text=text, fg=color)
 
     def _set_dialog_status(self, text):
-        """Put an add report on the dialog's own status line."""
+        """Put an add report in the dialog's capped status box."""
         if getattr(self, "_dialog_status_var", None) is not None:
             self._dialog_status_var.set(text)
+        widget = getattr(self, "_status_text", None)
+        if widget is None:
+            return
+        try:
+            if not widget.winfo_exists():
+                return
+        except Exception:
+            return
+        widget.configure(state="normal")
+        widget.delete("1.0", "end")
+        widget.insert("1.0", text)
+        widget.configure(state="disabled")
+        widget.yview_moveto(0)
+        # Grow to the wrapped report, capped at three lines; the
+        # rest scrolls. Height is set after idle so wrapping uses
+        # the box's real width.
+        def _cap_height():
+            try:
+                if not widget.winfo_exists():
+                    return
+                lines = widget.count("1.0", "end-1c", "displaylines")
+                count = lines[0] if lines else 1
+                capped = max(1, min(3, count))
+                widget.configure(height=capped)
+                line_height = tkfont.Font(
+                    font=theme.FONT_SMALL).metrics("linespace")
+                frame = getattr(self, "_status_frame", None)
+                if frame is not None:
+                    frame.configure(height=capped * line_height + 2)
+            except Exception:
+                pass
+        widget.after_idle(_cap_height)
 
     def _remove_on_key(self, _event=None):
         self.remove_entries()
@@ -755,7 +804,7 @@ class CourseBuilder:
         if not selected:
             return
         for index in reversed(selected):
-            self.entries.insert(index + 1, self.entries[index])
+            self.entries.insert(index + 1, dict(self.entries[index]))
         copies = [index + 1 + rank for rank, index in enumerate(selected)]
         self._last_removal = None  # the queue changed, so positions no longer apply
         self.refresh_queue(copies)
