@@ -10,11 +10,10 @@ from __future__ import annotations
 import re
 try:
     import tkinter as tk
-    from tkinter import filedialog, font as tkfont, messagebox, ttk
+    from tkinter import filedialog, messagebox, ttk
 except ImportError:
     tk = None
     filedialog = None
-    tkfont = None
     messagebox = None
     ttk = None
 
@@ -113,6 +112,8 @@ class CourseBuilder:
         # persists until the next add replaces it.
         self._dialog_status_var = None
         self._status_text = None
+        self._status_scroll = None
+        self._status_width = None
         self._preview_labels = []
         self._buttons = {}
         self._move_menu = None
@@ -149,7 +150,7 @@ class CourseBuilder:
         tk.Label(window, text="Build a new course", fg=theme.TEXT_TITLE,
                  bg=theme.BG_WINDOW, font=theme.FONT_COURSE_TITLE).pack(
                      anchor="w", padx=side_pad,
-                     pady=(scale_pixels(10, self._dpi_scale),
+                     pady=(scale_pixels(4, self._dpi_scale),
                            scale_pixels(2, self._dpi_scale)))
         tk.Label(window,
                  text="Select charts in the library, then add them "
@@ -157,10 +158,10 @@ class CourseBuilder:
                  fg=theme.TEXT_MUTED, bg=theme.BG_WINDOW,
                  font=theme.FONT_BODY).pack(
                      anchor="w", padx=side_pad,
-                     pady=(0, scale_pixels(6, self._dpi_scale)))
+                     pady=(0, scale_pixels(2, self._dpi_scale)))
 
         title_row = tk.Frame(window, bg=theme.BG_WINDOW, padx=scale_pixels(18, self._dpi_scale))
-        title_row.pack(fill="x", pady=(0, scale_pixels(6, self._dpi_scale)))
+        title_row.pack(fill="x", pady=(0, scale_pixels(2, self._dpi_scale)))
         tk.Label(title_row, text="Course title", width=13, anchor="w", fg=theme.TEXT_FIELD_LABEL, bg=theme.BG_WINDOW,
                  font=theme.FONT_BODY).pack(side="left")
         self.title_var = tk.StringVar()
@@ -215,7 +216,7 @@ class CourseBuilder:
 
         # Row 1: the three add sources, then the save actions.
         row1 = tk.Frame(window, bg=theme.BG_WINDOW, padx=side_pad,
-                        pady=scale_pixels(3, self._dpi_scale))
+                        pady=scale_pixels(1, self._dpi_scale))
         make_button(row1, "Add selected charts", self.add_selected,
                     primary=True).pack(side="left")
         make_button(row1, "Add filtered", self.add_filtered,
@@ -237,7 +238,7 @@ class CourseBuilder:
         # as two buttons the row measured wider than the minimum
         # window (Proposal 0035).
         row2 = tk.Frame(window, bg=theme.BG_WINDOW, padx=side_pad,
-                        pady=scale_pixels(3, self._dpi_scale))
+                        pady=scale_pixels(1, self._dpi_scale))
         make_button(row2, "Remove", self.remove_entries).pack(side="left")
         make_button(row2, "Undo remove", self.undo_remove).pack(
             side="left", padx=(gap, 0))
@@ -295,19 +296,24 @@ class CourseBuilder:
             status_frame, orient="vertical", command=status_text.yview)
         status_text.configure(yscrollcommand=status_scroll.set,
                               state="disabled")
-        status_text.grid(row=0, column=0, sticky="ew")
-        status_scroll.grid(row=0, column=1, sticky="ns")
-        status_frame.grid_columnconfigure(0, weight=1)
-        # The scrollbar's own requested height would otherwise
-        # inflate the frame past the capped text height.
-        status_frame.grid_propagate(False)
-        status_frame.configure(
-            height=scale_pixels(20, self._dpi_scale))
+        # Pack the text and place the scrollbar over a reserved
+        # gutter: sharing a grid row let the scrollbar's requested
+        # height centre and clip the text inside the capped frame
+        # (PR #390 Revision 1 panel). The gutter stays reserved
+        # when the scrollbar is hidden, so wrapping does not
+        # change as it comes and goes.
+        status_text.pack(
+            fill="x", padx=(0, scale_pixels(18, self._dpi_scale)))
         self._status_text = status_text
+        self._status_scroll = status_scroll
         self._status_frame = status_frame
+        self._status_width = None
+        # A report set in a wide window wraps to fewer lines than
+        # the same report narrowed; recount when the width moves.
+        status_text.bind("<Configure>", self._status_resized)
 
         status_frame.pack(side="bottom", fill="x", padx=side_pad,
-                          pady=(0, scale_pixels(8, self._dpi_scale)))
+                          pady=(0, scale_pixels(4, self._dpi_scale)))
         preview.pack(side="bottom", fill="x")
         row2.pack(side="bottom", fill="x")
         row1.pack(side="bottom", fill="x")
@@ -699,25 +705,51 @@ class CourseBuilder:
         widget.insert("1.0", text)
         widget.configure(state="disabled")
         widget.yview_moveto(0)
-        # Grow to the wrapped report, capped at three lines; the
-        # rest scrolls. Height is set after idle so wrapping uses
-        # the box's real width.
-        def _cap_height():
-            try:
-                if not widget.winfo_exists():
-                    return
-                lines = widget.count("1.0", "end-1c", "displaylines")
-                count = lines[0] if lines else 1
-                capped = max(1, min(3, count))
+        # Height is fitted after idle so wrapping uses the box's
+        # real width.
+        widget.after_idle(self._fit_status_height)
+
+    def _status_resized(self, event):
+        """Refit the status box when its width changes.
+
+        Height changes also fire <Configure>; only a width change
+        can change the wrapped line count, so those are the only
+        ones acted on — that also keeps the refit from looping.
+        """
+        if event.width == getattr(self, "_status_width", None):
+            return
+        self._status_width = event.width
+        self._fit_status_height()
+
+    def _fit_status_height(self):
+        """Grow the status box to its report, capped at 3 lines.
+
+        The rest scrolls, and the scrollbar shows only when there
+        is something to scroll. displaylines counts the line
+        breaks crossed, not the lines: one line is None, two
+        lines is (1,) — hence the +1 (PR #390 Revision 1 panel).
+        """
+        widget = getattr(self, "_status_text", None)
+        if widget is None:
+            return
+        try:
+            if not widget.winfo_exists():
+                return
+            lines = widget.count("1.0", "end-1c", "displaylines")
+            count = (lines[0] if isinstance(lines, tuple)
+                     else lines or 0) + 1
+            capped = max(1, min(3, count))
+            if int(widget.cget("height")) != capped:
                 widget.configure(height=capped)
-                line_height = tkfont.Font(
-                    font=theme.FONT_SMALL).metrics("linespace")
-                frame = getattr(self, "_status_frame", None)
-                if frame is not None:
-                    frame.configure(height=capped * line_height + 2)
-            except Exception:
-                pass
-        widget.after_idle(_cap_height)
+            scroll = getattr(self, "_status_scroll", None)
+            if scroll is not None:
+                if count > capped:
+                    scroll.place(relx=1.0, rely=0, relheight=1.0,
+                                 anchor="ne")
+                else:
+                    scroll.place_forget()
+        except Exception:
+            pass
 
     def _remove_on_key(self, _event=None):
         self.remove_entries()

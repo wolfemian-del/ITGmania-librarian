@@ -46,6 +46,8 @@ def make_builder(entries=(), library_rows=()):
     builder._display_order_rows = None
     builder._dialog_status_var = Mock()
     builder._status_text = None
+    builder._status_scroll = None
+    builder._status_width = None
     builder._preview_labels = []
     builder._buttons = {}
     builder._move_menu = None
@@ -1467,6 +1469,46 @@ class CourseBuilderLayoutTests(unittest.TestCase):
         window = builder.window
         self.assertEqual((window.winfo_width(), window.winfo_height()),
                          (700, 440))
+        # The one-line report is shown in full inside its frame,
+        # with no scrollbar: the Revision 1 box clipped it to a
+        # sliver and hid a second line entirely.
+        def assert_status(lines, logical=None):
+            root.update_idletasks()
+            root.update()
+            text = builder._status_text
+            self.assertEqual(int(text.cget("height")), lines)
+            for index in range(logical or lines):
+                self.assertTrue(text.dlineinfo(f"{index + 1}.0"),
+                                f"status line {index + 1} not visible")
+            # The last character's display line is visible too
+            # (a wrapped report has one logical line).
+            self.assertTrue(text.dlineinfo("end-1c"))
+            self.assertGreaterEqual(text.winfo_y(), 0)
+            self.assertLessEqual(
+                text.winfo_y() + text.winfo_height(),
+                builder._status_frame.winfo_height())
+            self.assertGreaterEqual(text.winfo_height(),
+                                    text.winfo_reqheight())
+
+        assert_status(1)
+        self.assertFalse(builder._status_scroll.winfo_ismapped())
+        builder._set_dialog_status(
+            "Added 1 charts from Mine.\n"
+            "Not matched: PackA/Missing Song")
+        assert_status(2)
+        self.assertFalse(builder._status_scroll.winfo_ismapped())
+        # A wrapped report refits when the window width changes:
+        # two lines at the minimum, one when widened, two again
+        # when narrowed back.
+        builder._set_dialog_status(
+            "Added 6 charts from Mine. " + "word " * 25)
+        assert_status(2, logical=1)
+        builder.window.geometry("1100x440+0+0")
+        assert_status(1)
+        builder.window.geometry("700x440+0+0")
+        assert_status(2, logical=1)
+        builder._set_dialog_status("Added 6 charts from Mine.")
+        assert_status(1)
         rects = {}
         for text, button in builder._buttons.items():
             self.assertTrue(button.winfo_ismapped(), text)
@@ -1507,6 +1549,7 @@ class CourseBuilderLayoutTests(unittest.TestCase):
         root.update_idletasks()
         root.update()
         self.assertEqual(int(builder._status_text.cget("height")), 3)
+        self.assertTrue(builder._status_scroll.winfo_ismapped())
         for text, button in builder._buttons.items():
             self.assertTrue(button.winfo_ismapped(), text)
             self.assertGreaterEqual(button.winfo_width(),
@@ -1586,7 +1629,9 @@ class CourseBuilderLayoutTests(unittest.TestCase):
                              playlist_record("PackA", "B")]
         builder._add_playlist_named("Second")
         root.update()
-        _ask, widgets = dialog_widgets()
+        ask, widgets = dialog_widgets()
+        # The ask dialog holds a grab while open, like the picker.
+        self.assertEqual(str(ask.grab_current()), str(ask))
         combo = next(w for w in widgets if isinstance(w, ttk.Combobox))
         self.assertEqual(list(combo.cget("values")),
                          ["Any", "dance-single", "dance-double"])
@@ -1608,6 +1653,29 @@ class CourseBuilderLayoutTests(unittest.TestCase):
         root.update()
         self.assertEqual([r["Title"] for r in builder.entries[-2:]],
                          ["A", "B"])
+        builder.entries = builder.entries[:2]
+        builder.refresh_queue()
+
+        # A dimension already picked is not asked about and is
+        # not overridden: Type stays dance-double, only the
+        # empty Difficulty dimension is asked.
+        builder._chart_picks = lambda: (frozenset({"dance-double"}),
+                                        frozenset())
+        builder._add_playlist_named("Second")
+        root.update()
+        ask, widgets = dialog_widgets()
+        self.assertEqual(str(ask.grab_current()), str(ask))
+        combos = [w for w in widgets if isinstance(w, ttk.Combobox)]
+        self.assertEqual(len(combos), 1)
+        self.assertEqual(list(combos[0].cget("values")),
+                         ["Any", "Hard"])
+        combos[0].set("Hard")
+        next(w for w in widgets
+             if isinstance(w, tk.Button) and w.cget("text") == "Add").invoke()
+        root.update()
+        # Only B (the double) was added; A (single) stayed out.
+        self.assertEqual([r["Title"] for r in builder.entries],
+                         ["B", "A", "B"])
         builder.entries = builder.entries[:2]
         builder.refresh_queue()
 
