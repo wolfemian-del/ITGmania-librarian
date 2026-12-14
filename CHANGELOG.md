@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Courses
+
+- The course builder can now build a queue from your lists, not just the table selection: **Add filtered** queues everything the current filter shows in table order, and **Add playlist…** queues a playlist's songs in the playlist file's order, picking charts by your Type and Difficulty filter picks (asking once, single choice or Any, when either is unset — the search box, Scored only, and Favorites only do not narrow a playlist add). Duplicates are kept, **Add filtered** and **Add playlist…** ask first when adding over 100 charts, and every playlist add reports "Added N charts" on the dialog's status line with any entries that matched nothing listed. **Duplicate**, **Move to ▾** (top/bottom), and **Clear** join the queue controls, and a live validation preview under the queue shows mixed types, ambiguous entries, duplicates, and entries changed or no longer in the library as you build, instead of only at save time; the ambiguous-entries save dialog now lists at most 20 plus "and N more". The dialog's controls also stay reachable at its smallest size, where they could previously be squeezed out. (Proposal 0035.)
+
 ### Fixed
 
 - At the smallest window size, some buttons were cut off or missing entirely: the search row asked for more width than the 900-pixel minimum window has, so **Export CSV**, **Build course…**, and the Distribution toggle could be unreachable. The filter controls now sit together on a second row under the search and action buttons, and a long pick name on a filter button is shortened sooner (hovering still shows the full picks), so every control stays reachable at the minimum size. (Issue #386.)

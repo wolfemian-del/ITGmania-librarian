@@ -200,6 +200,40 @@ class CourseGeometryAppTests(unittest.TestCase):
             self.assertEqual(application.course_builder._placement.saved_geometry, "900x620+30+40")
             self.assertEqual(application.course_builder._placement._report_geometry,
                              application._course_geometry_changed)
+            # Proposal 0035 wiring guard: all six callbacks supplied,
+            # so a None default cannot silently ship disabled buttons.
+            builder = application.course_builder
+            for callback in (builder._filtered_rows,
+                             builder._playlist_names,
+                             builder._playlist_records,
+                             builder._chart_picks,
+                             builder._chart_choices,
+                             builder._display_order_rows):
+                self.assertIsNotNone(callback)
+            # And each lambda reaches the intended shell part, read
+            # live: swapping the table/filter after construction is
+            # seen, and chart_choices drops the packs element.
+            rows = [{"Pack": "PackA", "Title": "A",
+                     "Type": "dance-single", "Difficulty": "Hard"}]
+            application._library_rows_for_course = lambda: list(rows)
+            application._table = Mock()
+            application._table.display_rows.return_value = ["filtered"]
+            application._table.sorted_rows.return_value = ["sorted"]
+            application._filter = Mock()
+            application._filter.playlist_names.return_value = ["Mine"]
+            application._filter.playlist_records.return_value = ["rec"]
+            application._filter.type_picks.return_value = {"dance-single"}
+            application._filter.difficulty_picks.return_value = {"Hard"}
+            self.assertEqual(builder._filtered_rows(), ["filtered"])
+            self.assertEqual(builder._playlist_names(), ["Mine"])
+            self.assertEqual(builder._playlist_records("Mine"), ["rec"])
+            application._filter.playlist_records.assert_called_with("Mine")
+            self.assertEqual(builder._chart_picks(),
+                             ({"dance-single"}, {"Hard"}))
+            self.assertEqual(builder._chart_choices(),
+                             (["dance-single"], ["Hard"]))
+            self.assertEqual(builder._display_order_rows(), ["sorted"])
+            application._table.sorted_rows.assert_called_with(rows)
         finally:
             root.destroy()
 

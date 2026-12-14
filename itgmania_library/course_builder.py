@@ -22,15 +22,31 @@ from itgmania_library import theme
 from itgmania_library.library_course import (
     course_append_bytes,
     course_song_lines,
+    expand_playlist,
     find_ambiguous_course_entries,
     format_new_course,
+    mixed_chart_types,
     validate_course_fields,
+    validate_queue,
 )
 from itgmania_library.library_format import format_duration, number
 from itgmania_library.library_geometry import (
     scale_pixels,
 )
 from itgmania_library.window_placement import WindowPlacement
+
+# A bulk add (filtered rows or a playlist expansion) confirms before
+# appending more than this many charts in one operation, so one
+# misclick cannot queue an unfiltered library (Proposal 0035). The
+# count is this operation's append, not the queue's resulting total:
+# 100 adds unprompted, 101 prompts.
+BULK_ADD_CONFIRM_THRESHOLD = 100
+
+# How many unresolved playlist lines the status report lists before
+# "and N more" (Proposal 0035); the ambiguity save dialog caps its
+# listing the same way.
+REPORT_LIST_LIMIT = 20
+
 
 class CourseBuilder:
     """The course-builder dialog and its chart queue.
@@ -41,6 +57,17 @@ class CourseBuilder:
     selected_rows:  callable returning the main table's selected chart rows
     library_rows:   callable returning every chart row in the loaded library
                     (the save-time ambiguity check compares the queue against it)
+
+    The Proposal 0035 inputs are keyword-only, optional callables
+    evaluated at click time (the builder is constructed before the
+    filter and table exist); a missing input disables its button
+    rather than removing it, so the layout never shifts:
+    filtered_rows:      () -> filtered rows in table order (Add filtered)
+    playlist_names:     () -> the loaded profile's playlist names
+    playlist_records:   (name) -> ordered records, () absent, None unreadable
+    chart_picks:        () -> (type_picks, difficulty_picks) from the filter
+    chart_choices:      () -> (types, difficulties) for the ask dialog
+    display_order_rows: () -> every library row in table sort order
     """
 
     # The display scale factor (1.0 at 100% DPI): bare instances in tests
@@ -48,12 +75,20 @@ class CourseBuilder:
     _dpi_scale = 1.0
 
     def __init__(self, parent, status, button_factory, selected_rows, library_rows,
-                 saved_geometry=None, report_geometry=None, dpi_scale=1.0):
+                 saved_geometry=None, report_geometry=None, dpi_scale=1.0, *,
+                 filtered_rows=None, playlist_names=None, playlist_records=None,
+                 chart_picks=None, chart_choices=None, display_order_rows=None):
         self.parent = parent
         self._status = status
         self._button = button_factory
         self._selected_rows = selected_rows
         self._library_rows = library_rows
+        self._filtered_rows = filtered_rows
+        self._playlist_names = playlist_names
+        self._playlist_records = playlist_records
+        self._chart_picks = chart_picks
+        self._chart_choices = chart_choices
+        self._display_order_rows = display_order_rows
         # Window geometry memory (issue #25, proposal 0003, proposal 0016): the
         # geometry to restore on open, and the callback that receives a new one
         # when the owner has moved or resized the window. Both are optional;
@@ -72,6 +107,16 @@ class CourseBuilder:
         self.title_var = None
         self.tree = None
         self.count_var = None
+        # The dialog's own status line and validation preview
+        # (Proposal 0035), built in open_dialog; the report text
+        # persists until the next add replaces it.
+        self._dialog_status_var = None
+        self._status_text = None
+        self._status_scroll = None
+        self._status_width = None
+        self._preview_labels = []
+        self._buttons = {}
+        self._move_menu = None
         # The tint exists from construction so selection bookkeeping never meets
         # None (issue #92); open_dialog replaces it with one bound to the queue tree.
         self._tint = row_tints.SelectedRowTint(None)
@@ -101,13 +146,22 @@ class CourseBuilder:
         self.entries: list[dict] = []
         self._last_removal = None  # a reopened window starts a fresh queue, with nothing to undo
 
-        tk.Label(window, text="Build a new course", fg=theme.TEXT_TITLE, bg=theme.BG_WINDOW,
-                 font=theme.FONT_COURSE_TITLE).pack(anchor="w", padx=scale_pixels(18, self._dpi_scale), pady=(scale_pixels(16, self._dpi_scale), scale_pixels(2, self._dpi_scale)))
-        tk.Label(window, text="Select charts in the library, then add them here and arrange the course order.",
-                 fg=theme.TEXT_MUTED, bg=theme.BG_WINDOW, font=theme.FONT_BODY).pack(anchor="w", padx=scale_pixels(18, self._dpi_scale), pady=(0, scale_pixels(12, self._dpi_scale)))
+        side_pad = scale_pixels(12, self._dpi_scale)
+        tk.Label(window, text="Build a new course", fg=theme.TEXT_TITLE,
+                 bg=theme.BG_WINDOW, font=theme.FONT_COURSE_TITLE).pack(
+                     anchor="w", padx=side_pad,
+                     pady=(scale_pixels(4, self._dpi_scale),
+                           scale_pixels(2, self._dpi_scale)))
+        tk.Label(window,
+                 text="Select charts in the library, then add them "
+                      "here and arrange the course order.",
+                 fg=theme.TEXT_MUTED, bg=theme.BG_WINDOW,
+                 font=theme.FONT_BODY).pack(
+                     anchor="w", padx=side_pad,
+                     pady=(0, scale_pixels(2, self._dpi_scale)))
 
         title_row = tk.Frame(window, bg=theme.BG_WINDOW, padx=scale_pixels(18, self._dpi_scale))
-        title_row.pack(fill="x", pady=(0, scale_pixels(10, self._dpi_scale)))
+        title_row.pack(fill="x", pady=(0, scale_pixels(2, self._dpi_scale)))
         tk.Label(title_row, text="Course title", width=13, anchor="w", fg=theme.TEXT_FIELD_LABEL, bg=theme.BG_WINDOW,
                  font=theme.FONT_BODY).pack(side="left")
         self.title_var = tk.StringVar()
@@ -116,8 +170,15 @@ class CourseBuilder:
                  highlightthickness=scale_pixels(1, self._dpi_scale), highlightbackground=theme.BORDER, highlightcolor=theme.ACCENT).pack(
                      side="left", fill="x", expand=True)
 
+        # The queue and everything under it (Proposal 0035). The
+        # controls, preview and status line pack from the bottom
+        # BEFORE the queue, so at the 700x440 minimum the queue
+        # shrinks and every control keeps its requested size —
+        # packing the queue first is what used to lose the buttons
+        # at minimum size. Pack order from the bottom: status line,
+        # preview, row 2, row 1, then the expanding queue last, so
+        # row 1 ends up above row 2 and both above the preview.
         queue_frame = tk.Frame(window, bg=theme.BG_WINDOW)
-        queue_frame.pack(fill="both", expand=True, padx=scale_pixels(18, self._dpi_scale))
         columns = ("Pack", "Title", "Type", "Difficulty", "Meter", "Time")
         self.tree = ttk.Treeview(queue_frame, columns=columns, show="headings", selectmode="extended")
         widths = {"Pack": 180, "Title": 300, "Type": 130, "Difficulty": 120, "Meter": 80, "Time": 80}
@@ -143,18 +204,120 @@ class CourseBuilder:
         self.tree.bind("<Control-z>", self._undo_on_key)
         self.tree.bind("<Control-Z>", self._undo_on_key)
 
-        controls = tk.Frame(window, bg=theme.BG_WINDOW, padx=scale_pixels(18, self._dpi_scale), pady=scale_pixels(12, self._dpi_scale))
-        controls.pack(fill="x")
-        self._button(controls, "Add selected charts", self.add_selected, primary=True).pack(side="left")
-        self._button(controls, "Remove", self.remove_entries).pack(side="left", padx=(scale_pixels(8, self._dpi_scale), 0))
-        self._button(controls, "Undo remove", self.undo_remove).pack(side="left", padx=(scale_pixels(8, self._dpi_scale), 0))
-        self._button(controls, "Move up", lambda: self.move_entry(-1)).pack(side="left", padx=(scale_pixels(8, self._dpi_scale), 0))
-        self._button(controls, "Move down", lambda: self.move_entry(1)).pack(side="left", padx=(scale_pixels(8, self._dpi_scale), 0))
+        gap = scale_pixels(6, self._dpi_scale)
+        self._buttons = {}
+
+        def make_button(parent, text, command, primary=False, enabled=True):
+            button = self._button(parent, text, command, primary=primary)
+            if not enabled:
+                button.configure(state="disabled")
+            self._buttons[text] = button
+            return button
+
+        # Row 1: the three add sources, then the save actions.
+        row1 = tk.Frame(window, bg=theme.BG_WINDOW, padx=side_pad,
+                        pady=scale_pixels(1, self._dpi_scale))
+        make_button(row1, "Add selected charts", self.add_selected,
+                    primary=True).pack(side="left")
+        make_button(row1, "Add filtered", self.add_filtered,
+                    enabled=self._filtered_rows is not None).pack(
+                        side="left", padx=(gap, 0))
+        playlist_ready = all(callback is not None for callback in (
+            self._playlist_names, self._playlist_records,
+            self._chart_picks, self._chart_choices,
+            self._display_order_rows))
+        make_button(row1, "Add playlist…", self.add_playlist,
+                    enabled=playlist_ready).pack(side="left", padx=(gap, 0))
+        make_button(row1, "Append to .CRS…",
+                    self.append_to_existing).pack(
+                        side="right", padx=(0, gap))
+        make_button(row1, "Save new .CRS…", self.save_new,
+                    primary=True).pack(side="right")
+
+        # Row 2: queue editing. Move to top/bottom live in a menu:
+        # as two buttons the row measured wider than the minimum
+        # window (Proposal 0035).
+        row2 = tk.Frame(window, bg=theme.BG_WINDOW, padx=side_pad,
+                        pady=scale_pixels(1, self._dpi_scale))
+        make_button(row2, "Remove", self.remove_entries).pack(side="left")
+        make_button(row2, "Undo remove", self.undo_remove).pack(
+            side="left", padx=(gap, 0))
+        make_button(row2, "Duplicate", self.duplicate_entries).pack(
+            side="left", padx=(gap, 0))
+        make_button(row2, "Move up", lambda: self.move_entry(-1)).pack(
+            side="left", padx=(gap, 0))
+        make_button(row2, "Move down", lambda: self.move_entry(1)).pack(
+            side="left", padx=(gap, 0))
+        self._move_menu = tk.Menu(window, tearoff=0)
+        self._move_menu.add_command(
+            label="Move to top", command=lambda: self.move_to_end(True))
+        self._move_menu.add_command(
+            label="Move to bottom",
+            command=lambda: self.move_to_end(False))
+        make_button(row2, "Move to ▾", self._popup_move_menu).pack(
+            side="left", padx=(gap, 0))
+        make_button(row2, "Clear", self.clear_queue).pack(
+            side="left", padx=(gap, 0))
+
+        # The validation preview: the summary line plus issue lines,
+        # capped at four lines total and reserving that full height
+        # whether or not every line is used, so the queue does not
+        # jump as issues come and go (Proposal 0035).
+        preview = tk.Frame(window, bg=theme.BG_WINDOW, padx=side_pad)
         self.count_var = tk.StringVar(value="0 charts · 0:00 total")
-        tk.Label(controls, textvariable=self.count_var, fg=theme.TEXT_MUTED, bg=theme.BG_WINDOW,
-                 font=theme.FONT_BODY).pack(side="left", padx=scale_pixels(12, self._dpi_scale))
-        self._button(controls, "Append to .CRS…", self.append_to_existing).pack(side="right", padx=(0, scale_pixels(8, self._dpi_scale)))
-        self._button(controls, "Save new .CRS…", self.save_new, primary=True).pack(side="right")
+        summary = tk.Label(preview, textvariable=self.count_var,
+                           fg=theme.TEXT_MUTED, bg=theme.BG_WINDOW,
+                           font=theme.FONT_SMALL, anchor="w")
+        summary.pack(fill="x")
+        self._preview_labels = []
+        for _ in range(3):
+            label = tk.Label(preview, text="", fg=theme.TEXT_MUTED,
+                             bg=theme.BG_WINDOW, font=theme.FONT_SMALL,
+                             anchor="w")
+            label.pack(fill="x")
+            self._preview_labels.append(label)
+
+        # The dialog's own status report: add reports land here, where
+        # the builder cannot cover them, not in the main window's
+        # status variable and not in a message box (Proposal 0035).
+        # A read-only text box capped at three lines with a scrollbar:
+        # a long "Not matched" list scrolls inside it instead of
+        # growing until it pushes the add/save buttons off the
+        # minimum-size window (PR #390 panel).
+        self._dialog_status_var = tk.StringVar(value="")
+        status_frame = tk.Frame(window, bg=theme.BG_WINDOW)
+        status_text = tk.Text(
+            status_frame, height=1, wrap="word",
+            fg=theme.TEXT_MUTED, bg=theme.BG_WINDOW,
+            font=theme.FONT_SMALL, relief="flat", borderwidth=0,
+            highlightthickness=0, padx=0, pady=0,
+            insertwidth=0, takefocus=0)
+        status_scroll = ttk.Scrollbar(
+            status_frame, orient="vertical", command=status_text.yview)
+        status_text.configure(yscrollcommand=status_scroll.set,
+                              state="disabled")
+        # Pack the text and place the scrollbar over a reserved
+        # gutter: sharing a grid row let the scrollbar's requested
+        # height centre and clip the text inside the capped frame
+        # (PR #390 Revision 1 panel). The gutter stays reserved
+        # when the scrollbar is hidden, so wrapping does not
+        # change as it comes and goes.
+        status_text.pack(
+            fill="x", padx=(0, scale_pixels(18, self._dpi_scale)))
+        self._status_text = status_text
+        self._status_scroll = status_scroll
+        self._status_frame = status_frame
+        self._status_width = None
+        # A report set in a wide window wraps to fewer lines than
+        # the same report narrowed; recount when the width moves.
+        status_text.bind("<Configure>", self._status_resized)
+
+        status_frame.pack(side="bottom", fill="x", padx=side_pad,
+                          pady=(0, scale_pixels(4, self._dpi_scale)))
+        preview.pack(side="bottom", fill="x")
+        row2.pack(side="bottom", fill="x")
+        row1.pack(side="bottom", fill="x")
+        queue_frame.pack(fill="both", expand=True, padx=side_pad)
 
         def _close(_event=None):
             # Reopening this window starts an empty queue, so closing with charts queued loses them.
@@ -175,6 +338,7 @@ class CourseBuilder:
         window.focus_force()
         self._placement.record_opening(window)
 
+        self._refresh_preview()  # the preview shows even with an empty queue
         self.add_selected()
 
     def on_library_reloaded(self):
@@ -192,6 +356,7 @@ class CourseBuilder:
             return
         if not self.entries:
             self._last_removal = None  # no prompt, but undo must not bring back previous-library rows
+            self.refresh_queue()
             return
         queued = len(self.entries)
         if messagebox.askyesno(
@@ -203,6 +368,13 @@ class CourseBuilder:
             self.entries = []
             self._last_removal = None  # the remembered removal belonged to the cleared queue
             self.refresh_queue()
+        else:
+            # Keeping the queue still refreshes (Proposal 0035), so
+            # entries the reload made stale show in the preview at
+            # once, with the selection preserved; the remembered
+            # removal stays undoable, as before.
+            selected = [int(item) for item in self.tree.selection()]
+            self.refresh_queue(selected)
 
     def confirm_discard_for_app_exit(self):
         """Ask whether quitting the app may discard the queue (issue #87).
@@ -241,23 +413,343 @@ class CourseBuilder:
             self._last_removal = None  # the queue changed, so the remembered positions no longer apply
             self.refresh_queue()
 
+    def _append_rows(self, rows):
+        """Append rows once, forgetting the remembered removal."""
+        if rows:
+            self.entries.extend(rows)
+            self._last_removal = None  # the queue changed, so positions no longer apply
+        self.refresh_queue()
+
+    def _confirm_bulk_add(self, count, description):
+        """Confirm a bulk append above the threshold (Proposal 0035)."""
+        if count <= BULK_ADD_CONFIRM_THRESHOLD:
+            return True
+        return messagebox.askyesno(
+            "Add many charts?", description, parent=self.window)
+
+    def add_filtered(self):
+        """Append the filtered rows in table order (Proposal 0035)."""
+        if self._filtered_rows is None:
+            return
+        rows = list(self._filtered_rows())
+        if not rows:
+            self._set_dialog_status(
+                "Added 0 charts: no charts match the current filter.")
+            return
+        if not self._confirm_bulk_add(
+                len(rows),
+                f"Add {len(rows):,} filtered charts to the queue?"):
+            self._set_dialog_status("Added 0 charts (cancelled).")
+            return
+        self._append_rows(rows)
+        self._set_dialog_status(
+            f"Added {len(rows)} filtered chart(s) to the queue.")
+
+    def add_playlist(self):
+        """Pick a playlist and add its songs in file order (Proposal 0035)."""
+        if any(callback is None for callback in (
+                self._playlist_names, self._playlist_records,
+                self._chart_picks, self._chart_choices,
+                self._display_order_rows)):
+            return
+        names = list(self._playlist_names())
+        if not names:
+            self._set_dialog_status(
+                "Added 0 charts: the loaded profile has no playlists.")
+            return
+        self._pick_playlist(names, self._add_playlist_named)
+
+    def _pick_playlist(self, names, on_pick):
+        """A small dialog listing playlist names; on_pick(name) on choice."""
+        dialog = tk.Toplevel(self.window)
+        dialog.title("Add playlist")
+        dialog.configure(bg=theme.BG_WINDOW)
+        dialog.transient(self.window)
+        tk.Label(dialog, text="Add which playlist?",
+                 fg=theme.TEXT_PRIMARY, bg=theme.BG_WINDOW,
+                 font=theme.FONT_BODY).pack(
+                     anchor="w", padx=scale_pixels(18, self._dpi_scale),
+                     pady=(scale_pixels(14, self._dpi_scale),
+                           scale_pixels(8, self._dpi_scale)))
+        listbox = tk.Listbox(
+            dialog, bg=theme.BG_INPUT, fg=theme.TEXT_PRIMARY,
+            font=theme.FONT_BODY, relief="flat",
+            highlightthickness=scale_pixels(1, self._dpi_scale),
+            highlightbackground=theme.BORDER,
+            selectbackground=theme.SELECTION_BG,
+            height=min(len(names), 12), exportselection=False)
+        for name in names:
+            listbox.insert("end", name)
+        listbox.selection_set(0)
+        listbox.pack(fill="both", expand=True,
+                     padx=scale_pixels(18, self._dpi_scale))
+        buttons = tk.Frame(dialog, bg=theme.BG_WINDOW,
+                           padx=scale_pixels(18, self._dpi_scale),
+                           pady=scale_pixels(12, self._dpi_scale))
+        buttons.pack(fill="x")
+
+        def choose(_event=None):
+            selection = listbox.curselection()
+            if not selection:
+                return
+            name = names[selection[0]]
+            dialog.destroy()
+            on_pick(name)
+
+        self._button(buttons, "Cancel", dialog.destroy).pack(side="right")
+        self._button(buttons, "Add", choose, primary=True).pack(
+            side="right", padx=(0, scale_pixels(8, self._dpi_scale)))
+        listbox.bind("<Double-Button-1>", choose)
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        # Modal while open: a second click on Add playlist... must
+        # not stack a second picker behind this one.
+        dialog.grab_set()
+        dialog.focus_force()
+        listbox.focus_set()
+
+    def _add_playlist_named(self, name):
+        """Resolve the chart choice, then expand and add (Proposal 0035).
+
+        Both pick sets non-empty: used as-is, no dialog. Either
+        empty: ask once for the empty dimension(s) only. The asked
+        choice is for this add only and never writes back into the
+        filter picks.
+        """
+        records = self._playlist_records(name)
+        if records is None:
+            self._set_dialog_status(
+                f"Added 0 charts from {name}: the playlist file "
+                "could not be read.")
+            return
+        type_picks, difficulty_picks = self._chart_picks()
+        type_picks = frozenset(type_picks)
+        difficulty_picks = frozenset(difficulty_picks)
+        if type_picks and difficulty_picks:
+            self._expand_and_add(name, records, type_picks, difficulty_picks)
+        else:
+            self._ask_chart_choice(
+                type_picks, difficulty_picks,
+                lambda types, difficulties: self._expand_and_add(
+                    name, records, types, difficulties))
+
+    def _ask_chart_choice(self, type_picks, difficulty_picks, on_choice):
+        """Ask for each empty dimension: single choice plus Any.
+
+        on_choice(type_picks, difficulty_picks) receives the
+        resolved pick sets — a one-element set, or empty for Any —
+        for this add only. Cancelling adds nothing.
+        """
+        types, difficulties = self._chart_choices()
+        dialog = tk.Toplevel(self.window)
+        dialog.title("Choose charts")
+        dialog.configure(bg=theme.BG_WINDOW)
+        dialog.transient(self.window)
+        tk.Label(dialog,
+                 text="No Type/Difficulty filter is set for every "
+                      "dimension. Which charts should each song "
+                      "contribute?",
+                 fg=theme.TEXT_PRIMARY, bg=theme.BG_WINDOW,
+                 font=theme.FONT_BODY, justify="left",
+                 wraplength=scale_pixels(360, self._dpi_scale)).pack(
+                     anchor="w", padx=scale_pixels(18, self._dpi_scale),
+                     pady=(scale_pixels(14, self._dpi_scale),
+                           scale_pixels(10, self._dpi_scale)))
+        variables = {}
+        for label, picks, choices in (
+                ("Type", type_picks, types),
+                ("Difficulty", difficulty_picks, difficulties)):
+            if picks:
+                continue
+            row = tk.Frame(dialog, bg=theme.BG_WINDOW,
+                           padx=scale_pixels(18, self._dpi_scale))
+            row.pack(fill="x", pady=(0, scale_pixels(8, self._dpi_scale)))
+            tk.Label(row, text=label, width=13, anchor="w",
+                     fg=theme.TEXT_FIELD_LABEL, bg=theme.BG_WINDOW,
+                     font=theme.FONT_BODY).pack(side="left")
+            variable = tk.StringVar(value="Any")
+            variables[label] = variable
+            ttk.Combobox(row, textvariable=variable,
+                         values=["Any", *choices], state="readonly",
+                         font=theme.FONT_BODY).pack(
+                             side="left", fill="x", expand=True)
+        buttons = tk.Frame(dialog, bg=theme.BG_WINDOW,
+                           padx=scale_pixels(18, self._dpi_scale),
+                           pady=scale_pixels(12, self._dpi_scale))
+        buttons.pack(fill="x")
+
+        def choose():
+            resolved = {}
+            for label, picks in (("Type", type_picks),
+                                 ("Difficulty", difficulty_picks)):
+                if picks:
+                    resolved[label] = picks
+                else:
+                    value = variables[label].get()
+                    resolved[label] = (frozenset() if value == "Any"
+                                       else frozenset({value}))
+            dialog.destroy()
+            on_choice(resolved["Type"], resolved["Difficulty"])
+
+        self._button(buttons, "Cancel", dialog.destroy).pack(side="right")
+        self._button(buttons, "Add", choose, primary=True).pack(
+            side="right", padx=(0, scale_pixels(8, self._dpi_scale)))
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        dialog.grab_set()
+        dialog.focus_force()
+
+    def _expand_and_add(self, name, records, type_picks, difficulty_picks):
+        """Expand, confirm if large, append once, report (Proposal 0035).
+
+        The atomic sequence: declining the confirmation appends
+        nothing, and the report always states Added N — including
+        zero — with unresolved raw lines listed after it, capped.
+        """
+        rows, unresolved = expand_playlist(
+            records, self._library_rows(), self._display_order_rows(),
+            type_picks, difficulty_picks)
+        description = f"Add {len(rows):,} charts from {name} to the queue?"
+        if unresolved:
+            description += (
+                f"\n\n{len(unresolved)} playlist "
+                f"entr{'y' if len(unresolved) == 1 else 'ies'} "
+                "matched no chart and will be listed, not added.")
+        if not self._confirm_bulk_add(len(rows), description):
+            self._set_dialog_status(
+                f"Added 0 charts from {name} (cancelled).")
+            return
+        self._append_rows(rows)
+        report = f"Added {len(rows)} charts from {name}."
+        if unresolved:
+            listed = unresolved[:REPORT_LIST_LIMIT]
+            report += ("\nNot matched: " + ", ".join(listed))
+            if len(unresolved) > len(listed):
+                report += f", and {len(unresolved) - len(listed)} more"
+        self._set_dialog_status(report)
+
     def refresh_queue(self, selected_indices=None):
         selected_indices = selected_indices or []
         valid = [index for index in selected_indices if 0 <= index < len(self.entries)]
-        self.tree.delete(*self.tree.get_children())
-        for index, row in enumerate(self.entries):
-            self.tree.insert("", "end", iid=str(index), values=(
-                row.get("Pack", ""), row.get("Title", ""), row.get("Type", ""),
-                row.get("Difficulty", ""), row.get("Meter", ""),
-                format_duration(row.get("Time", 0)) if row.get("Time", "") != "" else "",
-            ), tags=row_tints.row_tags(row, index in valid))  # a kept selection is born with the white tag
-        total_seconds = sum(number(row.get("Time")) for row in self.entries)
-        self.count_var.set(f"{len(self.entries)} charts · {format_duration(total_seconds)} total")
-        if valid:
-            self.tree.selection_set(*(str(index) for index in valid))
-            self.tree.focus(str(valid[0]))
-            self.tree.see(str(valid[0]))
+        if self.tree is not None:
+            self.tree.delete(*self.tree.get_children())
+            for index, row in enumerate(self.entries):
+                self.tree.insert("", "end", iid=str(index), values=(
+                    row.get("Pack", ""), row.get("Title", ""), row.get("Type", ""),
+                    row.get("Difficulty", ""), row.get("Meter", ""),
+                    format_duration(row.get("Time", 0)) if row.get("Time", "") != "" else "",
+                ), tags=row_tints.row_tags(
+                    row, index in valid))  # a kept selection is born white-tagged
+            if valid:
+                self.tree.selection_set(*(str(index) for index in valid))
+                self.tree.focus(str(valid[0]))
+                self.tree.see(str(valid[0]))
+        self._refresh_preview()
         self._tint.reset(str(index) for index in valid)
+
+    def _refresh_preview(self):
+        """Recompute the summary line and validation preview (Proposal 0035).
+
+        Runs inside refresh_queue, so every add/remove/move/clear
+        and both reload branches update it. The preview is capped
+        at four lines total — summary, at most two issue lines
+        (blocking first, as validate_queue orders them), then
+        "and N more issues" — in labels whose height is reserved
+        whether or not they carry text.
+        """
+        total_seconds = sum(number(row.get("Time")) for row in self.entries)
+        summary = (f"{len(self.entries)} charts · "
+                   f"{format_duration(total_seconds)} total")
+        meters = []
+        for row in self.entries:
+            try:
+                meters.append(float(row.get("Meter")))
+            except (TypeError, ValueError):
+                pass  # a missing or unreadable meter is simply not counted
+        if meters:
+            def show(value):
+                return str(int(value)) if float(value).is_integer() else str(value)
+            low, high = min(meters), max(meters)
+            summary += (f" · meter {show(low)}" if low == high
+                        else f" · meters {show(low)}–{show(high)}")
+        if self.count_var is not None:
+            self.count_var.set(summary)
+        labels = getattr(self, "_preview_labels", [])
+        if not labels:
+            return
+        issues = validate_queue(self.entries, self._library_rows())
+        lines = [(issue.message,
+                  theme.TEXT_ERROR if issue.severity == "blocking"
+                  else theme.TEXT_MUTED)
+                 for issue in issues[:2]]
+        if len(issues) > 2:
+            lines.append((f"and {len(issues) - 2} more issues",
+                          theme.TEXT_MUTED))
+        for index, label in enumerate(labels):
+            text, color = (lines[index] if index < len(lines)
+                           else ("", theme.TEXT_MUTED))
+            label.configure(text=text, fg=color)
+
+    def _set_dialog_status(self, text):
+        """Put an add report in the dialog's capped status box."""
+        if getattr(self, "_dialog_status_var", None) is not None:
+            self._dialog_status_var.set(text)
+        widget = getattr(self, "_status_text", None)
+        if widget is None:
+            return
+        try:
+            if not widget.winfo_exists():
+                return
+        except Exception:
+            return
+        widget.configure(state="normal")
+        widget.delete("1.0", "end")
+        widget.insert("1.0", text)
+        widget.configure(state="disabled")
+        widget.yview_moveto(0)
+        # Height is fitted after idle so wrapping uses the box's
+        # real width.
+        widget.after_idle(self._fit_status_height)
+
+    def _status_resized(self, event):
+        """Refit the status box when its width changes.
+
+        Height changes also fire <Configure>; only a width change
+        can change the wrapped line count, so those are the only
+        ones acted on — that also keeps the refit from looping.
+        """
+        if event.width == getattr(self, "_status_width", None):
+            return
+        self._status_width = event.width
+        self._fit_status_height()
+
+    def _fit_status_height(self):
+        """Grow the status box to its report, capped at 3 lines.
+
+        The rest scrolls, and the scrollbar shows only when there
+        is something to scroll. displaylines counts the line
+        breaks crossed, not the lines: one line is None, two
+        lines is (1,) — hence the +1 (PR #390 Revision 1 panel).
+        """
+        widget = getattr(self, "_status_text", None)
+        if widget is None:
+            return
+        try:
+            if not widget.winfo_exists():
+                return
+            lines = widget.count("1.0", "end-1c", "displaylines")
+            count = (lines[0] if isinstance(lines, tuple)
+                     else lines or 0) + 1
+            capped = max(1, min(3, count))
+            if int(widget.cget("height")) != capped:
+                widget.configure(height=capped)
+            scroll = getattr(self, "_status_scroll", None)
+            if scroll is not None:
+                if count > capped:
+                    scroll.place(relx=1.0, rely=0, relheight=1.0,
+                                 anchor="ne")
+                else:
+                    scroll.place_forget()
+        except Exception:
+            pass
 
     def _remove_on_key(self, _event=None):
         self.remove_entries()
@@ -324,6 +816,68 @@ class CourseBuilder:
             self._last_removal = None  # entries moved, so the remembered positions no longer apply
         self.refresh_queue(sorted(moving))
 
+    def _popup_move_menu(self):
+        button = self._buttons["Move to ▾"]
+        self._move_menu.tk_popup(
+            button.winfo_rootx(),
+            button.winfo_rooty() + button.winfo_height())
+
+    def _selected_indices(self):
+        return sorted(int(item) for item in self.tree.selection())
+
+    def duplicate_entries(self):
+        """Copy each selected entry in after its original (Proposal 0035).
+
+        Multi-select order is preserved and the copies come back
+        selected. No selection changes nothing and keeps the
+        remembered removal.
+        """
+        selected = self._selected_indices()
+        if not selected:
+            return
+        for index in reversed(selected):
+            self.entries.insert(index + 1, dict(self.entries[index]))
+        copies = [index + 1 + rank for rank, index in enumerate(selected)]
+        self._last_removal = None  # the queue changed, so positions no longer apply
+        self.refresh_queue(copies)
+
+    def move_to_end(self, top):
+        """Move the selected entries as a block to an end (Proposal 0035).
+
+        Relative order is preserved and the selection follows.
+        Already at the end (or no selection) is a no-op that keeps
+        the remembered removal, as move_entry does.
+        """
+        selected = self._selected_indices()
+        if not selected:
+            return
+        chosen = set(selected)
+        block = [self.entries[index] for index in selected]
+        rest = [row for index, row in enumerate(self.entries)
+                if index not in chosen]
+        moved = block + rest if top else rest + block
+        if moved == self.entries:
+            self.refresh_queue(selected)
+            return
+        self.entries = moved
+        self._last_removal = None  # entries moved, so positions no longer apply
+        start = 0 if top else len(rest)
+        self.refresh_queue(list(range(start, start + len(block))))
+
+    def clear_queue(self):
+        """Empty the queue after confirming the count (Proposal 0035)."""
+        if not self.entries:
+            return
+        queued = len(self.entries)
+        if not messagebox.askyesno(
+                "Clear course queue?",
+                f"Remove all {queued} queued chart(s)?",
+                parent=self.window):
+            return
+        self.entries = []
+        self._last_removal = None  # the remembered removal belonged to the cleared queue
+        self.refresh_queue()
+
     def validate(self, title=None):
         error = validate_course_fields(self.entries, title)
         if error:
@@ -332,7 +886,7 @@ class CourseBuilder:
             messagebox.showerror("Course problem", error, parent=self.window)
             return False
 
-        types = sorted({row.get("Type", "") for row in self.entries if row.get("Type")})
+        types = mixed_chart_types(self.entries)
         if len(types) > 1:
             description = (
                 "This course contains multiple chart types:\n\n" + "\n".join(types) +
@@ -345,8 +899,14 @@ class CourseBuilder:
 
         ambiguous = find_ambiguous_course_entries(self.entries, self._library_rows())
         if ambiguous:
+            # Capped at 20 plus "and N more" (Proposal 0035): bulk
+            # adds make a thousand-line listing reachable, with the
+            # Yes/No buttons potentially off screen.
             listing = "\n".join(
-                f"{row.get('Title', '')} — {row.get('Difficulty', '')}" for row in ambiguous)
+                f"{row.get('Title', '')} — {row.get('Difficulty', '')}"
+                for row in ambiguous[:REPORT_LIST_LIMIT])
+            if len(ambiguous) > REPORT_LIST_LIMIT:
+                listing += f"\nand {len(ambiguous) - REPORT_LIST_LIMIT} more"
             description = (
                 "A .CRS entry stores the song and difficulty, not the chart type or which "
                 "Edit chart. More than one chart in the library matches each of these "
