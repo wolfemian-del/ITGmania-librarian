@@ -46,3 +46,4 @@ line in each file's header is the record; this index summarizes it.
 | [0033](0033-packages-archive-listings.md) | Packages archive listings in the explicit-banner step | Accepted 2026-12-11 | PR #383 |
 | [0034](0034-playlist-reading.md) | Playlist reading: a playlist filter dropdown and song-page membership | Accepted 2026-12-12 | PR #385 |
 | [0035](0035-course-queue-helpers.md) | Course queue helpers, playlist/filter adds, and a validation preview | Accepted 2026-12-13 | — |
+| [0036](0036-course-open-and-edit.md) | Open and edit an existing course, unknown directives preserved verbatim | Draft — for review | — |
