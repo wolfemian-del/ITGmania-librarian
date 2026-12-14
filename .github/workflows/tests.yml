@@ -61,3 +61,5 @@ jobs:
         run: python -m unittest discover -s tests -p test_library_librarian.py
       - name: Run multi-select button tests
         run: python -m unittest discover -s tests -p test_multi_select_button.py
+      - name: Run course builder tests
+        run: python -m unittest discover -s tests -p test_course_builder.py
