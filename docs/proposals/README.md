@@ -47,4 +47,4 @@ line in each file's header is the record; this index summarizes it.
 | [0034](0034-playlist-reading.md) | Playlist reading: a playlist filter dropdown and song-page membership | Accepted 2026-12-12 | PR #385 |
 | [0035](0035-course-queue-helpers.md) | Course queue helpers, playlist/filter adds, and a validation preview | Accepted 2026-12-13 | — |
 | [0036](0036-course-open-and-edit.md) | Open and edit an existing course, unknown directives preserved verbatim | Accepted 2026-12-14 | PR #391 |
-| [0037](0037-course-headers.md) | Course headers: a Course details dialog over the anchored segments | Draft 2026-12-15 | — |
+| [0037](0037-course-headers.md) | Course headers: a Course details dialog over the anchored segments | Revision 1 2026-12-15 — for re-review | — |
