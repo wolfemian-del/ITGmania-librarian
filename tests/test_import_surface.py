@@ -136,16 +136,27 @@ class ImportSurfaceTests(unittest.TestCase):
             module=library_fonts)
 
     def test_course_names_resolve(self):
-        # Re-pointed to library_course.py at Step 4.
+        # Re-pointed to library_course.py at Step 4; the document
+        # model names are Proposal 0036.
         self._assert_resolve((
+            "AnchoredSegment",
+            "CourseDocument",
+            "CourseEntry",
             "course_append_bytes",
             "course_song_line",
             "course_song_lines",
             "course_trailing_risk",
+            "effect_snapshot",
+            "effect_warning",
             "find_ambiguous_course_entries",
             "format_new_course",
+            "parse_course_document",
             "parse_course_text",
+            "resolve_course_entries",
+            "serialize_course_document",
             "validate_course_fields",
+            "validate_course_title",
+            "write_course_bytes_atomically",
         ), module=library_course)
 
     def test_search_names_resolve(self):

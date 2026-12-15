@@ -503,3 +503,415 @@ class ValidateQueueTests(unittest.TestCase):
         entry["Course path"] = "P//A"
         issues = data.validate_queue([entry, entry], [])
         self.assertEqual(issues[0].severity, "blocking")
+
+
+def _library():
+    return [
+        {"Pack": "Pack", "Title": "Alpha", "Type": "dance-single",
+         "Difficulty": "Hard", "Meter": "9", "Time": 100,
+         "Course path": "Pack/Alpha", "Chart": ""},
+        {"Pack": "Pack", "Title": "Beta", "Type": "dance-single",
+         "Difficulty": "Medium", "Meter": "7", "Time": 110,
+         "Course path": "Pack/Beta", "Chart": ""},
+        {"Pack": "Pack", "Title": "Gamma", "Type": "dance-single",
+         "Difficulty": "Hard", "Meter": "10", "Time": 120,
+         "Course path": "Pack/Gamma", "Chart": ""},
+    ]
+
+
+def _open(data_bytes, library=None):
+    document, nodes = data.parse_course_document(data_bytes)
+    rows = data.resolve_course_entries(
+        nodes, _library() if library is None else library)
+    return document, rows
+
+
+class CourseDocumentRoundTripTests(unittest.TestCase):
+    """Proposal 0036: open + save unchanged is byte-identical."""
+
+    def test_fixture_courses_round_trip_byte_identical(self):
+        import pathlib
+        fixtures = sorted(
+            pathlib.Path("tests/fixtures").glob("course_*.crs"))
+        self.assertGreaterEqual(len(fixtures), 6)
+        for fixture in fixtures:
+            with self.subTest(fixture=fixture.name):
+                raw = fixture.read_bytes()
+                document, rows = _open(raw)
+                self.assertEqual(
+                    data.serialize_course_document(
+                        document, rows, document.title),
+                    raw)
+
+    def test_inline_cases_round_trip_byte_identical(self):
+        cases = [
+            b"#COURSE:T;\n\n// blank above\n\n#SONG:Pack/Alpha:Hard:;\n\n",
+            b"#course:lower;\n#song:Pack/Alpha:Hard:;\n",
+            b"#COURSE:T;\n#SONG :Pack/Alpha:Hard:;\n"
+            b"#SONGFOO:x;\n#SONG:Pack/Beta:Medium:;\n",
+            b"#COURSE:First;\n#SONG:Pack/Alpha:Hard:;\n"
+            b"#COURSE:Second:Extra;\n",
+            b"#SONG:Pack/Alpha:Hard:;\n#COURSE:Real;\n#COURSE :Fake;\n",
+            b"#COURSE:T;\n#SONGSELECT:TITLE=A\\:B:DIFFICULTY=Hard;\n",
+            b"#COURSE:T;\r\n#SONG:Pack/Alpha:Hard:;\n"
+            b"#SONG:Pack/Beta:Medium:;\r\n",
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:; // about Alpha\n"
+            b"#SONG:Pack/Beta:Medium:;\n",
+        ]
+        for raw in cases:
+            with self.subTest(raw=raw):
+                document, rows = _open(raw)
+                self.assertEqual(
+                    data.serialize_course_document(
+                        document, rows, document.title),
+                    raw)
+
+    def test_segments_partition_the_input(self):
+        raw = (b"#COURSE:T;\n#BANNER:b.png;\n#MODS:X=1;\n"
+               b"#GAINSECONDS:60;\n#SONG:Pack/Alpha:Hard:; // a\n"
+               b"#LIVES:4;\n#SONG:Pack/Beta:Medium:;\n#UNKNOWN:z;\n")
+        document, nodes = data.parse_course_document(raw)
+        pieces = [segment.text for segment in document.anchored]
+        for node in nodes:
+            pieces.extend(chunk for _order, chunk in node.prefix)
+            pieces.append(node.raw)
+            pieces.append(node.suffix)
+        self.assertEqual(
+            sum(len(piece) for piece in pieces),
+            len(raw.decode("utf-8")))
+
+    def test_non_utf8_and_missing_course_are_refused(self):
+        with self.assertRaises(UnicodeDecodeError):
+            data.parse_course_document(b"#COURSE:T;\n#SONG:P/A:Hard:;\xff")
+        with self.assertRaises(ValueError):
+            data.parse_course_document(b"#SONG:Pack/Alpha:Hard:;\n")
+
+    def test_header_only_opens_empty(self):
+        document, rows = _open(b"#COURSE:Only;\n#BANNER:b.png;\n")
+        self.assertEqual(rows, [])
+        self.assertEqual(document.title, "Only")
+
+    def test_title_is_last_course_first_field(self):
+        document, _rows = _open(
+            b"#COURSE:First;\n#SONG:Pack/Alpha:Hard:;\n"
+            b"#COURSE:Second:Extra;\n")
+        self.assertEqual(document.title, "Second")
+
+    def test_title_edit_rewrites_only_the_last_span(self):
+        raw = (b"#COURSE:First;\n#SONG:Pack/Alpha:Hard:;\n"
+               b"#course:Second:Extra; // keep\n")
+        document, rows = _open(raw)
+        self.assertEqual(
+            data.serialize_course_document(document, rows, "Renamed"),
+            b"#COURSE:First;\n#SONG:Pack/Alpha:Hard:;\n"
+            b"#course:Renamed:Extra; // keep\n")
+
+    def test_unchanged_unsafe_title_round_trips(self):
+        raw = b"#COURSE:Has:Colon;\n#SONG:Pack/Alpha:Hard:;\n"
+        document, rows = _open(raw)
+        self.assertEqual(document.title, "Has")
+        self.assertEqual(
+            data.serialize_course_document(
+                document, rows, document.title),
+            raw)
+
+
+class CourseDocumentEditTests(unittest.TestCase):
+    """Proposal 0036: moves, deletes, anchored tags, repairs."""
+
+    def test_prefix_and_suffix_travel_with_the_entry(self):
+        raw = (b"#COURSE:T;\n// about Alpha\n"
+               b"#SONG:Pack/Alpha:Hard:; // opener\n"
+               b"#SONG:Pack/Beta:Medium:;\n")
+        document, rows = _open(raw)
+        moved = data.serialize_course_document(
+            document, list(reversed(rows)), document.title)
+        self.assertEqual(
+            moved,
+            b"#COURSE:T;\n#SONG:Pack/Beta:Medium:;\n"
+            b"// about Alpha\n#SONG:Pack/Alpha:Hard:; // opener\n")
+
+    def test_first_entry_gain_stays_anchored(self):
+        raw = (b"#COURSE:T;\n#MODS:X=1;\n#GAINSECONDS:60;\n"
+               b"#SONG:Pack/Alpha:Hard:;\n#SONG:Pack/Beta:Medium:;\n")
+        document, rows = _open(raw)
+        baseline = data.effect_snapshot(document, rows)
+        self.assertEqual(baseline[1], "Survival")
+        for edited in (rows[1:], list(reversed(rows))):
+            snapshot = data.effect_snapshot(document, edited)
+            self.assertEqual(snapshot[1], "Survival")
+            self.assertTrue(all(
+                gain == 60 for gain, _mods in snapshot[0].values()))
+
+    def test_course_tag_between_songs_survives_exactly_once(self):
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+               b"#LIVES:4; // lives\n#SONG:Pack/Beta:Medium:;\n"
+               b"#SONG:Pack/Gamma:Hard:;\n")
+        document, rows = _open(raw)
+        for edited in (rows[:1] + rows[2:], rows[1:],
+                       list(reversed(rows)), rows[:1]):
+            out = data.serialize_course_document(
+                document, edited, document.title)
+            self.assertEqual(out.count(b"#LIVES"), 1, out)
+
+    def test_missing_semicolon_is_two_entries_and_repairs_on_move(self):
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard // note\n"
+               b"#SONG:Pack/Beta:Medium:;\n")
+        document, rows = _open(raw)
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(rows[0]["_course_entry"].unterminated)
+        moved = data.serialize_course_document(
+            document, list(reversed(rows)), document.title)
+        self.assertIn(b"#SONG:Pack/Alpha:Hard; // note\n", moved)
+
+    def test_last_line_comment_does_not_swallow_a_song(self):
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+               b"#SONG:Pack/Beta:Medium:; // finale")
+        document, rows = _open(raw)
+        moved = data.serialize_course_document(
+            document, list(reversed(rows)), document.title)
+        self.assertIn(b"// finale\n", moved)
+        reparsed, nodes = data.parse_course_document(moved)
+        self.assertEqual(len(nodes), 2)
+
+    def test_added_chart_emits_generated_line(self):
+        raw = b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+        document, rows = _open(raw)
+        added = dict(_library()[2])
+        out = data.serialize_course_document(
+            document, rows + [added], document.title)
+        self.assertEqual(
+            out, raw + b"#SONG:Pack/Gamma:Hard:;\n")
+
+
+class CourseResolutionTests(unittest.TestCase):
+    """Proposal 0036: resolver spelling rules and classifications."""
+
+    def classify(self, entry_line, library=None):
+        raw = b"#COURSE:T;\n" + entry_line + b"\n"
+        _document, rows = _open(raw, library)
+        return rows[0]
+
+    def test_backslash_and_alias_resolve(self):
+        row = self.classify(b"#SONG:Pack\\Beta:difficult:;")
+        self.assertEqual(
+            row["_course_entry"].classification, "resolved")
+        self.assertEqual(row["Title"], "Beta")
+
+    def test_casefolded_path_resolves(self):
+        row = self.classify(b"#SONG:pack/alpha:HARD:;")
+        self.assertEqual(
+            row["_course_entry"].classification, "resolved")
+
+    def test_bare_selector_resolves_by_title(self):
+        row = self.classify(b"#SONG:Alpha:Hard:;")
+        self.assertEqual(
+            row["_course_entry"].classification, "resolved")
+
+    def test_random_pick_selectors(self):
+        for selector in (b"*", b"Pack/*", b"BEST3", b"WORST1",
+                         b"GRADEBEST2", b"GRADEWORST4"):
+            with self.subTest(selector=selector):
+                row = self.classify(b"#SONG:" + selector + b":Hard:;")
+                node = row["_course_entry"]
+                self.assertEqual(node.classification, "random-pick")
+                self.assertEqual(row["Pack"], "")
+                self.assertTrue(
+                    row["Title"].startswith("Random pick — "))
+
+    def test_meter_selectors_are_not_random_picks(self):
+        row = self.classify(b"#SONG:Pack/Alpha:9:;")
+        self.assertEqual(
+            row["_course_entry"].classification, "resolved")
+        row = self.classify(b"#SONG:Pack/Alpha:8..10:;")
+        self.assertEqual(
+            row["_course_entry"].classification, "resolved")
+        row = self.classify(b"#SONG:Pack/Missing:8..10:;")
+        self.assertEqual(
+            row["_course_entry"].classification, "unresolved")
+        row = self.classify(b"#SONG:Pack/Alpha:3:;")
+        self.assertEqual(
+            row["_course_entry"].classification, "unresolved")
+
+    def test_ambiguous_keeps_library_path_and_blanks_type(self):
+        library = _library() + [
+            {"Pack": "Pack", "Title": "Alpha", "Type": "dance-double",
+             "Difficulty": "Hard", "Meter": "11", "Time": 100,
+             "Course path": "Pack/Alpha", "Chart": ""}]
+        row = self.classify(b"#SONG:pack\\alpha:Hard:;", library)
+        self.assertEqual(
+            row["_course_entry"].classification, "ambiguous")
+        self.assertEqual(row["Course path"], "Pack/Alpha")
+        self.assertEqual(row["Difficulty"], "Hard")
+        self.assertEqual(row["Type"], "")
+        self.assertEqual(row["Meter"], "")
+
+    def test_unresolved_synthetic_row(self):
+        row = self.classify(b"#SONG:Pack/Missing:Hard:;")
+        self.assertEqual(row["Pack"], "Pack")
+        self.assertEqual(row["Title"], "Pack/Missing")
+        row = self.classify(b"#SONG:Missing:Hard:;")
+        self.assertEqual(row["Pack"], "")
+
+    def test_songselect_criteria_row(self):
+        row = self.classify(b"#SONGSELECT:TITLE=Alpha:DIFFICULTY=Hard;")
+        self.assertEqual(row["_course_entry"].classification, "criteria")
+        self.assertIn("TITLE=Alpha", row["Title"])
+
+    def test_library_rows_are_not_mutated(self):
+        library = _library()
+        self.classify(b"#SONG:Pack/Alpha:Hard:;", library)
+        self.assertNotIn("_course_entry", library[0])
+
+
+class CourseEffectWarningTests(unittest.TestCase):
+    """Proposal 0036: effect comparison against the baseline."""
+
+    def test_unchanged_and_title_only_warn_about_nothing(self):
+        raw = (b"#COURSE:T;\n#GAINSECONDS:60;\n"
+               b"#SONG:Pack/Alpha:Hard:;\n#SONG:Pack/Beta:Medium:;\n")
+        document, rows = _open(raw)
+        baseline = data.effect_snapshot(document, rows)
+        self.assertIsNone(
+            data.effect_warning(document, rows, baseline))
+
+    def test_deleting_missing_row_with_mods_warns(self):
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+               b"#MODS:X=1;\n#SONG:Pack/Missing:Hard:;\n"
+               b"#SONG:Pack/Beta:Medium:;\n")
+        document, rows = _open(raw)
+        baseline = data.effect_snapshot(document, rows)
+        warning = data.effect_warning(
+            document, [rows[0], rows[2]], baseline)
+        self.assertIsNotNone(warning)
+        self.assertEqual(warning.severity, "confirm")
+        self.assertIn("Timed mods changed for 1 song", warning.message)
+
+    def test_mid_course_gain_move_warns_and_type_follows_lives(self):
+        raw = (b"#COURSE:T;\n#LIVES:4;\n#GAINSECONDS:60;\n"
+               b"#SONG:Pack/Alpha:Hard:;\n#GAINSECONDS:0;\n"
+               b"#SONG:Pack/Beta:Medium:;\n")
+        document, rows = _open(raw)
+        baseline = data.effect_snapshot(document, rows)
+        self.assertEqual(baseline[1], "Oni")
+        warning = data.effect_warning(
+            document, list(reversed(rows)), baseline)
+        self.assertIsNotNone(warning)
+        self.assertIn("Time bonus changed", warning.message)
+        self.assertNotIn("no longer Survival", warning.message)
+
+    def test_losing_survival_is_named(self):
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+               b"#GAINSECONDS:60;\n#SONG:Pack/Beta:Medium:;\n")
+        document, rows = _open(raw)
+        baseline = data.effect_snapshot(document, rows)
+        self.assertEqual(baseline[1], "Nonstop")
+        warning = data.effect_warning(
+            document, list(reversed(rows)), baseline)
+        self.assertIsNotNone(warning)
+        self.assertIn("course type changed from Nonstop to Survival",
+                      warning.message)
+
+    def test_songselect_moved_to_top_loses_survival(self):
+        raw = (b"#COURSE:T;\n#GAINSECONDS:60;\n"
+               b"#SONG:Pack/Alpha:Hard:;\n"
+               b"#SONGSELECT:TITLE=Beta;\n")
+        document, rows = _open(raw)
+        baseline = data.effect_snapshot(document, rows)
+        warning = data.effect_warning(
+            document, list(reversed(rows)), baseline)
+        self.assertIsNotNone(warning)
+        self.assertIn("no longer Survival", warning.message)
+
+
+class CourseValidateOpenedTests(unittest.TestCase):
+    """Proposal 0036: validate_queue learns the node key."""
+
+    def test_opened_entries_exempt_from_unsafe_and_stale(self):
+        raw = (b"#COURSE:T;\n#SONG:Pack/Missing:Hard:;\n"
+               b"#SONG:Pack/*:Hard:;\n#SONGSELECT:TITLE=Alpha;\n")
+        _document, rows = _open(raw)
+        issues = data.validate_queue(rows, _library())
+        kinds = [issue.kind for issue in issues]
+        self.assertNotIn("unsafe", kinds)
+        self.assertNotIn("stale", kinds)
+        self.assertIn("unresolved", kinds)
+        self.assertIn("random-pick", kinds)
+        self.assertIn("criteria", kinds)
+
+    def test_duplicates_among_opened_count_by_raw_text(self):
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:showcourse;\n"
+               b"#SONG:Pack/Alpha:Hard:noshowcourse;\n"
+               b"#SONG:Pack/Alpha:Hard:showcourse;\n")
+        _document, rows = _open(raw)
+        issues = data.validate_queue(rows, _library())
+        duplicates = [i for i in issues if i.kind == "duplicates"]
+        self.assertEqual(len(duplicates), 1)
+        self.assertIn("1 duplicate", duplicates[0].message)
+
+
+class CourseBytesWriterTests(unittest.TestCase):
+    """Proposal 0036: the layer-0 atomic bytes writer."""
+
+    def test_write_replaces_and_preserves_permission_bits(self):
+        import os
+        import stat
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "course.crs"
+            path.write_bytes(b"old")
+            os.chmod(path, 0o640)
+            data.write_course_bytes_atomically(b"new", str(path))
+            self.assertEqual(path.read_bytes(), b"new")
+            self.assertEqual(
+                stat.S_IMODE(os.stat(path).st_mode), 0o640)
+            self.assertEqual(
+                [p.name for p in Path(directory).iterdir()],
+                ["course.crs"])
+
+    def test_write_through_symlink_writes_the_target(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "real.crs"
+            target.write_bytes(b"old")
+            link = Path(directory) / "link.crs"
+            try:
+                os.symlink(target, link)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks unavailable")
+            data.write_course_bytes_atomically(b"new", str(link))
+            self.assertEqual(target.read_bytes(), b"new")
+            self.assertTrue(link.is_symlink())
+
+    def test_failed_write_leaves_original_and_no_temp(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "course.crs"
+            path.write_bytes(b"old")
+            with patch("os.replace", side_effect=OSError("boom")):
+                with self.assertRaises(OSError):
+                    data.write_course_bytes_atomically(
+                        b"new", str(path))
+            self.assertEqual(path.read_bytes(), b"old")
+            self.assertEqual(
+                [p.name for p in Path(directory).iterdir()],
+                ["course.crs"])
+
+
+class CourseEffectIdentityTests(unittest.TestCase):
+    def test_exact_duplicate_entries_are_told_apart(self):
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+               b"#MODS:X=1;\n#SONG:Pack/Alpha:Hard:;\n")
+        document, rows = _open(raw)
+        baseline = data.effect_snapshot(document, rows)
+        self.assertEqual(len(baseline[0]), 2)
+        # Deleting the second duplicate leaves the first exactly as
+        # it was; keying the baseline by raw text would conflate the
+        # two and report a phantom mods change.
+        self.assertIsNone(
+            data.effect_warning(document, rows[:1], baseline))

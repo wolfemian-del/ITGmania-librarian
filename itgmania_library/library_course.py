@@ -6,11 +6,23 @@ validating a queue against the library (validate_queue). Both live
 here at layer 0 beside find_ambiguous_course_entries, taking records
 and rows as data; difficulty_key moved down with them so the filter
 (layer 2) and expansion share one difficulty comparison.
+
+Proposal 0036 adds the course-document model beside them: parsing a
+course file into document-anchored segments plus one node per entry,
+serializing the shell back with the current queue rows, resolving
+entries against the library, and comparing effective gain/mods/course
+type against the open/save baseline. The segments partition the file
+exactly, so an unchanged open/save is byte-identical.
 """
 
 from __future__ import annotations
 
+import dataclasses
+import hashlib
+import os
 import re
+import stat
+import tempfile
 from typing import NamedTuple
 
 
@@ -43,6 +55,17 @@ def _contains_unsafe_course_text(value: str) -> bool:
     return "//" in value or any(char in value for char in COURSE_UNSAFE_CHARS)
 
 
+def validate_course_title(title: str) -> str | None:
+    """Return a human-readable error if a course title is invalid."""
+    cleaned = title.strip()
+    if not cleaned:
+        return "Enter a title for this course."
+    if _contains_unsafe_course_text(cleaned):
+        return ("Course titles cannot contain semicolons, colons, "
+                "newlines, or '//' comment markers.")
+    return None
+
+
 def validate_course_fields(rows: list[dict], title: str | None = None) -> str | None:
     """Return a human-readable error if course fields are invalid, else None.
 
@@ -53,11 +76,9 @@ def validate_course_fields(rows: list[dict], title: str | None = None) -> str | 
     should inspect the rows themselves after this returns None.
     """
     if title is not None:
-        cleaned = title.strip()
-        if not cleaned:
-            return "Enter a title for this course."
-        if _contains_unsafe_course_text(cleaned):
-            return "Course titles cannot contain semicolons, colons, newlines, or '//' comment markers."
+        error = validate_course_title(title)
+        if error:
+            return error
     if not rows:
         return "Add at least one chart to the course."
     if any(not row.get("Course path") or not row.get("Difficulty") for row in rows):
@@ -147,9 +168,16 @@ class QueueIssue(NamedTuple):
     "save anyway?", duplicates/stale are notes that never prompt.
     """
 
-    kind: str       # empty | unsafe | mixed-types | ambiguous | duplicates | stale
+    kind: str       # empty | unsafe | mixed-types | ambiguous | duplicates
+    #               | stale | unresolved | random-pick | criteria | effect
     severity: str   # blocking | confirm | note
     message: str
+
+
+def _row_node(row: dict):
+    """The opened-entry node a queue row carries, or None (Proposal 0036)."""
+    node = row.get("_course_entry")
+    return node if isinstance(node, CourseEntry) else None
 
 
 def validate_queue(entries: list[dict],
@@ -157,18 +185,27 @@ def validate_queue(entries: list[dict],
     """Validate a course queue against the library (Proposal 0035).
 
     The shared entry-validation seam: the builder's live preview
-    renders these issues, and open-and-edit will reuse them. Course
+    renders these issues, and open-and-edit reuses them. Course
     title/header validation is deliberately not here — appends need
     no title, and that check stays at save time. Issues come back
     blocking first, then confirm, then note, so a capped preview
     shows the most serious lines.
+
+    Opened entries (rows carrying a CourseEntry node, Proposal 0036)
+    are exempt from the unsafe-fields and stale checks — their raw
+    text already sits in a file the game reads, and unresolved or
+    random-pick entries are reported as their own notes. Duplicates
+    among opened entries count by raw text; ambiguous opened entries
+    still flag, read from the node's stored classification.
     """
     issues = []
+    concrete = [row for row in entries if _row_node(row) is None]
+    opened = [row for row in entries if _row_node(row) is not None]
     if not entries:
         issues.append(QueueIssue(
             "empty", "blocking", "Add at least one chart to the course."))
-    else:
-        error = validate_course_fields(entries)
+    elif concrete:
+        error = validate_course_fields(concrete)
         if error:
             issues.append(QueueIssue("unsafe", "blocking", error))
     types = mixed_chart_types(entries)
@@ -177,27 +214,48 @@ def validate_queue(entries: list[dict],
             "mixed-types", "confirm",
             "Mixed chart types (" + ", ".join(types) + "): a .CRS entry "
             "stores the song and difficulty, not the chart type."))
-    ambiguous = find_ambiguous_course_entries(entries, library_rows)
-    if ambiguous:
-        count = len(ambiguous)
+    ambiguous = find_ambiguous_course_entries(concrete, library_rows)
+    ambiguous_opened = sum(
+        1 for row in opened
+        if _row_node(row).classification == "ambiguous")
+    ambiguous_count = len(ambiguous) + ambiguous_opened
+    if ambiguous_count:
         issues.append(QueueIssue(
             "ambiguous", "confirm",
-            f"{count} entr{'y' if count == 1 else 'ies'} match"
-            f"{'es' if count == 1 else ''} more than one chart in the "
-            "library, so the .CRS line does not say which was picked."))
-    identities = [_chart_identity(row) for row in entries]
+            f"{ambiguous_count} entr"
+            f"{'y' if ambiguous_count == 1 else 'ies'} match"
+            f"{'es' if ambiguous_count == 1 else ''} more than one chart "
+            "in the library, so the .CRS line does not say which was "
+            "picked."))
+    identities = [
+        ("node", _row_node(row).raw) if _row_node(row) is not None
+        else ("chart", _chart_identity(row))
+        for row in entries]
     duplicates = len(identities) - len(set(identities))
     if duplicates:
         issues.append(QueueIssue(
             "duplicates", "note",
             f"{duplicates} duplicate chart(s) in the queue."))
     library_identities = {_chart_identity(row) for row in library_rows}
-    stale = sum(1 for identity in identities
-                if identity not in library_identities)
+    stale = sum(1 for row in concrete
+                if _chart_identity(row) not in library_identities)
     if stale:
         issues.append(QueueIssue(
             "stale", "note",
             f"{stale} queued chart(s) changed or no longer in the library."))
+    for classification, kind, wording in (
+            ("unresolved", "unresolved",
+             "could not be matched to the library"),
+            ("random-pick", "random-pick",
+             "are random picks, chosen by the game"),
+            ("criteria", "criteria",
+             "are #SONGSELECT criteria entries")):
+        count = sum(1 for row in opened
+                    if _row_node(row).classification == classification)
+        if count:
+            issues.append(QueueIssue(
+                kind, "note",
+                f"{count} entr{'y' if count == 1 else 'ies'} {wording}."))
     severity_order = {"blocking": 0, "confirm": 1, "note": 2}
     issues.sort(key=lambda issue: severity_order[issue.severity])
     return tuple(issues)
@@ -391,19 +449,903 @@ def course_append_bytes(existing: bytes, song_lines: list[str]) -> bytes:
     return prefix + newline.join(line.encode("utf-8") for line in song_lines) + newline
 
 
+# --- The course-document model (Proposal 0036) ---------------------------
+#
+# A course file is parsed into document-anchored segments (course-level
+# directives wherever they occur, a #GAINSECONDS before the first
+# entry, header and trailer text) plus one CourseEntry node per entry
+# carrying the raw text around it: prefix chunks, the raw directive,
+# and its same-line suffix. Every character belongs to exactly one
+# segment, so serializing the shell with the rows seeded from the
+# parse reproduces the file byte for byte. Prefix/raw/suffix travel
+# with the entry when it moves; anchored segments keep their original
+# entry slot and are never deleted or duplicated with an entry. That
+# preserves raw association, not effective gameplay state — the effect
+# comparison below names changed gain/mods/course type instead.
+
+COURSE_LEVEL_TAGS = frozenset({
+    "COURSE", "COURSETRANSLIT", "SCRIPTER", "DESCRIPTION", "REPEAT",
+    "BANNER", "BACKGROUND", "LIVES", "METER",
+})
+
+# The engine's old-style difficulty synonyms (OldStyleStringToDifficulty
+# in Difficulty.cpp, v1.3.0), mapped to the library's difficulty names.
+_DIFFICULTY_ALIASES = {
+    "beginner": "beginner",
+    "easy": "easy", "basic": "easy", "light": "easy",
+    "medium": "medium", "another": "medium", "trick": "medium",
+    "standard": "medium", "difficult": "medium",
+    "hard": "hard", "ssr": "hard", "maniac": "hard", "heavy": "hard",
+    "challenge": "challenge", "smaniac": "challenge",
+    "expert": "challenge", "oni": "challenge",
+    "edit": "edit",
+}
+
+
+@dataclasses.dataclass(frozen=True)
+class AnchoredSegment:
+    """Document-owned raw text, emitted at its original entry slot.
+
+    slot is how many entries preceded the segment at parse (clamped to
+    the current queue length at serialize); trailer segments carry
+    slot=None and always emit after the last current entry. order is
+    the segment's source offset, the key that interleaves it with the
+    entry prefix chunks at its slot.
+    """
+
+    slot: int | None
+    order: int
+    text: str
+
+
+@dataclasses.dataclass(frozen=True)
+class CourseEntry:
+    """One opened entry's node, carried in its queue row (Proposal 0036).
+
+    prefix is a tuple of (order, text) chunks — the raw text since the
+    previous entry's suffix ended, split where anchored segments sit
+    inside it. raw is the directive text, suffix its same-line
+    trailing text through the newline. classification is the stored
+    resolution result (resolved / ambiguous / unresolved /
+    random-pick / criteria), read by validation, append refusals, and
+    the effect comparison rather than re-derived. following_hash
+    fingerprints the text that followed the entry at open, so an
+    unterminated entry whose following text changed can be repaired;
+    None (a duplicate) always repairs. generated marks a duplicated
+    node, whose text gets a joining newline like generated text.
+    """
+
+    entry_id: int
+    prefix: tuple
+    raw: str
+    suffix: str
+    kind: str               # "song" | "songselect"
+    path: str = ""
+    difficulty: str = ""
+    criteria: str = ""
+    classification: str = "unresolved"
+    unterminated: bool = False
+    following_hash: str | None = None
+    generated: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
+class CourseDocument:
+    """The document shell: anchored segments and title location only.
+
+    Deliberately no entries field — parse_course_document returns the
+    nodes separately, the builder seeds queue rows from them, and
+    serialization reads nodes back out of the current rows, so the
+    queue is the single source of truth for entries.
+    """
+
+    anchored: tuple
+    bom: bool
+    newline: str
+    title: str
+    title_segment_order: int | None
+    title_span: tuple | None
+
+
+class _Directive(NamedTuple):
+    name: str           # upper-cased directive name
+    start: int          # offset of '#'
+    end: int            # offset just past ';' (or the recovery point)
+    value_start: int    # offset just past ':' (== end - 1 for '#NAME;')
+    value_end: int      # offset of ';' (or the recovery point)
+    terminated: bool
+
+
+def _scan_directives(text: str) -> list[_Directive]:
+    """Scan directives offset-preservingly (Proposal 0036).
+
+    Recognition is pinned: '#' immediately followed by the name, names
+    matched case-insensitively, a name must not be followed by another
+    name character (#SONGFOO: is an unknown directive, not an entry),
+    and ':' or ';' must follow the name immediately — the engine
+    compares the name untrimmed, so '#SONG :...' is not a song to the
+    game and is plain text here. Comments and backslash escapes are
+    respected inside and outside values. A '#' that is the first
+    non-blank character of a line while a value is open ends that
+    value (the engine's MsdFile::ReadBuf recovery), so a missing ';'
+    does not swallow the next directive.
+    """
+    directives = []
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char == "\\" and index + 1 < length:
+            index += 2
+            continue
+        if char == "/" and text[index + 1:index + 2] == "/":
+            while index < length and text[index] not in "\r\n":
+                index += 1
+            continue
+        if char != "#":
+            index += 1
+            continue
+        name_end = index + 1
+        while name_end < length and (
+                text[name_end].isalnum() or text[name_end] == "_"):
+            name_end += 1
+        if name_end == index + 1 or name_end >= length or \
+                text[name_end] not in ":;":
+            index += 1
+            continue
+        name = text[index + 1:name_end].upper()
+        if text[name_end] == ";":
+            directives.append(_Directive(
+                name, index, name_end + 1, name_end, name_end, True))
+            index = name_end + 1
+            continue
+        value_start = name_end + 1
+        cursor = value_start
+        terminated = False
+        in_comment = False
+        at_line_start = False  # only blanks seen since the last newline
+        while cursor < length:
+            char = text[cursor]
+            if in_comment:
+                if char in "\r\n":
+                    in_comment = False
+                    at_line_start = True
+                cursor += 1
+                continue
+            if char == "\\" and cursor + 1 < length:
+                at_line_start = False
+                cursor += 2
+                continue
+            if char == "/" and text[cursor + 1:cursor + 2] == "/":
+                in_comment = True
+                at_line_start = False
+                cursor += 2
+                continue
+            if char == ";":
+                terminated = True
+                break
+            if char == "#" and at_line_start:
+                break
+            if char in "\r\n":
+                at_line_start = True
+            elif char not in " \t":
+                at_line_start = False
+            cursor += 1
+        end = cursor + 1 if terminated else cursor
+        directives.append(_Directive(
+            name, index, end, value_start, cursor, terminated))
+        index = end
+    return directives
+
+
+def _directive_fields(text: str, directive: _Directive) -> list[tuple]:
+    """A directive value's fields as (start, end) spans in text.
+
+    Split on unescaped ':' outside comments. Field values are stripped
+    for interpretation by the caller; raw text never is.
+    """
+    fields = []
+    start = directive.value_start
+    cursor = start
+    in_comment = False
+    while cursor < directive.value_end:
+        char = text[cursor]
+        if in_comment:
+            if char in "\r\n":
+                in_comment = False
+            cursor += 1
+            continue
+        if char == "\\" and cursor + 1 < directive.value_end:
+            cursor += 2
+            continue
+        if char == "/" and text[cursor + 1:cursor + 2] == "/":
+            in_comment = True
+            cursor += 2
+            continue
+        if char == ":":
+            fields.append((start, cursor))
+            start = cursor + 1
+        cursor += 1
+    fields.append((start, directive.value_end))
+    return fields
+
+
+def _field_value(text: str, span: tuple) -> str:
+    """A field's interpreted value: comments stripped, then trimmed."""
+    return _strip_course_comments(text[span[0]:span[1]]).strip()
+
+
+def _field_span(text: str, span: tuple) -> tuple:
+    """A field's trimmed span, ending before any trailing comment."""
+    start, end = span
+    cursor = start
+    while cursor < end:
+        if text[cursor] == "\\" and cursor + 1 < end:
+            cursor += 2
+            continue
+        if text[cursor] == "/" and text[cursor + 1:cursor + 2] == "/":
+            end = cursor
+            break
+        cursor += 1
+    while start < end and text[start] in " \t\r\n":
+        start += 1
+    while end > start and text[end - 1] in " \t\r\n":
+        end -= 1
+    return (start, end)
+
+
+def _suffix_end(text: str, raw_end: int, directive_starts: set) -> int:
+    """Where same-line trailing text after a directive ends.
+
+    Through the newline inclusive, or up to the next directive's '#'
+    if one starts on the same line outside a comment — so a trailing
+    comment stays with its entry and two directives on one line
+    partition cleanly.
+    """
+    cursor = raw_end
+    length = len(text)
+    while cursor < length:
+        char = text[cursor]
+        if char == "/" and text[cursor + 1:cursor + 2] == "/":
+            while cursor < length and text[cursor] not in "\r\n":
+                cursor += 1
+            continue
+        if char == "\\" and cursor + 1 < length:
+            cursor += 2
+            continue
+        if char in "\r\n":
+            if char == "\r" and text[cursor + 1:cursor + 2] == "\n":
+                return cursor + 2
+            return cursor + 1
+        if char == "#" and cursor in directive_starts:
+            return cursor
+        cursor += 1
+    return length
+
+
+def _following_hash(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def parse_course_document(data: bytes) -> tuple[CourseDocument, list]:
+    """Parse course bytes into a document shell plus entry nodes.
+
+    Raises UnicodeDecodeError for a file that is not UTF-8 and
+    ValueError for one with no #COURSE directive — both refused at
+    open exactly as append refuses them today. A file with #COURSE
+    and no entries opens as an empty queue of anchored segments only.
+    """
+    bom = data.startswith(b"\xef\xbb\xbf")
+    text = data.decode("utf-8-sig")
+    directives = _scan_directives(text)
+    course_directives = [d for d in directives if d.name == "COURSE"]
+    if not course_directives:
+        raise ValueError(
+            "The selected file does not contain a #COURSE directive, "
+            "so it is not a readable course.")
+    newline = "\n"
+    first_break = text.find("\n")
+    if first_break > 0 and text[first_break - 1] == "\r":
+        newline = "\r\n"
+    entry_directives = [d for d in directives
+                        if d.name in ("SONG", "SONGSELECT")]
+    directive_starts = {d.start for d in directives}
+    first_entry_start = (entry_directives[0].start
+                         if entry_directives else len(text))
+
+    def is_anchored(directive):
+        return (directive.name in COURSE_LEVEL_TAGS
+                or (directive.name == "GAINSECONDS"
+                    and directive.start < first_entry_start))
+
+    # The header boundary: everything before the first entry is
+    # anchored except from the first #MODS onward, or except the
+    # comment lines directly above the first song when there is no
+    # #MODS (Proposal 0036). Anchored directives inside the prefix
+    # region (a #GAINSECONDS after the #MODS, course-level tags) stay
+    # anchored; order keys preserve the unchanged byte sequence.
+    if not entry_directives:
+        prefix_start = len(text)
+    else:
+        mods = [d for d in directives
+                if d.name == "MODS" and d.start < first_entry_start]
+        if mods:
+            prefix_start = mods[0].start
+        else:
+            line_start = text.rfind("\n", 0, first_entry_start) + 1
+            prefix_start = line_start
+            if text[line_start:first_entry_start].strip():
+                prefix_start = first_entry_start
+            else:
+                cursor = line_start
+                while cursor > 0:
+                    prev_end = cursor - 1  # the newline itself
+                    if prev_end > 0 and text[prev_end - 1] == "\r":
+                        prev_end -= 1
+                    prev_start = text.rfind("\n", 0, prev_end) + 1
+                    if text[prev_start:prev_end].lstrip().startswith("//"):
+                        prefix_start = prev_start
+                        cursor = prev_start
+                    else:
+                        break
+
+    anchored = []
+    prefix_chunks: list[list] = [[] for _ in entry_directives]
+
+    def split_region(start, end, slot, chunks):
+        """Partition [start, end) into anchored segments and chunks.
+
+        Anchored directives own their same-line suffix; the gaps are
+        prefix chunks for the following entry (chunks None for the
+        trailer, where gaps are anchored too — handled by the caller
+        merging the whole trailer instead).
+        """
+        cursor = start
+        for directive in directives:
+            if directive.start < start or directive.start >= end:
+                continue
+            if not is_anchored(directive):
+                continue
+            if directive.start > cursor:
+                chunks.append((cursor, text[cursor:directive.start]))
+            seg_end = _suffix_end(text, directive.end, directive_starts)
+            anchored.append(AnchoredSegment(
+                slot, directive.start, text[directive.start:seg_end]))
+            cursor = seg_end
+        if end > cursor:
+            chunks.append((cursor, text[cursor:end]))
+
+    if not entry_directives:
+        if text:
+            anchored.append(AnchoredSegment(0, 0, text))
+    else:
+        if prefix_start > 0:
+            anchored.append(AnchoredSegment(
+                0, 0, text[:prefix_start]))
+        split_region(prefix_start, first_entry_start, 0,
+                     prefix_chunks[0])
+        suffix_ends = []
+        for directive in entry_directives:
+            if directive.terminated:
+                suffix_ends.append(_suffix_end(
+                    text, directive.end, directive_starts))
+            else:
+                suffix_ends.append(directive.end)
+        for index in range(len(entry_directives) - 1):
+            split_region(suffix_ends[index],
+                         entry_directives[index + 1].start,
+                         index + 1, prefix_chunks[index + 1])
+        trailer_start = suffix_ends[-1]
+        if trailer_start < len(text):
+            anchored.append(AnchoredSegment(
+                None, trailer_start, text[trailer_start:]))
+
+    # The title is the last #COURSE directive's first field, as the
+    # game reads it; record which anchored segment holds its span.
+    title_directive = course_directives[-1]
+    title_field = _directive_fields(text, title_directive)[0]
+    title_span = _field_span(text, title_field)
+    title = _field_value(text, title_field)
+    title_segment_order = None
+    title_relative_span = None
+    for segment in anchored:
+        seg_start = segment.order
+        seg_end = seg_start + len(segment.text)
+        if seg_start <= title_directive.start < seg_end:
+            title_segment_order = segment.order
+            title_relative_span = (title_span[0] - seg_start,
+                                   title_span[1] - seg_start)
+            break
+
+    entries = []
+    for index, directive in enumerate(entry_directives):
+        fields = _directive_fields(text, directive)
+        suffix_end = suffix_ends[index] if entry_directives else 0
+        if directive.name == "SONGSELECT":
+            node = CourseEntry(
+                entry_id=index,
+                prefix=tuple(prefix_chunks[index]),
+                raw=text[directive.start:directive.end],
+                suffix=text[directive.end:suffix_end],
+                kind="songselect",
+                criteria=":".join(
+                    _field_value(text, span) for span in fields),
+                classification="criteria",
+                unterminated=not directive.terminated,
+                following_hash=_following_hash(text[suffix_end:]),
+            )
+        else:
+            node = CourseEntry(
+                entry_id=index,
+                prefix=tuple(prefix_chunks[index]),
+                raw=text[directive.start:directive.end],
+                suffix=text[directive.end:suffix_end],
+                kind="song",
+                path=_field_value(text, fields[0]) if fields else "",
+                difficulty=(_field_value(text, fields[1])
+                            if len(fields) > 1 else ""),
+                classification="unresolved",
+                unterminated=not directive.terminated,
+                following_hash=_following_hash(text[suffix_end:]),
+            )
+        entries.append(node)
+
+    document = CourseDocument(
+        anchored=tuple(anchored), bom=bom, newline=newline,
+        title=title, title_segment_order=title_segment_order,
+        title_span=title_relative_span)
+    return document, entries
+
+
+class _Piece(NamedTuple):
+    kind: str           # "text" | "entry"
+    text: str
+    node: object = None
+    join_before: bool = False
+
+
+def _ordered_pieces(document: CourseDocument, rows: list,
+                    title: str | None) -> list[_Piece]:
+    """The emission order: anchored segments and prefix chunks merged
+    by order key at each slot, then the slot's entry; trailer last."""
+    pieces = []
+    title_value = document.title if title is None else title.strip()
+    for slot in range(len(rows) + 1):
+        items = []
+        for segment in document.anchored:
+            if segment.slot is None:
+                continue
+            if segment.slot == slot or (
+                    slot == len(rows) and segment.slot > slot):
+                text = segment.text
+                if (segment.order == document.title_segment_order
+                        and document.title_span is not None
+                        and title_value != document.title):
+                    start, end = document.title_span
+                    text = text[:start] + title_value + text[end:]
+                items.append((segment.order, _Piece("text", text)))
+        node = _row_node(rows[slot]) if slot < len(rows) else None
+        if node is not None:
+            for order, chunk in node.prefix:
+                items.append((order, _Piece("text", chunk)))
+        items.sort(key=lambda item: item[0])
+        slot_pieces = [piece for _order, piece in items]
+        if node is not None and node.generated and slot_pieces:
+            first = slot_pieces[0]
+            if first.text and not first.text.startswith(("\n", "\r")):
+                slot_pieces[0] = first._replace(join_before=True)
+        pieces.extend(slot_pieces)
+        if slot < len(rows):
+            row = rows[slot]
+            if node is not None:
+                join = (node.generated and not node.prefix
+                        and not node.raw.startswith(("\n", "\r")))
+                pieces.append(_Piece(
+                    "entry", node.raw + node.suffix, node, join))
+            else:
+                line = course_song_line(
+                    str(row.get("Course path", "")),
+                    str(row.get("Difficulty", "")))
+                pieces.append(_Piece(
+                    "entry", line + document.newline, None, True))
+    for segment in document.anchored:
+        if segment.slot is None:
+            text = segment.text
+            if (segment.order == document.title_segment_order
+                    and document.title_span is not None
+                    and title_value != document.title):
+                start, end = document.title_span
+                text = text[:start] + title_value + text[end:]
+            pieces.append(_Piece("text", text))
+    return pieces
+
+
+def _ends_in_open_comment(text: str) -> bool:
+    """Whether text ends inside an open // comment (no newline after)."""
+    line_start = max(text.rfind("\n"), text.rfind("\r")) + 1
+    tail = text[line_start:]
+    cursor = 0
+    while cursor < len(tail):
+        if tail[cursor] == "\\" and cursor + 1 < len(tail):
+            cursor += 2
+            continue
+        if tail[cursor] == "/" and tail[cursor + 1:cursor + 2] == "/":
+            return True
+        cursor += 1
+    return False
+
+
+def _repair_unterminated(raw: str) -> str:
+    """Insert ';' after raw's last non-whitespace, non-comment char.
+
+    Appending it to the raw text as-is would put it after the line
+    break (changing the difficulty to "Hard\\n") or inside a trailing
+    comment (leaving the entry unterminated) — Proposal 0036.
+    """
+    last_significant = -1
+    cursor = 0
+    in_comment = False
+    while cursor < len(raw):
+        char = raw[cursor]
+        if in_comment:
+            if char in "\r\n":
+                in_comment = False
+            cursor += 1
+            continue
+        if char == "\\" and cursor + 1 < len(raw):
+            last_significant = cursor + 1
+            cursor += 2
+            continue
+        if char == "/" and raw[cursor + 1:cursor + 2] == "/":
+            in_comment = True
+            cursor += 2
+            continue
+        if char not in " \t\r\n":
+            last_significant = cursor
+        cursor += 1
+    if last_significant < 0:
+        return raw + ";"
+    return raw[:last_significant + 1] + ";" + raw[last_significant + 1:]
+
+
+def serialize_course_document(document: CourseDocument, rows: list,
+                              title: str | None) -> bytes:
+    """Serialize the shell with the current queue rows and title.
+
+    Anchored segments emit at their slots, entry nodes emit
+    prefix/raw/suffix from the rows, node-less rows emit a generated
+    #SONG line. The joining rule is stated about the output: if the
+    text emitted so far ends inside an open // comment and anything
+    follows, the document newline is inserted first, so a last-line
+    comment cannot swallow the next song on a reorder. Generated text
+    additionally gets a joining newline whenever the previous segment
+    does not end with one. An unterminated entry whose following
+    emitted text differs from what followed it at open gets its ';'
+    repaired in. An unchanged document triggers none of these and
+    round-trips byte-identical, BOM included.
+    """
+    pieces = _ordered_pieces(document, rows, title)
+    out = ""
+    for index, piece in enumerate(pieces):
+        if not piece.text:
+            continue
+        if out and _ends_in_open_comment(out):
+            out += document.newline
+        elif (piece.join_before and out
+                and not out.endswith(("\n", "\r"))):
+            out += document.newline
+        text = piece.text
+        node = piece.node
+        if piece.kind == "entry" and node is not None \
+                and node.unterminated:
+            following = "".join(
+                later.text for later in pieces[index + 1:])
+            if node.following_hash is None or \
+                    _following_hash(following) != node.following_hash:
+                text = _repair_unterminated(node.raw) + node.suffix
+        out += text
+    data = out.encode("utf-8")
+    if document.bom:
+        data = b"\xef\xbb\xbf" + data
+    return data
+
+
+_RANDOM_PICK = re.compile(
+    r"^(BEST|WORST|GRADEBEST|GRADEWORST)\d+$", re.IGNORECASE)
+_METER_RANGE = re.compile(r"^(\d+)\.\.(\d+)$")
+_METER_SINGLE = re.compile(r"^\d+$")
+
+
+def _difficulty_slot(name) -> str:
+    """The difficulty slot a name means, aliases included."""
+    key = difficulty_key(name)
+    return _DIFFICULTY_ALIASES.get(key, key)
+
+
+def resolve_course_entries(entries: list, library_rows: list) -> list:
+    """Resolve opened entry nodes to display rows (Proposal 0036).
+
+    Returns one row dict per node, the node attached under
+    "_course_entry" with its classification stored on it. Matching
+    mirrors the engine's spelling rules: path separators normalized
+    and compared casefolded, difficulty compared through the alias
+    table. Classification is by the first field: only *, Pack/*, and
+    BEST/WORST/GRADEBEST/GRADEWORST<n> are random picks; a fixed or
+    bare song with a meter value or range resolves, is ambiguous, or
+    is unresolved like any other fixed song. Library rows are copied,
+    never mutated.
+    """
+    by_path: dict[str, list] = {}
+    by_bare: dict[str, list] = {}
+    for row in library_rows:
+        course_path = row.get("Course path")
+        if isinstance(course_path, str) and course_path:
+            by_path.setdefault(
+                course_path.replace("\\", "/").casefold(), []).append(row)
+            folder = course_path.replace("\\", "/").rsplit("/", 1)[-1]
+            by_bare.setdefault(folder.casefold(), []).append(row)
+        title = row.get("Title")
+        if isinstance(title, str) and title:
+            by_bare.setdefault(title.casefold(), []).append(row)
+
+    rows = []
+    for node in entries:
+        if node.kind == "songselect":
+            row = {"Pack": "", "Title": node.criteria, "Type": "",
+                   "Difficulty": "", "Meter": "", "Time": ""}
+            row["_course_entry"] = dataclasses.replace(
+                node, classification="criteria")
+            rows.append(row)
+            continue
+        selector = node.path.strip()
+        normalized = selector.replace("\\", "/")
+        is_random = (
+            selector == "*"
+            or _RANDOM_PICK.match(selector) is not None
+            or (normalized.endswith("/*")
+                and normalized.count("/") == 1
+                and len(normalized) > 2))
+        if is_random:
+            row = {"Pack": "", "Title": f"Random pick — {selector}",
+                   "Type": "", "Difficulty": node.difficulty,
+                   "Meter": "", "Time": ""}
+            row["_course_entry"] = dataclasses.replace(
+                node, classification="random-pick")
+            rows.append(row)
+            continue
+        if "/" in normalized:
+            candidates = by_path.get(normalized.casefold(), [])
+        else:
+            seen = set()
+            candidates = []
+            for row in by_bare.get(normalized.casefold(), []):
+                if id(row) not in seen:
+                    seen.add(id(row))
+                    candidates.append(row)
+        difficulty = node.difficulty.strip()
+        range_match = _METER_RANGE.match(difficulty)
+        if range_match:
+            low, high = int(range_match.group(1)), int(range_match.group(2))
+            matches = [row for row in candidates
+                       if _meter_in(row, low, high)]
+        elif _METER_SINGLE.match(difficulty):
+            meter = int(difficulty)
+            matches = [row for row in candidates
+                       if _meter_in(row, meter, meter)]
+        else:
+            slot = _difficulty_slot(difficulty)
+            matches = [row for row in candidates
+                       if _difficulty_slot(row.get("Difficulty", ""))
+                       == slot]
+        if len(matches) == 1:
+            row = dict(matches[0])
+            classification = "resolved"
+        elif len(matches) > 1:
+            row = dict(matches[0])
+            # The file does not say which chart: Type and Chart blank,
+            # Meter blank unless every match agrees. The library's
+            # Course path and Difficulty stay, so the ambiguity
+            # warning keys on them (Proposal 0036).
+            row["Type"] = ""
+            row["Chart"] = ""
+            meters = {str(match.get("Meter", "")) for match in matches}
+            if len(meters) > 1:
+                row["Meter"] = ""
+            classification = "ambiguous"
+        else:
+            pack = (normalized.split("/", 1)[0]
+                    if "/" in normalized else "")
+            row = {"Pack": pack, "Title": selector, "Type": "",
+                   "Difficulty": node.difficulty, "Meter": "",
+                   "Time": ""}
+            classification = "unresolved"
+        row["_course_entry"] = dataclasses.replace(
+            node, classification=classification)
+        rows.append(row)
+    return rows
+
+
+def _meter_in(row: dict, low: int, high: int) -> bool:
+    try:
+        meter = float(row.get("Meter"))
+    except (TypeError, ValueError):
+        return False
+    return low <= meter <= high
+
+
+def _row_identity(row: dict) -> tuple:
+    """A queue row's stable identity for effect/changed comparisons."""
+    node = _row_node(row)
+    if node is not None:
+        return ("entry", node.entry_id)
+    if "_queue_id" in row:
+        return ("queue", row["_queue_id"])
+    return ("row", id(row))
+
+
+def effect_snapshot(document: CourseDocument, rows: list) -> tuple:
+    """Snapshot effective state keyed by entry identity (Proposal 0036).
+
+    Returns (per_entry, course_type): per_entry maps each row's
+    stable identity to (gain, pending mods), course_type is one of
+    Endless / Oni / Survival / Nonstop.
+    """
+    gain = 0.0
+    pending_mods: list[str] = []
+    repeat = False
+    lives = 0
+    first_gain = None
+    per_entry = {}
+    # Walk slots in emission order, pairing each entry piece with its
+    # row: pieces and rows advance together.
+    pieces = _ordered_pieces(document, rows, document.title)
+    row_index = 0
+    for piece in pieces:
+        if piece.kind == "text":
+            for directive in _scan_directives(piece.text):
+                value = _field_value(
+                    piece.text,
+                    _directive_fields(piece.text, directive)[0])
+                if directive.name == "GAINSECONDS":
+                    try:
+                        gain = float(value)
+                    except ValueError:
+                        gain = 0.0
+                elif directive.name == "MODS":
+                    pending_mods.append(value)
+                elif directive.name == "REPEAT":
+                    if "yes" in value.casefold():
+                        repeat = True
+                elif directive.name == "LIVES":
+                    try:
+                        lives = max(int(float(value)), 0)
+                    except ValueError:
+                        lives = 0
+            continue
+        row = rows[row_index]
+        row_index += 1
+        node = _row_node(row)
+        classification = node.classification if node else "resolved"
+        entry_gain = 0.0 if classification == "criteria" else gain
+        per_entry[_row_identity(row)] = (entry_gain, tuple(pending_mods))
+        if classification != "unresolved":
+            if first_gain is None:
+                first_gain = entry_gain
+            pending_mods = []
+    if repeat:
+        course_type = "Endless"
+    elif lives > 0:
+        course_type = "Oni"
+    elif first_gain is not None and first_gain > 0:
+        course_type = "Survival"
+    else:
+        course_type = "Nonstop"
+    return per_entry, course_type
+
+
+def effect_warning(document: CourseDocument, rows: list,
+                   baseline: tuple) -> QueueIssue | None:
+    """The confirm issue naming changed effect, or None (Proposal 0036).
+
+    Compares each surviving entry's effective gain and timed mods
+    against the open/save baseline snapshot, plus the course type.
+    Added and duplicated entries have no baseline entry and are judged
+    through the course type and their effect on survivors.
+    """
+    baseline_entries, baseline_type = baseline
+    current_entries, current_type = effect_snapshot(document, rows)
+    gain_changed = 0
+    mods_changed = 0
+    for identity, (gain, mods) in current_entries.items():
+        if identity not in baseline_entries:
+            continue
+        base_gain, base_mods = baseline_entries[identity]
+        if gain != base_gain:
+            gain_changed += 1
+        if mods != base_mods:
+            mods_changed += 1
+    parts = []
+    if gain_changed:
+        parts.append(
+            f"Time bonus changed for {gain_changed} "
+            f"song{'s' if gain_changed != 1 else ''}")
+    if mods_changed:
+        parts.append(
+            f"timed mods changed for {mods_changed} "
+            f"song{'s' if mods_changed != 1 else ''}")
+    if current_type != baseline_type:
+        if baseline_type == "Survival":
+            parts.append("course is no longer Survival")
+        else:
+            parts.append(
+                f"course type changed from {baseline_type} "
+                f"to {current_type}")
+    if not parts:
+        return None
+    message = "; ".join(parts) + "."
+    message = message[0].upper() + message[1:]
+    return QueueIssue("effect", "confirm", message)
+
+
+def write_course_bytes_atomically(data: bytes, path: str) -> None:
+    """Write course bytes atomically (Proposal 0036).
+
+    A temporary file in the same directory — its name never ends in
+    .crs, so the game cannot pick up a half-written course — flushed
+    and fsynced, given the original's permission bits when
+    overwriting, then os.replace'd over os.path.realpath(path), so
+    saving through a symlink writes the target. A failure at any
+    point leaves the original untouched and removes the temp file.
+    """
+    target = os.path.realpath(path)
+    directory = os.path.dirname(target) or "."
+    mode = None
+    try:
+        mode = stat.S_IMODE(os.stat(target).st_mode)
+    except OSError:
+        mode = None
+    handle, temp_path = tempfile.mkstemp(
+        dir=directory, prefix=".course-", suffix=".tmp")
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if mode is not None:
+            os.chmod(temp_path, mode)
+        os.replace(temp_path, target)
+    except BaseException:
+        try:
+            os.unlink(temp_path)
+        except OSError:
+            pass
+        raise
+
+
 __all__ = [
+    "COURSE_LEVEL_TAGS",
     "COURSE_UNSAFE_CHARS",
+    "AnchoredSegment",
+    "CourseDocument",
+    "CourseEntry",
     "QueueIssue",
     "course_append_bytes",
     "course_song_line",
     "course_song_lines",
     "course_trailing_risk",
     "difficulty_key",
+    "effect_snapshot",
+    "effect_warning",
     "expand_playlist",
     "find_ambiguous_course_entries",
     "format_new_course",
     "mixed_chart_types",
+    "parse_course_document",
     "parse_course_text",
+    "resolve_course_entries",
+    "serialize_course_document",
     "validate_course_fields",
+    "validate_course_title",
     "validate_queue",
+    "write_course_bytes_atomically",
 ]

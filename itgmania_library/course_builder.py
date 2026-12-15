@@ -7,6 +7,9 @@ through its constructor.
 
 from __future__ import annotations
 
+import dataclasses
+import hashlib
+import os
 import re
 try:
     import tkinter as tk
@@ -22,12 +25,19 @@ from itgmania_library import theme
 from itgmania_library.library_course import (
     course_append_bytes,
     course_song_lines,
+    effect_snapshot,
+    effect_warning,
     expand_playlist,
     find_ambiguous_course_entries,
     format_new_course,
     mixed_chart_types,
+    parse_course_document,
+    resolve_course_entries,
+    serialize_course_document,
     validate_course_fields,
+    validate_course_title,
     validate_queue,
+    write_course_bytes_atomically,
 )
 from itgmania_library.library_format import format_duration, number
 from itgmania_library.library_geometry import (
@@ -117,6 +127,20 @@ class CourseBuilder:
         self._preview_labels = []
         self._buttons = {}
         self._move_menu = None
+        self._course_menu = None
+        self._save_button = None
+        self._heading_var = None
+        # Open-document state (Proposal 0036): at most one document
+        # shell beside the queue, its current path, and the open/save
+        # baselines dirty, external-change, changed-entries, and the
+        # effect warning compare against. A fresh queue has none.
+        self._document = None
+        self._current_path = None
+        self._baseline_bytes = None
+        self._baseline_hash = None
+        self._baseline_identities = ()
+        self._effect_baseline = None
+        self._next_identity = 0
         # The tint exists from construction so selection bookkeeping never meets
         # None (issue #92); open_dialog replaces it with one bound to the queue tree.
         self._tint = row_tints.SelectedRowTint(None)
@@ -128,6 +152,146 @@ class CourseBuilder:
         theme default centered over the main window (Proposal 0016).
         """
         return self._placement.geometry_for_open(theme.COURSE_BUILDER_GEOMETRY)
+
+    # --- Open-document state (Proposal 0036) -------------------------
+
+    def _title_text(self):
+        return self.title_var.get() if self.title_var is not None else ""
+
+    def _is_dirty(self):
+        """Whether closing would lose work (Proposal 0036).
+
+        With a document open, dirty means the serialized document
+        differs from the last open/save baseline bytes. A fresh queue
+        has no baseline: any entries (including the selection
+        pre-populated at dialog open) are dirty, a title typed into an
+        otherwise empty fresh queue is not, as today.
+        """
+        document = getattr(self, "_document", None)
+        if document is None:
+            return bool(self.entries)
+        current = serialize_course_document(
+            document, self.entries, self._title_text())
+        return current != self._baseline_bytes
+
+    def _discard_message(self, action):
+        if getattr(self, "_current_path", None):
+            name = os.path.basename(self._current_path)
+            return (f"{action} discards the unsaved changes to "
+                    f"{name}. Continue anyway?")
+        queued = len(self.entries)
+        return (f"{action} discards the {queued} queued chart(s). "
+                "Continue anyway?")
+
+    def _confirm_discard(self, action):
+        if not self._is_dirty():
+            return True
+        return messagebox.askyesno(
+            "Discard course queue?", self._discard_message(action),
+            parent=self.window)
+
+    def _row_identity(self, row):
+        node = row.get("_course_entry")
+        if node is not None:
+            return ("entry", node.entry_id)
+        if "_queue_id" in row:
+            return ("queue", row["_queue_id"])
+        return ("row", id(row))
+
+    def _entries_changed(self):
+        """Whether the entry sequence differs from the baseline.
+
+        Compared by stable identity, so a library reload that
+        re-resolves display rows never counts as a change.
+        """
+        if getattr(self, "_document", None) is None:
+            return True
+        current = tuple(self._row_identity(row) for row in self.entries)
+        return current != self._baseline_identities
+
+    def _fresh_identity(self):
+        identity = self._next_identity
+        self._next_identity += 1
+        return identity
+
+    def _prepare_added_rows(self, rows):
+        """Rows about to enter the queue, with identities if needed.
+
+        Charts added while a document is open carry a _queue_id from
+        the same counter as entry ids, on a copy — library rows are
+        never mutated. A fresh queue's rows stay as they are until a
+        save assigns identities.
+        """
+        if getattr(self, "_document", None) is None:
+            return list(rows)
+        prepared = []
+        for row in rows:
+            if row.get("_course_entry") is not None \
+                    or "_queue_id" in row:
+                prepared.append(row)
+            else:
+                copied = dict(row)
+                copied["_queue_id"] = self._fresh_identity()
+                prepared.append(copied)
+        return prepared
+
+    def _assign_queue_ids(self):
+        """Give every node-less row a _queue_id (at save).
+
+        Saving never attaches nodes: rows stay node-less so append of
+        the saved queue keeps working. Rows are copied before the key
+        is set, so a library row shared with the table is not mutated.
+        """
+        prepared = []
+        for row in self.entries:
+            if row.get("_course_entry") is None \
+                    and "_queue_id" not in row:
+                row = dict(row)
+                row["_queue_id"] = self._fresh_identity()
+            prepared.append(row)
+        self.entries = prepared
+
+    def _rebaseline(self, data, path):
+        """Record the open/save baselines for the current queue."""
+        self._current_path = path
+        self._baseline_bytes = data
+        self._baseline_hash = hashlib.sha256(data).hexdigest()
+        self._baseline_identities = tuple(
+            self._row_identity(row) for row in self.entries)
+        if self._document is not None:
+            self._effect_baseline = effect_snapshot(
+                self._document, self.entries)
+        self._update_heading_and_save_button()
+
+    def _detach_document(self):
+        self._document = None
+        self._current_path = None
+        self._baseline_bytes = None
+        self._baseline_hash = None
+        self._baseline_identities = ()
+        self._effect_baseline = None
+        self._update_heading_and_save_button()
+
+    def _update_heading_and_save_button(self):
+        if getattr(self, "_heading_var", None) is not None:
+            if self._current_path:
+                self._heading_var.set(
+                    os.path.basename(self._current_path))
+            else:
+                self._heading_var.set("Build a new course")
+        button = getattr(self, "_save_button", None)
+        if button is not None:
+            label = "Save" if self._current_path else "Save new .CRS…"
+            button.configure(text=label)
+            self._buttons.pop("Save", None)
+            self._buttons.pop("Save new .CRS…", None)
+            self._buttons[label] = button
+
+    def _popup_course_menu(self):
+        button = self._buttons["Course ▾"]
+        self._course_menu.tk_popup(
+            button.winfo_rootx(),
+            button.winfo_rooty() + button.winfo_height())
 
     def open_dialog(self):
         if self.window is not None and self.window.winfo_exists():
@@ -145,9 +309,19 @@ class CourseBuilder:
         window.transient(self.parent)
         self.entries: list[dict] = []
         self._last_removal = None  # a reopened window starts a fresh queue, with nothing to undo
+        # A reopened builder can never Save a fresh selection over the
+        # previous file (Proposal 0036).
+        self._document = None
+        self._current_path = None
+        self._baseline_bytes = None
+        self._baseline_hash = None
+        self._baseline_identities = ()
+        self._effect_baseline = None
 
         side_pad = scale_pixels(12, self._dpi_scale)
-        tk.Label(window, text="Build a new course", fg=theme.TEXT_TITLE,
+        self._heading_var = tk.StringVar(value="Build a new course")
+        tk.Label(window, textvariable=self._heading_var,
+                 fg=theme.TEXT_TITLE,
                  bg=theme.BG_WINDOW, font=theme.FONT_COURSE_TITLE).pack(
                      anchor="w", padx=side_pad,
                      pady=(scale_pixels(4, self._dpi_scale),
@@ -228,11 +402,28 @@ class CourseBuilder:
             self._display_order_rows))
         make_button(row1, "Add playlist…", self.add_playlist,
                     enabled=playlist_ready).pack(side="left", padx=(gap, 0))
-        make_button(row1, "Append to .CRS…",
-                    self.append_to_existing).pack(
-                        side="right", padx=(0, gap))
-        make_button(row1, "Save new .CRS…", self.save_new,
-                    primary=True).pack(side="right")
+        # Course ▾ plus one primary save button (Proposal 0036): row 1
+        # has no room for Open/Save/Save-as as three more buttons at
+        # the minimum size. The primary label follows whether a file
+        # is open; the menu follows the Move to ▾ precedent.
+        self._course_menu = tk.Menu(window, tearoff=0)
+        self._course_menu.add_command(
+            label="New course", command=self.new_course)
+        self._course_menu.add_command(
+            label="Open…", command=self.open_course)
+        self._course_menu.add_separator()
+        self._course_menu.add_command(
+            label="Save", command=self.save_course)
+        self._course_menu.add_command(
+            label="Save as…", command=self.save_as)
+        self._course_menu.add_separator()
+        self._course_menu.add_command(
+            label="Append to .CRS…", command=self.append_to_existing)
+        self._save_button = make_button(
+            row1, "Save new .CRS…", self.save_course, primary=True)
+        self._save_button.pack(side="right")
+        make_button(row1, "Course ▾", self._popup_course_menu).pack(
+            side="right", padx=(0, gap))
 
         # Row 2: queue editing. Move to top/bottom live in a menu:
         # as two buttons the row measured wider than the minimum
@@ -320,11 +511,12 @@ class CourseBuilder:
         queue_frame.pack(fill="both", expand=True, padx=side_pad)
 
         def _close(_event=None):
-            # Reopening this window starts an empty queue, so closing with charts queued loses them.
-            queued = len(self.entries)
-            if queued and not messagebox.askyesno(
+            # Closing prompts only when something actually changed
+            # (Proposal 0036): a fresh non-empty queue is unsaved work,
+            # an opened course looked at and closed is silent.
+            if self._is_dirty() and not messagebox.askyesno(
                     "Discard course queue?",
-                    f"Closing this window discards the {queued} queued chart(s). Close anyway?",
+                    self._discard_message("Closing this window"),
                     parent=window):
                 return "break"
             self.save_window_geometry()
@@ -351,8 +543,16 @@ class CourseBuilder:
         does nothing unless the dialog is open. With an empty queue there is
         nothing to ask about, but a removal remembered for Undo remove still holds
         rows from the previous library, so it is forgotten here.
+
+        With a document open (Proposal 0036) the node-carrying entries
+        are file text, not library rows: they re-resolve silently,
+        entry ids kept, and only node-less rows from the old library
+        are asked about, those rows only.
         """
         if self.window is None or not self.window.winfo_exists():
+            return
+        if getattr(self, "_document", None) is not None:
+            self._reload_with_document()
             return
         if not self.entries:
             self._last_removal = None  # no prompt, but undo must not bring back previous-library rows
@@ -367,6 +567,7 @@ class CourseBuilder:
                 parent=self.window):
             self.entries = []
             self._last_removal = None  # the remembered removal belonged to the cleared queue
+            self._detach_document()
             self.refresh_queue()
         else:
             # Keeping the queue still refreshes (Proposal 0035), so
@@ -376,6 +577,61 @@ class CourseBuilder:
             selected = [int(item) for item in self.tree.selection()]
             self.refresh_queue(selected)
 
+    def _reload_with_document(self):
+        """Library reload with a document open (Proposal 0036)."""
+        self._last_removal = None  # undo must not restore old-library rows
+        selected = []
+        if self.tree is not None:
+            try:
+                selected = [int(item) for item in self.tree.selection()]
+            except Exception:
+                selected = []
+        nodes = [row["_course_entry"] for row in self.entries
+                 if row.get("_course_entry") is not None]
+        before = {node.entry_id: node.classification for node in nodes}
+        resolved = resolve_course_entries(nodes, self._library_rows())
+        resolved_by_id = {
+            row["_course_entry"].entry_id: row for row in resolved}
+        newly_unresolved = 0
+        newly_resolved = 0
+        for node in nodes:
+            was = before[node.entry_id]
+            now = resolved_by_id[node.entry_id][
+                "_course_entry"].classification
+            if was != "unresolved" and now == "unresolved":
+                newly_unresolved += 1
+            elif was == "unresolved" and now != "unresolved":
+                newly_resolved += 1
+        self.entries = [
+            resolved_by_id[row["_course_entry"].entry_id]
+            if row.get("_course_entry") is not None else row
+            for row in self.entries]
+        node_less = [row for row in self.entries
+                     if row.get("_course_entry") is None]
+        if node_less and messagebox.askyesno(
+                "Library reloaded",
+                f"The library was reloaded while a course is open. "
+                f"{len(node_less)} queued chart(s) were added from the "
+                "previous library and may no longer match it.\n\n"
+                "Remove those chart(s), keeping the opened course "
+                "entries?",
+                parent=self.window):
+            self.entries = [row for row in self.entries
+                            if row.get("_course_entry") is not None]
+            selected = []
+        self.refresh_queue(selected)
+        if newly_unresolved or newly_resolved:
+            parts = []
+            if newly_unresolved:
+                parts.append(
+                    f"{newly_unresolved} "
+                    f"entr{'y' if newly_unresolved == 1 else 'ies'} "
+                    "newly unresolved")
+            if newly_resolved:
+                parts.append(
+                    f"{newly_resolved} newly resolved")
+            self._set_dialog_status("; ".join(parts) + ".")
+
     def confirm_discard_for_app_exit(self):
         """Ask whether quitting the app may discard the queue (issue #87).
 
@@ -383,14 +639,16 @@ class CourseBuilder:
         root would tear this dialog down without running its own close
         prompt, so the discard decision has to be asked for here, where the
         queue lives. Returns True when quitting may proceed — the dialog is
-        closed, the queue is empty, or the user agrees to discard it.
+        closed, nothing is dirty, or the user agrees to discard it
+        (Proposal 0036: a clean opened course quits silently).
         """
-        if self.window is None or not self.window.winfo_exists() or not self.entries:
+        if self.window is None or not self.window.winfo_exists():
             return True
-        queued = len(self.entries)
+        if not self._is_dirty():
+            return True
         return messagebox.askyesno(
             "Discard course queue?",
-            f"Quitting the app discards the {queued} queued chart(s). Quit anyway?",
+            self._discard_message("Quitting the app"),
             parent=self.window)
 
     def save_window_geometry(self):
@@ -406,7 +664,7 @@ class CourseBuilder:
 
     def add_selected(self):
         added = 0
-        for row in self._selected_rows():
+        for row in self._prepare_added_rows(self._selected_rows()):
             self.entries.append(row)
             added += 1
         if added:
@@ -415,6 +673,7 @@ class CourseBuilder:
 
     def _append_rows(self, rows):
         """Append rows once, forgetting the remembered removal."""
+        rows = self._prepare_added_rows(rows)
         if rows:
             self.entries.extend(rows)
             self._last_removal = None  # the queue changed, so positions no longer apply
@@ -675,7 +934,18 @@ class CourseBuilder:
         labels = getattr(self, "_preview_labels", [])
         if not labels:
             return
-        issues = validate_queue(self.entries, self._library_rows())
+        issues = list(validate_queue(self.entries, self._library_rows()))
+        if getattr(self, "_document", None) is not None \
+                and getattr(self, "_effect_baseline", None) is not None:
+            warning = effect_warning(
+                self._document, self.entries, self._effect_baseline)
+            if warning is not None:
+                # First among confirms, so the four-line cap cannot
+                # hide it behind "and N more" (Proposal 0036).
+                index = next(
+                    (i for i, issue in enumerate(issues)
+                     if issue.severity == "confirm"), len(issues))
+                issues.insert(index, warning)
         lines = [(issue.message,
                   theme.TEXT_ERROR if issue.severity == "blocking"
                   else theme.TEXT_MUTED)
@@ -836,7 +1106,20 @@ class CourseBuilder:
         if not selected:
             return
         for index in reversed(selected):
-            self.entries.insert(index + 1, dict(self.entries[index]))
+            copied = dict(self.entries[index])
+            node = copied.get("_course_entry")
+            if node is not None:
+                # The copy is independent, under a fresh entry_id,
+                # even when byte-identical (Proposal 0036).
+                copied["_course_entry"] = dataclasses.replace(
+                    node, entry_id=self._fresh_identity(),
+                    following_hash=None, generated=True)
+                copied.pop("_queue_id", None)
+            elif "_queue_id" in copied:
+                copied["_queue_id"] = self._fresh_identity()
+            elif getattr(self, "_document", None) is not None:
+                copied["_queue_id"] = self._fresh_identity()
+            self.entries.insert(index + 1, copied)
         copies = [index + 1 + rank for rank, index in enumerate(selected)]
         self._last_removal = None  # the queue changed, so positions no longer apply
         self.refresh_queue(copies)
@@ -865,26 +1148,65 @@ class CourseBuilder:
         self.refresh_queue(list(range(start, start + len(block))))
 
     def clear_queue(self):
-        """Empty the queue after confirming the count (Proposal 0035)."""
+        """Empty the queue after confirming the count (Proposal 0035).
+
+        With a document open and a non-empty queue, Clear also
+        detaches from the file (Proposal 0036), so Clear-then-add
+        cannot silently overwrite it under its old header/trailer;
+        the confirmation names the file. Clear on an already-empty
+        queue does nothing and does not detach, and a cancelled Clear
+        changes nothing.
+        """
         if not self.entries:
             return
         queued = len(self.entries)
+        if getattr(self, "_document", None) is not None:
+            name = os.path.basename(self._current_path or "the course")
+            question = (
+                f"Remove all {queued} queued chart(s) and close "
+                f"{name}? Saving will ask for a new file instead of "
+                "overwriting it.")
+        else:
+            question = f"Remove all {queued} queued chart(s)?"
         if not messagebox.askyesno(
-                "Clear course queue?",
-                f"Remove all {queued} queued chart(s)?",
-                parent=self.window):
+                "Clear course queue?", question, parent=self.window):
             return
         self.entries = []
         self._last_removal = None  # the remembered removal belonged to the cleared queue
+        if getattr(self, "_document", None) is not None:
+            self._detach_document()
         self.refresh_queue()
 
-    def validate(self, title=None):
-        error = validate_course_fields(self.entries, title)
+    def validate(self, title=None, prompt_always=False):
+        """Save-time validation (Proposals 0035 and 0036).
+
+        Blocking: empty queue (saving an emptied course is blocked as
+        a stated decision), an unsafe edited title, unsafe concrete
+        entries. Opened entries and an unedited title are exempt —
+        their text already sits in a file the game reads. The
+        mixed-type, ambiguous, and effect confirmations fire only
+        when the entry sequence changed from the open/save baseline,
+        unless prompt_always (append, which writes into a file whose
+        contents it does not model).
+        """
+        error = None
+        if not self.entries:
+            error = "Add at least one chart to the course."
+        elif title is not None and self._title_changed(title):
+            error = validate_course_title(title)
+        if error is None:
+            concrete = [row for row in self.entries
+                        if row.get("_course_entry") is None]
+            if concrete:
+                error = validate_course_fields(concrete)
         if error:
             # One title for every validation error: the message says what is wrong, and this check runs for
             # both saving a new course and appending to one.
             messagebox.showerror("Course problem", error, parent=self.window)
             return False
+
+        if not prompt_always and not self._entries_changed():
+            return True
 
         types = mixed_chart_types(self.entries)
         if len(types) > 1:
@@ -897,7 +1219,14 @@ class CourseBuilder:
             if not messagebox.askyesno("Mixed chart types", description, parent=self.window):
                 return False
 
-        ambiguous = find_ambiguous_course_entries(self.entries, self._library_rows())
+        concrete = [row for row in self.entries
+                    if row.get("_course_entry") is None]
+        ambiguous = find_ambiguous_course_entries(
+            concrete, self._library_rows())
+        ambiguous.extend(
+            row for row in self.entries
+            if row.get("_course_entry") is not None
+            and row["_course_entry"].classification == "ambiguous")
         if ambiguous:
             # Capped at 20 plus "and N more" (Proposal 0035): bulk
             # adds make a thousand-line listing reachable, with the
@@ -915,41 +1244,241 @@ class CourseBuilder:
             )
             if not messagebox.askyesno("Ambiguous chart entries", description, parent=self.window):
                 return False
+
+        if getattr(self, "_document", None) is not None \
+                and getattr(self, "_effect_baseline", None) is not None:
+            warning = effect_warning(
+                self._document, self.entries, self._effect_baseline)
+            if warning is not None and not messagebox.askyesno(
+                    "Course effect changed",
+                    warning.message + "\n\nSave the course anyway?",
+                    parent=self.window):
+                return False
         return True
 
-    def save_new(self):
-        title = self.title_var.get().strip()
-        if not self.validate(title):
-            return
+    def _title_changed(self, title):
+        document = getattr(self, "_document", None)
+        if document is None:
+            return True
+        return title.strip() != document.title
 
-        safe_name = re.sub(r'[<>:"/\\|?*]+', "_", title).strip(" .") or "Course"
-        path = filedialog.asksaveasfilename(
-            parent=self.window, title="Save new course", defaultextension=".crs",
-            filetypes=[("ITGmania course files", "*.crs")], initialfile=safe_name + ".crs",
-            confirmoverwrite=True,
+    def new_course(self):
+        """Detach from the open file and start fresh (Proposal 0036)."""
+        if not self._confirm_discard("Starting a new course"):
+            return
+        self.entries = []
+        self._last_removal = None
+        if self.title_var is not None:
+            self.title_var.set("")
+        self._detach_document()
+        self.refresh_queue()
+        self._set_dialog_status("New course.")
+
+    def open_course(self):
+        """Open an existing .crs into the queue (Proposal 0036).
+
+        The file is read, parsed, and resolved into temporary state
+        first; only then is discarding the current queue/document
+        confirmed. A cancelled dialog, a cancelled confirmation, or a
+        failed open leaves everything exactly as it was.
+        """
+        path = filedialog.askopenfilename(
+            parent=self.window, title="Open course",
+            filetypes=[("ITGmania course files", "*.crs"),
+                       ("All files", "*.*")],
         )
         if not path:
             return
-        song_lines = course_song_lines(self.entries)
-        body = format_new_course(title, song_lines)
         try:
-            with open(path, "w", encoding="utf-8", newline="") as handle:
-                handle.write(body)
+            with open(path, "rb") as handle:
+                data = handle.read()
         except OSError as exc:
-            messagebox.showerror("Could not save course", str(exc), parent=self.window)
+            messagebox.showerror(
+                "Could not read course", str(exc), parent=self.window)
             return
-        self._status.set(f"Saved course with {len(self.entries)} charts to {path}")
-        messagebox.showinfo("Course saved", f"Saved {title} with {len(self.entries)} charts.\n\n{path}",
-                            parent=self.window)
+        try:
+            document, nodes = parse_course_document(data)
+        except UnicodeError as exc:
+            messagebox.showerror(
+                "Could not read course",
+                f"The course could not be read as UTF-8.\n\n{exc}",
+                parent=self.window)
+            return
+        except ValueError as exc:
+            messagebox.showwarning(
+                "Not a readable course", str(exc), parent=self.window)
+            return
+        rows = resolve_course_entries(nodes, self._library_rows())
+        if not self._confirm_discard("Opening this course"):
+            return
+        self._document = document
+        self.entries = rows
+        self._last_removal = None
+        self._next_identity = max(
+            [node.entry_id for node in nodes], default=-1) + 1
+        if self.title_var is not None:
+            self.title_var.set(document.title)
+        self._rebaseline(data, path)
+        self.refresh_queue()
+        unresolved = sum(
+            1 for row in rows
+            if row["_course_entry"].classification == "unresolved")
+        report = (f"Opened {os.path.basename(path)}: "
+                  f"{len(rows)} entries.")
+        if unresolved:
+            report += (f" {unresolved} could not be matched to the "
+                       "library.")
+        self._set_dialog_status(report)
+
+    def save_course(self):
+        """The primary save button: overwrite, or save-new if fresh."""
+        if getattr(self, "_current_path", None):
+            self._save_current()
+        else:
+            self.save_new()
+
+    def _serialized_bytes(self, title):
+        if getattr(self, "_document", None) is not None:
+            return serialize_course_document(
+                self._document, self.entries, title)
+        body = format_new_course(title, course_song_lines(self.entries))
+        return body.encode("utf-8")
+
+    def _save_current(self):
+        title = self.title_var.get().strip()
+        if not self.validate(title):
+            return
+        path = self._current_path
+        if not os.path.exists(path):
+            # Deletion is an external change like any other.
+            if not messagebox.askyesno(
+                    "Course file deleted",
+                    f"{os.path.basename(path)} no longer exists on "
+                    "disk. Recreate it?",
+                    parent=self.window):
+                return
+        else:
+            try:
+                with open(path, "rb") as handle:
+                    current = handle.read()
+            except OSError as exc:
+                messagebox.showerror(
+                    "Could not read course", str(exc),
+                    parent=self.window)
+                return
+            if hashlib.sha256(current).hexdigest() \
+                    != self._baseline_hash:
+                if not messagebox.askyesno(
+                        "Course changed on disk",
+                        f"{os.path.basename(path)} changed on disk "
+                        "since it was opened. Overwrite those changes?",
+                        parent=self.window):
+                    return
+        data = self._serialized_bytes(title)
+        try:
+            write_course_bytes_atomically(data, path)
+        except OSError as exc:
+            messagebox.showerror(
+                "Could not save course", str(exc), parent=self.window)
+            return
+        self._assign_queue_ids()
+        self._rebaseline(data, path)
+        self.refresh_queue()
+        self._status.set(
+            f"Saved course with {len(self.entries)} charts to {path}")
+        self._set_dialog_status(f"Saved {os.path.basename(path)}.")
+
+    def save_new(self):
+        self._save_as_dialog("Save new course")
+
+    def save_as(self):
+        self._save_as_dialog("Save course as")
+
+    def _save_as_dialog(self, dialog_title):
+        """Save to a chosen path, which becomes current (Proposal 0036).
+
+        Save-new and Save-as behave the same: after writing, the path
+        is current, the baselines are the exact bytes written, and a
+        fresh queue gains the document shell constructed from those
+        bytes — so the next Save overwrites under the external-change
+        check. Rows are not given nodes by the save.
+        """
+        title = self.title_var.get().strip()
+        if not self.validate(title):
+            return
+        if getattr(self, "_current_path", None):
+            initial = os.path.basename(self._current_path)
+        else:
+            safe_name = re.sub(
+                r'[<>:"/\\|?*]+', "_", title).strip(" .") or "Course"
+            initial = safe_name + ".crs"
+        path = filedialog.asksaveasfilename(
+            parent=self.window, title=dialog_title,
+            defaultextension=".crs",
+            filetypes=[("ITGmania course files", "*.crs")],
+            initialfile=initial, confirmoverwrite=True,
+        )
+        if not path:
+            return
+        data = self._serialized_bytes(title)
+        try:
+            write_course_bytes_atomically(data, path)
+        except OSError as exc:
+            messagebox.showerror(
+                "Could not save course", str(exc), parent=self.window)
+            return
+        if getattr(self, "_document", None) is None:
+            document, _nodes = parse_course_document(data)
+            self._document = document
+        self._assign_queue_ids()
+        self._rebaseline(data, path)
+        self.refresh_queue()
+        self._status.set(
+            f"Saved course with {len(self.entries)} charts to {path}")
+        messagebox.showinfo(
+            "Course saved",
+            f"Saved {title} with {len(self.entries)} charts.\n\n{path}",
+            parent=self.window)
+
+    def _same_file(self, first, second):
+        try:
+            return os.path.samefile(first, second)
+        except OSError:
+            return (os.path.normcase(os.path.abspath(first))
+                    == os.path.normcase(os.path.abspath(second)))
 
     def append_to_existing(self):
-        if not self.validate():
+        # Append serializes generated lines, so it has no honest line
+        # for an opened entry (Proposal 0036): refuse any queue
+        # carrying a node, plain resolved entries included.
+        if any(row.get("_course_entry") is not None
+               for row in self.entries):
+            messagebox.showwarning(
+                "Cannot append opened entries",
+                "This queue contains entries opened from a course "
+                "file. Appending would regenerate them and drop their "
+                "directives and original spelling. Use Save or "
+                "Save as… for the opened course, or start a new "
+                "course with the charts you want to append.",
+                parent=self.window)
+            return
+        if not self.validate(prompt_always=True):
             return
         path = filedialog.askopenfilename(
             parent=self.window, title="Choose course to append to",
             filetypes=[("ITGmania course files", "*.crs"), ("All files", "*.*")],
         )
         if not path:
+            return
+        if getattr(self, "_current_path", None) \
+                and self._same_file(path, self._current_path):
+            messagebox.showwarning(
+                "Cannot append to the open course",
+                "That file is the course currently open. Appending "
+                "to it would leave the open document stale, and the "
+                "next Save would drop the appended lines. Add the "
+                "charts to the queue and Save instead.",
+                parent=self.window)
             return
 
         try:
