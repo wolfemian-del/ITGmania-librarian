@@ -678,6 +678,22 @@ class CourseDocumentRoundTripTests(unittest.TestCase):
         _reparsed, nodes = data.parse_course_document(moved)
         self.assertEqual(len(nodes), 3)
 
+    def test_cr_only_comment_inside_a_value_swallows_the_rest(self):
+        # A comment inside a directive's value also ends only at
+        # \n in the game (PR #392 Revision 2 panel), so in a
+        # CR-only file the second #SONG after the \r is still
+        # inside the first entry's comment: one entry, and the
+        # unchanged file round-trips byte-identically.
+        raw = (b"#COURSE:T;\r#SONG:Pack/Alpha:Hard // note\r"
+               b"#SONG:Pack/Beta:Medium:;\r")
+        document, rows = _open(raw)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["Title"], "Alpha")
+        self.assertEqual(
+            data.serialize_course_document(
+                document, rows, document.title),
+            raw)
+
     def test_malformed_escapes_and_comments_inside_values(self):
         import pathlib
         raw = pathlib.Path(
@@ -1062,6 +1078,10 @@ class CourseBytesWriterTests(unittest.TestCase):
                         path = Path(directory) / f"new-{umask:o}.crs"
                         data.write_course_bytes_atomically(
                             b"new", str(path))
+                        # Reading the umask must not change it:
+                        # probing with the same value returns the
+                        # current one (PR #392 Revision 2 panel).
+                        self.assertEqual(os.umask(umask), umask)
                     finally:
                         os.umask(previous)
                     self.assertEqual(path.read_bytes(), b"new")
