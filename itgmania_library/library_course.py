@@ -374,7 +374,7 @@ def _strip_course_comments(text: str) -> str:
             index += 2
             continue
         if char == "/" and text[index + 1:index + 2] == "/":
-            while index < len(text) and text[index] not in "\r\n":
+            while index < len(text) and text[index] != "\n":
                 index += 1
             continue
         out.append(char)
@@ -568,7 +568,9 @@ def _scan_directives(text: str) -> list[_Directive]:
     respected inside and outside values. A '#' that is the first
     non-blank character of a line while a value is open ends that
     value (the engine's MsdFile::ReadBuf recovery), so a missing ';'
-    does not swallow the next directive.
+    does not swallow the next directive. A comment ends only at
+    '\n', as in the game, so a CR-only file's comment swallows the
+    rest of the file here exactly as it does there.
     """
     directives = []
     index = 0
@@ -579,7 +581,7 @@ def _scan_directives(text: str) -> list[_Directive]:
             index += 2
             continue
         if char == "/" and text[index + 1:index + 2] == "/":
-            while index < length and text[index] not in "\r\n":
+            while index < length and text[index] != "\n":
                 index += 1
             continue
         if char != "#":
@@ -607,7 +609,7 @@ def _scan_directives(text: str) -> list[_Directive]:
         while cursor < length:
             char = text[cursor]
             if in_comment:
-                if char in "\r\n":
+                if char == "\n":
                     in_comment = False
                     at_line_start = True
                 cursor += 1
@@ -626,9 +628,9 @@ def _scan_directives(text: str) -> list[_Directive]:
                 break
             if char == "#" and at_line_start:
                 break
-            if char in "\r\n":
+            if char == "\n":
                 at_line_start = True
-            elif char not in " \t":
+            elif char not in " \t\r":
                 at_line_start = False
             cursor += 1
         end = cursor + 1 if terminated else cursor
@@ -651,7 +653,7 @@ def _directive_fields(text: str, directive: _Directive) -> list[tuple]:
     while cursor < directive.value_end:
         char = text[cursor]
         if in_comment:
-            if char in "\r\n":
+            if char == "\n":
                 in_comment = False
             cursor += 1
             continue
@@ -707,7 +709,7 @@ def _suffix_end(text: str, raw_end: int, directive_starts: set) -> int:
     while cursor < length:
         char = text[cursor]
         if char == "/" and text[cursor + 1:cursor + 2] == "/":
-            while cursor < length and text[cursor] not in "\r\n":
+            while cursor < length and text[cursor] != "\n":
                 cursor += 1
             continue
         if char == "\\" and cursor + 1 < length:
@@ -962,7 +964,7 @@ def _ordered_pieces(document: CourseDocument, rows: list,
 
 def _ends_in_open_comment(text: str) -> bool:
     """Whether text ends inside an open // comment (no newline after)."""
-    line_start = max(text.rfind("\n"), text.rfind("\r")) + 1
+    line_start = text.rfind("\n") + 1
     tail = text[line_start:]
     cursor = 0
     while cursor < len(tail):
@@ -988,7 +990,7 @@ def _repair_unterminated(raw: str) -> str:
     while cursor < len(raw):
         char = raw[cursor]
         if in_comment:
-            if char in "\r\n":
+            if char == "\n":
                 in_comment = False
             cursor += 1
             continue
@@ -1051,7 +1053,7 @@ def serialize_course_document(document: CourseDocument, rows: list,
 
 
 _RANDOM_PICK = re.compile(
-    r"^(BEST|WORST|GRADEBEST|GRADEWORST)\d+$", re.IGNORECASE)
+    r"^(BEST|WORST|GRADEBEST|GRADEWORST)\d+$")  # case-sensitive, as the game
 _METER_RANGE = re.compile(r"^(\d+)\.\.(\d+)$")
 _METER_SINGLE = re.compile(r"^\d+$")
 
@@ -1191,7 +1193,7 @@ def effect_snapshot(document: CourseDocument, rows: list) -> tuple:
     Endless / Oni / Survival / Nonstop.
     """
     gain = 0.0
-    pending_mods: list[str] = []
+    pending_mods: list[tuple] = []
     repeat = False
     lives = 0
     first_gain = None
@@ -1203,16 +1205,21 @@ def effect_snapshot(document: CourseDocument, rows: list) -> tuple:
     for piece in pieces:
         if piece.kind == "text":
             for directive in _scan_directives(piece.text):
-                value = _field_value(
-                    piece.text,
-                    _directive_fields(piece.text, directive)[0])
+                fields = _directive_fields(piece.text, directive)
+                value = _field_value(piece.text, fields[0])
                 if directive.name == "GAINSECONDS":
                     try:
                         gain = float(value)
                     except ValueError:
                         gain = 0.0
                 elif directive.name == "MODS":
-                    pending_mods.append(value)
+                    # The whole directive, every TIME/LEN/END/MODS
+                    # field: recording only the first field made
+                    # directives sharing TIME look identical even
+                    # when LEN or the mods differed (PR #392 panel).
+                    pending_mods.append(tuple(
+                        _field_value(piece.text, span)
+                        for span in fields))
                 elif directive.name == "REPEAT":
                     if "yes" in value.casefold():
                         repeat = True
@@ -1311,8 +1318,9 @@ def write_course_bytes_atomically(data: bytes, path: str) -> None:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        if mode is not None:
-            os.chmod(temp_path, mode)
+        # mkstemp creates 0600; a brand-new course gets the usual
+        # 0644 instead of inheriting that (Windows unaffected).
+        os.chmod(temp_path, mode if mode is not None else 0o644)
         os.replace(temp_path, target)
     except BaseException:
         try:

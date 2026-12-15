@@ -533,7 +533,7 @@ class CourseDocumentRoundTripTests(unittest.TestCase):
         import pathlib
         fixtures = sorted(
             pathlib.Path("tests/fixtures").glob("course_*.crs"))
-        self.assertGreaterEqual(len(fixtures), 6)
+        self.assertGreaterEqual(len(fixtures), 8)
         for fixture in fixtures:
             with self.subTest(fixture=fixture.name):
                 raw = fixture.read_bytes()
@@ -615,6 +615,51 @@ class CourseDocumentRoundTripTests(unittest.TestCase):
                 document, rows, document.title),
             raw)
 
+    def test_space_before_colon_is_not_an_entry_or_title(self):
+        # The game compares the name untrimmed (PR #392 panel): a
+        # space before the colon makes the tag unknown, so it is
+        # neither listed nor the title span, but round-trips.
+        raw = (b"#COURSE:Real;\n#SONG :Pack/Alpha:Hard:;\n"
+               b"#SONG:Pack/Beta:Medium:;\n#COURSE :Fake;\n")
+        document, rows = _open(raw)
+        self.assertEqual(document.title, "Real")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["Title"], "Beta")
+        self.assertEqual(
+            data.serialize_course_document(
+                document, rows, document.title),
+            raw)
+
+    def test_cr_only_comment_swallows_the_rest_like_the_game(self):
+        import pathlib
+        raw = pathlib.Path(
+            "tests/fixtures/course_cr_only.crs").read_bytes()
+        document, rows = _open(raw)
+        # A comment ends only at \n in the game, so the second
+        # #SONG after the CR is inside the comment there and here.
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(
+            data.serialize_course_document(
+                document, rows, document.title),
+            raw)
+
+    def test_malformed_escapes_and_comments_inside_values(self):
+        import pathlib
+        raw = pathlib.Path(
+            "tests/fixtures/course_malformed_escapes.crs").read_bytes()
+        document, rows = _open(raw)
+        self.assertEqual(len(rows), 2)
+        criteria = rows[0]["_course_entry"].criteria
+        for escaped in (r"\,", r"\=", r"\;", r"\#", r"\\", r"\:"):
+            self.assertIn(escaped, criteria)
+        self.assertNotIn("criteria note", criteria)
+        self.assertEqual(rows[1]["_course_entry"].path, "Pack/Alpha")
+        self.assertEqual(rows[1]["_course_entry"].difficulty, "Hard")
+        self.assertEqual(
+            data.serialize_course_document(
+                document, rows, document.title),
+            raw)
+
 
 class CourseDocumentEditTests(unittest.TestCase):
     """Proposal 0036: moves, deletes, anchored tags, repairs."""
@@ -653,6 +698,19 @@ class CourseDocumentEditTests(unittest.TestCase):
             out = data.serialize_course_document(
                 document, edited, document.title)
             self.assertEqual(out.count(b"#LIVES"), 1, out)
+
+    def test_anchored_tag_past_shortened_queue_still_emits_once(self):
+        # Slot 2 anchored text with the queue cut to one row: the
+        # slot > len(rows) clamp must still emit it exactly once
+        # (a surviving mutation in the PR #392 panel).
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+               b"#SONG:Pack/Beta:Medium:;\n#LIVES:4;\n"
+               b"#SONG:Pack/Gamma:Hard:;\n")
+        document, rows = _open(raw)
+        out = data.serialize_course_document(
+            document, rows[:1], document.title)
+        self.assertEqual(out.count(b"#LIVES"), 1, out)
+        self.assertLess(out.index(b"Pack/Alpha"), out.index(b"#LIVES"))
 
     def test_missing_semicolon_is_two_entries_and_repairs_on_move(self):
         raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard // note\n"
@@ -718,6 +776,38 @@ class CourseResolutionTests(unittest.TestCase):
                 self.assertEqual(row["Pack"], "")
                 self.assertTrue(
                     row["Title"].startswith("Random pick — "))
+
+    def test_every_difficulty_alias_resolves(self):
+        library = [
+            {"Pack": "Pack", "Title": name, "Type": "dance-single",
+             "Difficulty": name, "Meter": "9", "Time": 100,
+             "Course path": f"Pack/{name}", "Chart": ""}
+            for name in ("Beginner", "Easy", "Medium", "Hard",
+                         "Challenge", "Edit")]
+        aliases = {
+            "beginner": "Beginner", "easy": "Easy", "basic": "Easy",
+            "light": "Easy", "medium": "Medium", "another": "Medium",
+            "trick": "Medium", "standard": "Medium",
+            "difficult": "Medium", "hard": "Hard", "ssr": "Hard",
+            "maniac": "Hard", "heavy": "Hard",
+            "challenge": "Challenge", "smaniac": "Challenge",
+            "expert": "Challenge", "oni": "Challenge", "edit": "Edit",
+        }
+        for alias, slot in aliases.items():
+            with self.subTest(alias=alias):
+                row = self.classify(
+                    f"#SONG:Pack/{slot}:{alias}:;".encode(), library)
+                self.assertEqual(
+                    row["_course_entry"].classification, "resolved")
+                self.assertEqual(row["Difficulty"], slot)
+
+    def test_lowercase_best_is_not_a_random_pick(self):
+        # ParseCourseSong compares BEST/WORST case-sensitively.
+        for selector in (b"best3", b"worst1", b"gradebest2"):
+            with self.subTest(selector=selector):
+                row = self.classify(b"#SONG:" + selector + b":Hard:;")
+                self.assertEqual(
+                    row["_course_entry"].classification, "unresolved")
 
     def test_meter_selectors_are_not_random_picks(self):
         row = self.classify(b"#SONG:Pack/Alpha:9:;")
@@ -823,6 +913,35 @@ class CourseEffectWarningTests(unittest.TestCase):
         self.assertIsNotNone(warning)
         self.assertIn("no longer Survival", warning.message)
 
+    def test_mods_differing_past_time_are_told_apart(self):
+        # Directives sharing TIME but differing in LEN/MODS must
+        # not compare identical (ChatGPT-6, PR #392): swapping the
+        # two missing rows changes which directive lands on Alpha.
+        raw = (b"#COURSE:T;\n"
+               b"#MODS:TIME=10:LEN=5:MODS=reverse;\n"
+               b"#SONG:Pack/Missing:Hard:;\n"
+               b"#SONG:Pack/Alpha:Hard:;\n"
+               b"#MODS:TIME=10:LEN=8:MODS=mirror;\n"
+               b"#SONG:Pack/Gone:Hard:;\n"
+               b"#SONG:Pack/Beta:Medium:;\n")
+        document, rows = _open(raw)
+        baseline = data.effect_snapshot(document, rows)
+        edited = [rows[2], rows[1], rows[0], rows[3]]
+        warning = data.effect_warning(document, edited, baseline)
+        self.assertIsNotNone(warning)
+        self.assertIn("Timed mods changed", warning.message)
+
+    def test_repeat_makes_endless_and_beats_lives_and_gain(self):
+        raw = (b"#COURSE:T;\n#REPEAT:yes;\n#LIVES:4;\n"
+               b"#GAINSECONDS:60;\n#SONG:Pack/Alpha:Hard:;\n")
+        document, rows = _open(raw)
+        self.assertEqual(
+            data.effect_snapshot(document, rows)[1], "Endless")
+        raw = raw.replace(b"#REPEAT:yes;", b"#REPEAT:no;")
+        document, rows = _open(raw)
+        self.assertEqual(
+            data.effect_snapshot(document, rows)[1], "Oni")
+
 
 class CourseValidateOpenedTests(unittest.TestCase):
     """Proposal 0036: validate_queue learns the node key."""
@@ -855,6 +974,11 @@ class CourseBytesWriterTests(unittest.TestCase):
 
     def test_write_replaces_and_preserves_permission_bits(self):
         import os
+        import sys
+        if sys.platform.startswith("win"):
+            # Windows mode bits do not carry POSIX permissions
+            # (Codex, PR #392); the write itself is covered below.
+            self.skipTest("POSIX permission bits")
         import stat
         import tempfile
         from pathlib import Path
@@ -869,6 +993,21 @@ class CourseBytesWriterTests(unittest.TestCase):
             self.assertEqual(
                 [p.name for p in Path(directory).iterdir()],
                 ["course.crs"])
+
+    def test_new_file_gets_usual_mode_not_mkstemp_0600(self):
+        import os
+        import stat
+        import sys
+        import tempfile
+        from pathlib import Path
+        if sys.platform.startswith("win"):
+            self.skipTest("POSIX permission bits")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "new.crs"
+            data.write_course_bytes_atomically(b"new", str(path))
+            self.assertEqual(path.read_bytes(), b"new")
+            self.assertEqual(
+                stat.S_IMODE(os.stat(path).st_mode), 0o644)
 
     def test_write_through_symlink_writes_the_target(self):
         import os

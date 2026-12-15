@@ -606,15 +606,35 @@ class CourseBuilder:
             resolved_by_id[row["_course_entry"].entry_id]
             if row.get("_course_entry") is not None else row
             for row in self.entries]
+        # Re-resolution can change which entries take pending mods
+        # (a missing song appearing in the library); that is the
+        # library changing, not an edit, so the effect baseline
+        # follows the silent re-resolution and only later edits
+        # warn (PR #392 panel). Done before the node-less prompt,
+        # so removing those rows still compares as an edit.
+        if self._document is not None:
+            self._effect_baseline = effect_snapshot(
+                self._document, self.entries)
         node_less = [row for row in self.entries
                      if row.get("_course_entry") is None]
+        has_opened = any(row.get("_course_entry") is not None
+                         for row in self.entries)
+        if has_opened:
+            removal_question = (
+                "Remove those chart(s), keeping the opened course "
+                "entries?")
+        else:
+            # Saved-new queue: no opened entries to keep, and the
+            # file stays attached either way.
+            removal_question = (
+                "Remove those chart(s)? The saved file stays "
+                "attached, so Save still writes to it.")
         if node_less and messagebox.askyesno(
                 "Library reloaded",
                 f"The library was reloaded while a course is open. "
                 f"{len(node_less)} queued chart(s) were added from the "
                 "previous library and may no longer match it.\n\n"
-                "Remove those chart(s), keeping the opened course "
-                "entries?",
+                + removal_question,
                 parent=self.window):
             self.entries = [row for row in self.entries
                             if row.get("_course_entry") is not None]
@@ -1412,11 +1432,17 @@ class CourseBuilder:
             safe_name = re.sub(
                 r'[<>:"/\\|?*]+', "_", title).strip(" .") or "Course"
             initial = safe_name + ".crs"
+        options = {}
+        if getattr(self, "_current_path", None):
+            # Save-as starts in the open file's folder, not wherever
+            # the dialog last was (PR #392 panel).
+            options["initialdir"] = os.path.dirname(
+                os.path.abspath(self._current_path))
         path = filedialog.asksaveasfilename(
             parent=self.window, title=dialog_title,
             defaultextension=".crs",
             filetypes=[("ITGmania course files", "*.crs")],
-            initialfile=initial, confirmoverwrite=True,
+            initialfile=initial, confirmoverwrite=True, **options,
         )
         if not path:
             return

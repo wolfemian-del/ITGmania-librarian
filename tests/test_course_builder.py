@@ -2053,6 +2053,247 @@ class CourseBuilderOpenEditTests(unittest.TestCase):
         builder.entries = [dict(_open_library()[0])]
         self.assertTrue(builder._is_dirty())
 
+    def test_row_node_association_survives_every_mutation(self):
+        # Ordered row/node pairs plus serialized text after add,
+        # remove, undo, duplicate, move, move-to-end, clear, open,
+        # and New (ChatGPT-6, PR #392) — equal lengths alone would
+        # not catch a node swapped onto the wrong row.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mine.crs"
+            path.write_bytes(
+                b"#COURSE:Mine;\n// about Alpha\n"
+                b"#SONG:Pack/Alpha:Hard:; // opener\n"
+                b"#MODS:TIME=1:LEN=2:MODS=reverse;\n"
+                b"#SONG:Pack/Beta:Medium:;\n"
+                b"// about Missing\n"
+                b"#SONG:Pack/Missing:Hard:;\n")
+            builder = self._builder()
+            builder.tree = Mock()
+            builder.tree.get_children.return_value = ()
+            builder.tree.selection.return_value = ()
+
+            def pairs():
+                return [(row["Title"],
+                         row["_course_entry"].entry_id
+                         if row.get("_course_entry") else None)
+                        for row in builder.entries]
+
+            def serialized_pairs_match():
+                out = library_course.serialize_course_document(
+                    builder._document, builder.entries,
+                    builder.title_var.get())
+                for row in builder.entries:
+                    node = row.get("_course_entry")
+                    if node is not None:
+                        self.assertIn(node.raw.encode(), out)
+                return out
+
+            self._open(builder, path)
+            self.assertEqual(pairs(), [("Alpha", 0), ("Beta", 1),
+                                       ("Pack/Missing", 2)])
+            out = serialized_pairs_match()
+            self.assertLess(out.index(b"// about Alpha"),
+                            out.index(b"Pack/Alpha"))
+            # Node-swap mutation proof: swapping nodes between rows
+            # keeps lengths equal but moves the prefixes — the
+            # serialized text must change, which is what the pair
+            # assertions above would catch.
+            swapped = [dict(row) for row in builder.entries]
+            (swapped[0]["_course_entry"],
+             swapped[1]["_course_entry"]) = (
+                swapped[1]["_course_entry"],
+                swapped[0]["_course_entry"])
+            self.assertNotEqual(
+                library_course.serialize_course_document(
+                    builder._document, swapped,
+                    builder.title_var.get()),
+                out)
+            # Add a chart: node-less, existing pairs untouched.
+            builder._append_rows([dict(_open_library()[0])])
+            self.assertEqual(pairs()[:3], [("Alpha", 0), ("Beta", 1),
+                                           ("Pack/Missing", 2)])
+            self.assertIsNone(pairs()[3][1])
+            # Remove Beta, then undo: the same node returns.
+            builder.tree.selection.return_value = ("1",)
+            builder.remove_entries()
+            self.assertEqual([title for title, _id in pairs()],
+                             ["Alpha", "Pack/Missing", "Alpha"])
+            builder.undo_remove()
+            self.assertEqual(pairs()[1], ("Beta", 1))
+            # Duplicate Alpha: fresh id, same raw text.
+            builder.tree.selection.return_value = ("0",)
+            builder.duplicate_entries()
+            self.assertEqual(pairs()[0], ("Alpha", 0))
+            self.assertEqual(pairs()[1][0], "Alpha")
+            self.assertNotIn(pairs()[1][1], (0, 1, 2))
+            serialized_pairs_match()
+            # Move down and move-to-end keep each node with its row.
+            builder.tree.selection.return_value = ("0",)
+            builder.move_entry(1)
+            self.assertEqual(pairs()[1], ("Alpha", 0))
+            builder.tree.selection.return_value = ("3",)
+            builder.move_to_end(True)
+            self.assertEqual(pairs()[0], ("Pack/Missing", 2))
+            out = serialized_pairs_match()
+            self.assertLess(out.index(b"// about Missing"),
+                            out.index(b"Pack/Missing"))
+            builder.tree.selection.return_value = ("0",)
+            builder.move_to_end(False)
+            self.assertEqual(pairs()[-1], ("Pack/Missing", 2))
+            # Clear detaches; reopening reseeds the original pairs;
+            # New empties and detaches.
+            mock_mb = Mock()
+            mock_mb.askyesno.return_value = True
+            with patch.object(course_builder, "messagebox", mock_mb):
+                builder.clear_queue()
+            self.assertEqual(builder.entries, [])
+            self.assertIsNone(builder._document)
+            self._open(builder, path)
+            self.assertEqual(pairs(), [("Alpha", 0), ("Beta", 1),
+                                       ("Pack/Missing", 2)])
+            with patch.object(course_builder, "messagebox", mock_mb):
+                builder.new_course()
+            self.assertEqual(builder.entries, [])
+            self.assertIsNone(builder._document)
+
+    def test_dirty_opened_document_close_and_exit_prompt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mine.crs"
+            path.write_bytes(
+                b"#COURSE:Mine;\n#SONG:Pack/Alpha:Hard:;\n"
+                b"#SONG:Pack/Beta:Medium:;\n")
+            builder = self._builder()
+            self._open(builder, path)
+            # Clean opened document: exit needs no prompt.
+            mock_mb = Mock()
+            with patch.object(course_builder, "messagebox", mock_mb):
+                self.assertTrue(
+                    builder.confirm_discard_for_app_exit())
+            mock_mb.askyesno.assert_not_called()
+            # Dirty: No keeps the app, Yes lets it quit.
+            builder.entries = list(reversed(builder.entries))
+            self.assertTrue(builder._is_dirty())
+            mock_mb.askyesno.return_value = False
+            with patch.object(course_builder, "messagebox", mock_mb):
+                self.assertFalse(
+                    builder.confirm_discard_for_app_exit())
+            mock_mb.askyesno.return_value = True
+            with patch.object(course_builder, "messagebox", mock_mb):
+                self.assertTrue(
+                    builder.confirm_discard_for_app_exit())
+            self.assertIn("mine.crs",
+                          mock_mb.askyesno.call_args[0][1])
+
+    def test_dirty_opened_document_window_close_prompts(self):
+        builder = CourseBuilder(
+            parent=main_window_fake(), status=Mock(),
+            button_factory=Mock(return_value=Mock()),
+            selected_rows=lambda: [],
+            library_rows=lambda: _open_library())
+        mock_window = Mock()
+        bindings = {}
+        mock_window.bind.side_effect = (
+            lambda seq, func: bindings.__setitem__(seq, func))
+        mock_tk = Mock()
+        mock_tk.Toplevel.return_value = mock_window
+        mock_ttk = Mock()
+        mock_ttk.Treeview.return_value.get_children.return_value = ()
+        with patch.object(course_builder, "tk", mock_tk), \
+                patch.object(course_builder, "ttk", mock_ttk):
+            builder.open_dialog()
+        raw = (b"#COURSE:Mine;\n#SONG:Pack/Alpha:Hard:;\n"
+               b"#SONG:Pack/Beta:Medium:;\n")
+        document, nodes = library_course.parse_course_document(raw)
+        builder._document = document
+        builder.entries = library_course.resolve_course_entries(
+            nodes, _open_library())
+        builder.title_var = _TitleVar("Mine")
+        builder._rebaseline(raw, "/courses/mine.crs")
+        mock_mb = Mock()
+        with patch.object(course_builder, "messagebox", mock_mb):
+            # Clean opened document closes silently.
+            bindings["<Escape>"]()
+            mock_mb.askyesno.assert_not_called()
+            mock_window.destroy.assert_called_once()
+            # Dirty: No keeps it open, Yes closes.
+            mock_window.destroy.reset_mock()
+            builder.entries = list(reversed(builder.entries))
+            mock_mb.askyesno.return_value = False
+            bindings["<Escape>"]()
+            mock_window.destroy.assert_not_called()
+            mock_mb.askyesno.return_value = True
+            bindings["<Escape>"]()
+            mock_window.destroy.assert_called_once()
+            self.assertIn("mine.crs",
+                          mock_mb.askyesno.call_args[0][1])
+
+    def test_reload_rebaselines_effect_and_forgets_removal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mine.crs"
+            path.write_bytes(
+                b"#COURSE:Mine;\n"
+                b"#MODS:TIME=10:LEN=5:MODS=reverse;\n"
+                b"#SONG:Pack/Missing:Hard:;\n"
+                b"#SONG:Pack/Beta:Medium:;\n")
+            builder = self._builder()
+            self._open(builder, path)
+            builder._last_removal = [(0, builder.entries[0])]
+            # The missing song appears in the reloaded library: the
+            # mods now land on it, but that is the library changing,
+            # not an edit — no effect warning, not dirty.
+            builder._library_rows = lambda: _open_library() + [
+                {"Pack": "Pack", "Title": "Missing",
+                 "Type": "dance-single", "Difficulty": "Hard",
+                 "Meter": "9", "Time": 100,
+                 "Course path": "Pack/Missing", "Chart": ""}]
+            mock_mb = Mock()
+            with patch.object(course_builder, "messagebox", mock_mb):
+                builder.on_library_reloaded()
+            mock_mb.askyesno.assert_not_called()
+            self.assertIsNone(builder._last_removal)
+            self.assertFalse(builder._is_dirty())
+            self.assertIsNone(library_course.effect_warning(
+                builder._document, builder.entries,
+                builder._effect_baseline))
+
+    def test_save_as_starts_in_open_files_folder(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mine.crs"
+            path.write_bytes(
+                b"#COURSE:Mine;\n#SONG:Pack/Alpha:Hard:;\n")
+            builder = self._builder()
+            self._open(builder, path)
+            target = Path(directory) / "copy.crs"
+            mock_fd = Mock(
+                asksaveasfilename=Mock(return_value=str(target)))
+            mock_mb = Mock()
+            with patch.object(course_builder, "filedialog", mock_fd), \
+                    patch.object(course_builder, "messagebox", mock_mb):
+                builder.save_as()
+            kwargs = mock_fd.asksaveasfilename.call_args[1]
+            self.assertEqual(kwargs["initialdir"], directory)
+            self.assertEqual(kwargs["initialfile"], "mine.crs")
+
+    def test_reload_wording_when_no_opened_entries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "new.crs"
+            builder = self._builder([dict(_open_library()[0])])
+            builder.title_var.set("Fresh")
+            mock_fd = Mock(
+                asksaveasfilename=Mock(return_value=str(path)))
+            mock_mb = Mock()
+            with patch.object(course_builder, "filedialog", mock_fd), \
+                    patch.object(course_builder, "messagebox", mock_mb):
+                builder.save_new()
+            mock_mb.askyesno.return_value = True
+            with patch.object(course_builder, "messagebox", mock_mb):
+                builder.on_library_reloaded()
+            question = mock_mb.askyesno.call_args[0][1]
+            self.assertNotIn("keeping the opened course", question)
+            self.assertIn("saved file stays attached", question)
+            self.assertEqual(builder.entries, [])
+            self.assertEqual(builder._current_path, str(path))
+
 
 class CourseBuilderEffectPreviewTests(unittest.TestCase):
     def test_effect_warning_first_among_confirms_in_preview(self):

@@ -1,0 +1,5 @@
+#COURSE:Escapes; // title note
+#SONGSELECT:TITLE=A\,B\=C\;D\#E\\F\:G // criteria note
+:DIFFICULTY=Hard;
+#SONG:Pack/Alpha // path note
+:Hard:;
