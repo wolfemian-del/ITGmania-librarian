@@ -1,0 +1,13 @@
+#COURSE:Rich Course;
+#SCRIPTER:Someone;
+#BANNER:banner.png;
+#STYLE:Single;
+#GAINSECONDS:60;
+// about A
+#SONG:Pack/Alpha:Hard:showcourse; // opener
+#MODS:TIME=10=1.5x;
+#SONG:Pack/Beta:difficult:;
+#LIVES:4;
+#SONGSELECT:TITLE=Gamma:DIFFICULTY=Hard;
+#SONG:Pack/*:Hard:;
+#UNKNOWN:keep me;
