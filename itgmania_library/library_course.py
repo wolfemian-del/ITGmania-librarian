@@ -568,9 +568,11 @@ def _scan_directives(text: str) -> list[_Directive]:
     respected inside and outside values. A '#' that is the first
     non-blank character of a line while a value is open ends that
     value (the engine's MsdFile::ReadBuf recovery), so a missing ';'
-    does not swallow the next directive. A comment ends only at
-    '\n', as in the game, so a CR-only file's comment swallows the
-    rest of the file here exactly as it does there.
+    does not swallow the next directive. The two line rules differ,
+    as in the game: that recovery treats both '\r' and '\n' as a
+    line start, but a comment ends only at '\n', so a CR-only
+    file's comment swallows the rest of the file here exactly as
+    it does there while its missing-';' entries still recover.
     """
     directives = []
     index = 0
@@ -605,7 +607,8 @@ def _scan_directives(text: str) -> list[_Directive]:
         cursor = value_start
         terminated = False
         in_comment = False
-        at_line_start = False  # only blanks seen since the last newline
+        # Only blanks seen since the last line break ('\r' or '\n').
+        at_line_start = False
         while cursor < length:
             char = text[cursor]
             if in_comment:
@@ -628,9 +631,9 @@ def _scan_directives(text: str) -> list[_Directive]:
                 break
             if char == "#" and at_line_start:
                 break
-            if char == "\n":
+            if char in "\r\n":
                 at_line_start = True
-            elif char not in " \t\r":
+            elif char not in " \t":
                 at_line_start = False
             cursor += 1
         end = cursor + 1 if terminated else cursor
@@ -1318,9 +1321,15 @@ def write_course_bytes_atomically(data: bytes, path: str) -> None:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        # mkstemp creates 0600; a brand-new course gets the usual
-        # 0644 instead of inheriting that (Windows unaffected).
-        os.chmod(temp_path, mode if mode is not None else 0o644)
+        # mkstemp creates 0600; a brand-new course instead gets
+        # what a plain create would give it, 0666 masked by the
+        # process umask (0644 under the usual 022; Windows mode
+        # bits do not carry this, and chmod there is harmless).
+        if mode is None:
+            umask = os.umask(0)
+            os.umask(umask)
+            mode = 0o666 & ~umask
+        os.chmod(temp_path, mode)
         os.replace(temp_path, target)
     except BaseException:
         try:

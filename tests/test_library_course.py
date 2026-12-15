@@ -643,6 +643,41 @@ class CourseDocumentRoundTripTests(unittest.TestCase):
                 document, rows, document.title),
             raw)
 
+    def test_cr_only_missing_semicolon_recovers_like_the_game(self):
+        # The recovery line rule differs from the comment rule
+        # (PR #392 Revision 1 panel): a '#' after a '\r' ends an
+        # unterminated value in the game even though a comment
+        # would run past that '\r'. The fixture's first entry
+        # has no ';'; all three songs are entries, as there.
+        import pathlib
+        raw = pathlib.Path(
+            "tests/fixtures/course_cr_missing_semicolon.crs"
+        ).read_bytes()
+        document, rows = _open(raw)
+        self.assertEqual(
+            [row["Title"] for row in rows],
+            ["Alpha", "Beta", "Gamma"])
+        self.assertTrue(rows[0]["_course_entry"].unterminated)
+        self.assertEqual(
+            data.serialize_course_document(
+                document, rows, document.title),
+            raw)
+        # The two-song and CRLF forms recover the same way, and
+        # a reorder repairs the ';' instead of dropping a song.
+        for variant in (
+                b"#COURSE:T;\r#SONG:Pack/Alpha:Hard\r"
+                b"#SONG:Pack/Beta:Medium:;\r",
+                b"#COURSE:T;\r\n#SONG:Pack/Alpha:Hard\r\n"
+                b"#SONG:Pack/Beta:Medium:;\r\n"):
+            with self.subTest(variant=variant):
+                _document, variant_rows = _open(variant)
+                self.assertEqual(len(variant_rows), 2)
+        moved = data.serialize_course_document(
+            document, list(reversed(rows)), document.title)
+        self.assertIn(b"#SONG:Pack/Alpha:Hard;\r", moved)
+        _reparsed, nodes = data.parse_course_document(moved)
+        self.assertEqual(len(nodes), 3)
+
     def test_malformed_escapes_and_comments_inside_values(self):
         import pathlib
         raw = pathlib.Path(
@@ -729,6 +764,21 @@ class CourseDocumentEditTests(unittest.TestCase):
         moved = data.serialize_course_document(
             document, list(reversed(rows)), document.title)
         self.assertIn(b"// finale\n", moved)
+        reparsed, nodes = data.parse_course_document(moved)
+        self.assertEqual(len(nodes), 2)
+
+    def test_comment_ending_in_cr_is_still_open_on_move(self):
+        # A comment ends only at '\n', so a trailing '\r' does
+        # not close it: moving that entry up must still insert
+        # the joining newline or the next song lands inside
+        # the comment (a surviving mutation in the PR #392
+        # Revision 1 panel).
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+               b"#SONG:Pack/Beta:Medium:; // finale\r")
+        document, rows = _open(raw)
+        moved = data.serialize_course_document(
+            document, list(reversed(rows)), document.title)
+        self.assertIn(b"// finale\r\n", moved)
         reparsed, nodes = data.parse_course_document(moved)
         self.assertEqual(len(nodes), 2)
 
@@ -1003,11 +1053,21 @@ class CourseBytesWriterTests(unittest.TestCase):
         if sys.platform.startswith("win"):
             self.skipTest("POSIX permission bits")
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "new.crs"
-            data.write_course_bytes_atomically(b"new", str(path))
-            self.assertEqual(path.read_bytes(), b"new")
-            self.assertEqual(
-                stat.S_IMODE(os.stat(path).st_mode), 0o644)
+            # 0666 masked by the umask, as a plain create gives:
+            # 0644 under the usual 022, 0640 under 027.
+            for umask, expected in ((0o022, 0o644), (0o027, 0o640)):
+                with self.subTest(umask=oct(umask)):
+                    previous = os.umask(umask)
+                    try:
+                        path = Path(directory) / f"new-{umask:o}.crs"
+                        data.write_course_bytes_atomically(
+                            b"new", str(path))
+                    finally:
+                        os.umask(previous)
+                    self.assertEqual(path.read_bytes(), b"new")
+                    self.assertEqual(
+                        stat.S_IMODE(os.stat(path).st_mode),
+                        expected)
 
     def test_write_through_symlink_writes_the_target(self):
         import os
