@@ -2561,9 +2561,40 @@ class CourseBuilderDetailsTests(unittest.TestCase):
         for button in builder._details_browse_buttons.values():
             self.assertNotEqual(str(button.cget("state")), "disabled")
         builder._details_buttons["Cancel"].invoke()
+        # A reopened builder resets the details (PR #394 panel).
+        builder._details = library_course.CourseDetails(lives=4)
+        builder.window.destroy()
+        builder.window = None
+        builder.open_dialog()
+        root.update_idletasks()
+        self.assertEqual(
+            builder._details, library_course.CourseDetails())
 
 
 class CourseBuilderDetailsPinTests(unittest.TestCase):
+    def test_new_course_resets_details(self):
+        builder = make_builder()
+        builder.title_var = _TitleVar()
+        builder._details = library_course.CourseDetails(lives=4)
+        builder.refresh_queue = Mock()
+        builder._set_dialog_status = Mock()
+        mock_mb = Mock()
+        mock_mb.askyesno.return_value = True
+        with patch.object(course_builder, "messagebox", mock_mb):
+            builder.new_course()
+        self.assertEqual(
+            builder._details, library_course.CourseDetails())
+
+    def test_empty_queue_details_save_block_sentence(self):
+        builder = make_builder()
+        builder._details = library_course.CourseDetails(lives=4)
+        mock_mb = Mock()
+        with patch.object(course_builder, "messagebox", mock_mb):
+            self.assertFalse(builder.validate())
+        self.assertIn(
+            "details cannot be saved until a chart is added",
+            mock_mb.showerror.call_args[0][1])
+
     def test_gain_input_normalised_through_float32(self):
         builder = make_builder()
         details, error = builder._details_from_input(

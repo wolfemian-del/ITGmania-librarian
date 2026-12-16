@@ -1358,6 +1358,87 @@ class CourseDetailsTests(unittest.TestCase):
         self.assertIsNone(data.effect_warning(
             document, rows, adjusted, lived))
 
+    def test_meter_clear_overlapping_delete_ranges(self):
+        # In-directive comment over a line break plus another
+        # #METER: whole-line ranges overlap without being
+        # identical; union, never half-delete (PR #394 panel).
+        for text in (
+                "#COURSE:T;\n#METER:Regular:7 // c\n;#METER:2;\n"
+                "#SONG:P/A:Hard:;\n",
+                "#COURSE:T;\n#METER:Regular:7 // c\n; #METER:;\n"
+                "#SONG:P/A:Hard:;\n",
+                "#COURSE:T;\n#METER:2; #METER:Regular:7 // c\n;\n"
+                "#SONG:P/A:Hard:;\n"):
+            with self.subTest(text=text):
+                out = self.serialize(text, data.CourseDetails())
+                self.assertEqual(
+                    out, "#COURSE:T;\n#SONG:P/A:Hard:;\n")
+                self.assertIsNone(self.parse(out)[0].details.meter)
+
+    def test_overlapping_rewrites_assert_not_skip(self):
+        with self.assertRaises(AssertionError):
+            data._apply_rewrites(
+                "abcdef", [(0, 3, "x"), (2, 5, "y")])
+
+    def test_meter_clear_cr_only_line_boundaries(self):
+        alone = ("#COURSE:T;\r#METER:Regular:12;\r"
+                 "#SONG:P/A:Hard:;\r")
+        self.assertEqual(
+            self.serialize(alone, data.CourseDetails()),
+            "#COURSE:T;\r#SONG:P/A:Hard:;\r")
+        shared = ("#COURSE:T;\r#SONG:P/A:Hard:; "
+                  "#METER:Regular:12;\r#SONG:P/B:Hard:;\r")
+        self.assertEqual(
+            self.serialize(shared, data.CourseDetails()),
+            "#COURSE:T;\r#SONG:P/A:Hard:; \r"
+            "#SONG:P/B:Hard:;\r")
+
+    def test_numeric_leading_nbsp_reads_as_game(self):
+        # Unicode strip must not skip a no-break space the
+        # game's byte parser stops at (PR #394 panel).
+        document, rows = self.parse(
+            "#COURSE:T;\n#LIVES:\xa04;\n"
+            "#METER:Regular:\xa012;\n#GAINSECONDS:\xa060;\n"
+            "#SONG:P/A:Hard:;\n")
+        self.assertEqual(document.details.lives, 0)
+        self.assertEqual(document.details.meter, 0)
+        self.assertEqual(document.details.gain, 0.0)
+        _snapshot, course_type = data.effect_snapshot(
+            document, rows, document.details)
+        self.assertEqual(course_type, "Nonstop")
+
+    def test_effect_snapshot_engine_numerics(self):
+        cases = [
+            ("#LIVES:3abc;", "Oni"),
+            ("#LIVES:1e2;", "Oni"),
+            ("#LIVES:\xa04;", "Nonstop"),
+            ("#GAINSECONDS:60abc;", "Survival"),
+            ("#GAINSECONDS:0x10;", "Survival"),
+            ("#GAINSECONDS:inf;", "Nonstop"),
+            ("#GAINSECONDS:nan;", "Nonstop"),
+        ]
+        for directive, expected in cases:
+            with self.subTest(directive=directive):
+                document, rows = _open(
+                    f"#COURSE:T;\n{directive}\n"
+                    "#SONG:Pack/Alpha:Hard:;\n".encode())
+                _snapshot, course_type = data.effect_snapshot(
+                    document, rows)
+                self.assertEqual(course_type, expected)
+
+    def test_title_trailing_backslash_refused_library_side(self):
+        self.assertIsNotNone(data.validate_course_title("abc\\"))
+        self.assertIsNotNone(data.validate_course_title("abc\\ "))
+
+    def test_gain_float32_normalisation_preserves_spelling(self):
+        text = ("#COURSE:T;\n#GAINSECONDS:0.100;\n"
+                "#SONG:P/A:Hard:;\n")
+        self.assertEqual(
+            self.serialize(text, data.CourseDetails(gain=0.1)),
+            text)
+        self.assertEqual(data.format_course_gain(float("inf")), "0")
+        self.assertEqual(data.format_course_gain(-5.0), "0")
+
     def test_relative_course_path(self):
         self.assertEqual(
             data.relative_course_path(

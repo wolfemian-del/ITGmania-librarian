@@ -104,6 +104,10 @@ def format_course_gain(gain: float) -> str:
     save/reopen cycle reads back the same value (Proposal 0037).
     """
     value = _float32(float(gain))
+    if value != value or value in (float("inf"), float("-inf")) \
+            or value < 0:
+        # Unreachable through the dialog/parser; guard explicit.
+        return "0"
     if value == 0:
         return "0"
     if float(value).is_integer() and abs(value) < 1e16:
@@ -886,6 +890,17 @@ def _field_value(text: str, span: tuple) -> str:
     return _strip_course_comments(text[span[0]:span[1]]).strip()
 
 
+def _numeric_field_value(text: str, span: tuple) -> str:
+    """A numeric field's raw value for the engine helpers.
+
+    Comments are stripped but whitespace is not: Python's
+    Unicode-aware strip would skip a no-break space the game's
+    byte-oriented parser stops at (PR #394 panel). The helpers
+    skip ASCII whitespace themselves.
+    """
+    return _strip_course_comments(text[span[0]:span[1]])
+
+
 def _field_span(text: str, span: tuple) -> tuple:
     """A field's trimmed span, ending before any trailing comment."""
     start, end = span
@@ -985,9 +1000,14 @@ def _details_occurrences(text, directives, anchored, first_entry_start):
         meter_directives.append(directive)
 
     def meter_delete_range(directive):
-        line_start = text.rfind("\n", 0, directive.start) + 1
-        break_at = text.find("\n", directive.end)
-        line_end = len(text) if break_at < 0 else break_at + 1
+        # CR and LF are both line breaks (CR-only files, PR #394
+        # panel): alone-on-line judged against either.
+        line_start = max(text.rfind("\n", 0, directive.start),
+                         text.rfind("\r", 0, directive.start)) + 1
+        breaks = [at for at in (text.find("\n", directive.end),
+                                text.find("\r", directive.end))
+                  if at >= 0]
+        line_end = min(breaks) + 1 if breaks else len(text)
         remaining = list(text[line_start:line_end])
         for other in meter_directives:
             for index in range(max(other.start, line_start),
@@ -1006,7 +1026,8 @@ def _details_occurrences(text, directives, anchored, first_entry_start):
             span = _field_span(text, fields[0])
             raw_value = _field_value(text, fields[0])
             if field == "lives":
-                value = max(engine_string_to_int(raw_value), 0)
+                value = max(engine_string_to_int(
+                    _numeric_field_value(text, fields[0])), 0)
             elif field == "repeat":
                 value = "yes" in raw_value.casefold()
             else:
@@ -1017,13 +1038,13 @@ def _details_occurrences(text, directives, anchored, first_entry_start):
             field = "meter"
             span = _field_span(text, fields[-1])
             value = max(engine_string_to_int(
-                _field_value(text, fields[-1])), 0)
+                _numeric_field_value(text, fields[-1])), 0)
         elif directive.name == "GAINSECONDS" \
                 and directive.start < first_entry_start:
             field = "gain"
             span = _field_span(text, fields[0])
             value = max(engine_string_to_float(
-                _field_value(text, fields[0])), 0.0)
+                _numeric_field_value(text, fields[0])), 0.0)
         else:
             continue
         segment = segment_for(directive)
@@ -1289,8 +1310,21 @@ def _details_rewrites(document, title_value, details):
                         rewrite(occurrence, "no")
             continue
         if field == "meter" and new_value is None:
-            deletions.extend(
-                occurrence.delete_range for occurrence in occurrences)
+            # Union overlapping delete ranges: an in-directive
+            # comment over a line break can make two directives'
+            # whole-line ranges overlap without being identical,
+            # and applying both would half-delete one (PR #394).
+            ranges = sorted(
+                occurrence.delete_range
+                for occurrence in occurrences
+                if occurrence.delete_range is not None)
+            for start, end in ranges:
+                if deletions and start <= deletions[-1][1]:
+                    deletions[-1] = (
+                        deletions[-1][0],
+                        max(deletions[-1][1], end))
+                else:
+                    deletions.append((start, end))
             continue
         if new_value == default:
             # Cleared: every occurrence, so a shadowed earlier
@@ -1322,7 +1356,10 @@ def _apply_rewrites(text, spans):
             spans, key=lambda span: span[0], reverse=True):
         if any(start < done_end and end > done_start
                for done_start, done_end in applied):
-            continue
+            # Overlapping rewrites are a model bug, never a
+            # silent skip (PR #394 panel).
+            raise AssertionError(
+                f"overlapping course rewrites at {start}:{end}")
         text = text[:start] + replacement + text[end:]
         applied.append((start, end))
     return text
@@ -1659,7 +1696,8 @@ def effect_snapshot(document: CourseDocument, rows: list,
                 fields = _directive_fields(piece.text, directive)
                 value = _field_value(piece.text, fields[0])
                 if directive.name == "GAINSECONDS":
-                    gain = engine_string_to_float(value)
+                    gain = engine_string_to_float(
+                        _numeric_field_value(piece.text, fields[0]))
                 elif directive.name == "MODS":
                     # The whole directive, every TIME/LEN/END/MODS
                     # field: recording only the first field made
@@ -1672,7 +1710,8 @@ def effect_snapshot(document: CourseDocument, rows: list,
                     if "yes" in value.casefold():
                         repeat = True
                 elif directive.name == "LIVES":
-                    lives = max(engine_string_to_int(value), 0)
+                    lives = max(engine_string_to_int(
+                        _numeric_field_value(piece.text, fields[0])), 0)
             continue
         row = rows[row_index]
         row_index += 1
