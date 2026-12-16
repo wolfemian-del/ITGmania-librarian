@@ -61,6 +61,11 @@ def make_builder(entries=(), library_rows=()):
     builder._baseline_identities = ()
     builder._effect_baseline = None
     builder._next_identity = 0
+    builder._details = library_course.CourseDetails()
+    builder._details_dialog = None
+    builder._details_vars = {}
+    builder._details_browse_buttons = {}
+    builder._details_buttons = {}
     builder.count_var = None
     builder.tree = None
     return builder
@@ -2334,3 +2339,298 @@ class CourseBuilderEffectPreviewTests(unittest.TestCase):
         builder._heading_var.set.assert_called_with("Build a new course")
         builder._save_button.configure.assert_called_with(
             text="Save new .CRS…")
+
+
+class CourseBuilderDetailsTests(unittest.TestCase):
+    """Proposal 0037: details state, validation, and save flows."""
+
+    def _builder(self, entries=()):
+        builder = make_builder(entries, _open_library())
+        builder.title_var = _TitleVar()
+        builder.tree = Mock()
+        builder.tree.get_children.return_value = ()
+        builder.tree.selection.return_value = ()
+        builder.count_var = Mock()
+        return builder
+
+    def _open(self, builder, path, answer=True):
+        mock_fd = Mock(askopenfilename=Mock(return_value=str(path)))
+        mock_mb = Mock()
+        mock_mb.askyesno.return_value = answer
+        with patch.object(course_builder, "filedialog", mock_fd), \
+                patch.object(course_builder, "messagebox", mock_mb):
+            builder.open_course()
+        return mock_mb
+
+    def test_details_input_trims_and_validates_changed_fields(self):
+        builder = self._builder()
+        details, error = builder._details_from_input({
+            "description": "  padded  ", "lives": "4",
+            "meter": "0", "gain": "0.1", "repeat": True})
+        self.assertIsNone(error)
+        self.assertEqual(details.description, "padded")
+        self.assertEqual(details.meter, 0)
+        for raw in ({"description": "a:b"}, {"description": "a\\ "},
+                    {"lives": "-1"}, {"lives": "1.5"},
+                    {"lives": "2147483648"}, {"meter": "-2"},
+                    {"gain": "nan"}, {"gain": "-5"},
+                    {"gain": "1e999"}):
+            with self.subTest(raw=raw):
+                _details, error = builder._details_from_input(raw)
+                self.assertIsNotNone(error)
+        # An unchanged unsafe existing value is exempt.
+        builder._details = library_course.CourseDetails(
+            description="a:b")
+        details, error = builder._details_from_input(
+            {"description": "a:b", "lives": "2"})
+        self.assertIsNone(error)
+        self.assertEqual(details.lives, 2)
+
+    def test_open_seeds_details_and_edit_dirties_then_cleans(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mine.crs"
+            path.write_bytes(
+                b"#COURSE:Mine;\n#LIVES:4;\n"
+                b"#SONG:Pack/Alpha:Hard:;\n")
+            builder = self._builder()
+            self._open(builder, path)
+            self.assertEqual(builder._details.lives, 4)
+            self.assertFalse(builder._is_dirty())
+            builder._apply_details(
+                library_course.CourseDetails(lives=2))
+            self.assertTrue(builder._is_dirty())
+            builder._apply_details(
+                library_course.CourseDetails(lives=4))
+            self.assertFalse(builder._is_dirty())
+
+    def test_fresh_details_dirty_without_entries(self):
+        builder = self._builder()
+        self.assertFalse(builder._is_dirty())
+        builder._details = library_course.CourseDetails(lives=4)
+        self.assertTrue(builder._is_dirty())
+        self.assertIn("details", builder._discard_message("Closing"))
+
+    def test_clear_detach_resets_details_reload_clear_keeps(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mine.crs"
+            path.write_bytes(
+                b"#COURSE:Mine;\n#LIVES:4;\n"
+                b"#SONG:Pack/Alpha:Hard:;\n")
+            builder = self._builder()
+            self._open(builder, path)
+            mock_mb = Mock()
+            mock_mb.askyesno.return_value = True
+            with patch.object(course_builder, "messagebox", mock_mb):
+                builder.clear_queue()
+            self.assertEqual(
+                builder._details, library_course.CourseDetails())
+            self.assertEqual(builder.title_var.get(), "Mine")
+        # Fresh-queue reload-clear calls _detach_document and must
+        # keep the details, as it keeps the title.
+        builder = self._builder([dict(_open_library()[0])])
+        builder._details = library_course.CourseDetails(lives=4)
+        mock_mb = Mock()
+        mock_mb.askyesno.return_value = True
+        with patch.object(course_builder, "messagebox", mock_mb):
+            builder.on_library_reloaded()
+        self.assertEqual(builder.entries, [])
+        self.assertEqual(builder._details.lives, 4)
+
+    def test_save_new_with_details_then_clean(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "new.crs"
+            builder = self._builder([dict(_open_library()[0])])
+            builder.title_var.set("New")
+            builder._details = library_course.CourseDetails(
+                description="Hi", gain=0.1)
+            mock_fd = Mock(
+                asksaveasfilename=Mock(return_value=str(path)))
+            mock_mb = Mock()
+            with patch.object(course_builder, "filedialog", mock_fd), \
+                    patch.object(course_builder, "messagebox", mock_mb):
+                builder.save_new()
+            self.assertIn(b"#DESCRIPTION:Hi;", path.read_bytes())
+            self.assertIn(b"#GAINSECONDS:0.1;", path.read_bytes())
+            self.assertFalse(builder._is_dirty())
+
+    def test_append_details_confirmation_after_same_file_refusal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "target.crs"
+            target.write_bytes(
+                b"#COURSE:Target;\n#SONG:Pack/Alpha:Hard:;\n")
+            builder = self._builder([dict(_open_library()[1])])
+            builder._details = library_course.CourseDetails(lives=4)
+            mock_fd = Mock(
+                askopenfilename=Mock(return_value=str(target)))
+            mock_mb = Mock()
+            mock_mb.askyesno.return_value = False
+            with patch.object(course_builder, "filedialog", mock_fd), \
+                    patch.object(course_builder, "messagebox", mock_mb):
+                builder.append_to_existing()
+            # Cancelled confirmation changed no file.
+            self.assertNotIn(b"Beta", target.read_bytes())
+            mock_mb.askyesno.return_value = True
+            with patch.object(course_builder, "filedialog", mock_fd), \
+                    patch.object(course_builder, "messagebox", mock_mb):
+                builder.append_to_existing()
+            self.assertIn(b"Pack/Beta", target.read_bytes())
+            self.assertNotIn(b"#LIVES", target.read_bytes())
+            self.assertEqual(builder._details.lives, 4)
+
+    def test_save_as_different_folder_relative_banner_confirms(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder_a = Path(directory) / "a"
+            folder_b = Path(directory) / "b"
+            folder_a.mkdir()
+            folder_b.mkdir()
+            path = folder_a / "mine.crs"
+            path.write_bytes(
+                b"#COURSE:Mine;\n#BANNER:banner.png;\n"
+                b"#SONG:Pack/Alpha:Hard:;\n")
+            builder = self._builder()
+            self._open(builder, path)
+            destination = folder_b / "mine.crs"
+            mock_fd = Mock(asksaveasfilename=Mock(
+                return_value=str(destination)))
+            mock_mb = Mock()
+            mock_mb.askyesno.return_value = False
+            with patch.object(course_builder, "filedialog", mock_fd), \
+                    patch.object(course_builder, "messagebox", mock_mb):
+                builder.save_as()
+            self.assertFalse(destination.exists())
+            self.assertEqual(builder._current_path, str(path))
+            mock_mb.askyesno.return_value = True
+            with patch.object(course_builder, "filedialog", mock_fd), \
+                    patch.object(course_builder, "messagebox", mock_mb):
+                builder.save_as()
+            self.assertTrue(destination.exists())
+
+    def test_details_modal_layout_live(self):
+        """Live Tk: every modal control mapped at requested size,
+        Browse disabled fresh and enabled with a current path."""
+        if course_builder.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = course_builder.tk.Tk()
+        except course_builder.tk.TclError:
+            self.skipTest("No display available for Tk")
+        loaded = load_fonts()
+        theme.apply_fonts(barlow=loaded.barlow, wendy=loaded.wendy)
+        self.addCleanup(theme.apply_fonts, barlow=False, wendy=False)
+        self.addCleanup(root.destroy)
+        tk = course_builder.tk
+
+        def factory(parent, text, command, primary=False):
+            return tk.Button(
+                parent, text=text, command=command,
+                bg=theme.ACCENT_BG if primary else theme.BG_BUTTON,
+                fg=theme.TEXT_ON_ACCENT, relief="flat",
+                padx=theme.BUTTON_PADX, pady=theme.BUTTON_PADY,
+                font=theme.FONT_BODY_BOLD, cursor="hand2")
+
+        entries = [queue_row("S0")]
+        builder = CourseBuilder(
+            parent=root, status=tk.StringVar(), button_factory=factory,
+            selected_rows=lambda: list(entries),
+            library_rows=lambda: list(entries))
+        builder.open_dialog()
+        builder.window.geometry("700x440+0+0")
+        builder.open_course_details()
+        root.update_idletasks()
+        root.update()
+        dialog = builder._details_dialog
+        self.assertTrue(dialog.winfo_ismapped())
+        for field, button in builder._details_browse_buttons.items():
+            self.assertTrue(button.winfo_ismapped(), field)
+            self.assertEqual(str(button.cget("state")), "disabled")
+        for text, button in builder._details_buttons.items():
+            self.assertTrue(button.winfo_ismapped(), text)
+            self.assertGreaterEqual(
+                button.winfo_width(), button.winfo_reqwidth(), text)
+            self.assertGreaterEqual(
+                button.winfo_height(), button.winfo_reqheight(), text)
+        # Apply an unchanged dialog: byte-identical no-op state.
+        builder._details_buttons["Apply"].invoke()
+        root.update()
+        self.assertEqual(
+            builder._details, library_course.CourseDetails())
+        builder._current_path = "/tmp/mine.crs"
+        builder.open_course_details()
+        root.update_idletasks()
+        root.update()
+        for button in builder._details_browse_buttons.values():
+            self.assertNotEqual(str(button.cget("state")), "disabled")
+        builder._details_buttons["Cancel"].invoke()
+        # A reopened builder resets the details (PR #394 panel).
+        builder._details = library_course.CourseDetails(lives=4)
+        builder.window.destroy()
+        builder.window = None
+        builder.open_dialog()
+        root.update_idletasks()
+        self.assertEqual(
+            builder._details, library_course.CourseDetails())
+
+
+class CourseBuilderDetailsPinTests(unittest.TestCase):
+    def test_new_course_resets_details(self):
+        builder = make_builder()
+        builder.title_var = _TitleVar()
+        builder._details = library_course.CourseDetails(lives=4)
+        builder.refresh_queue = Mock()
+        builder._set_dialog_status = Mock()
+        mock_mb = Mock()
+        mock_mb.askyesno.return_value = True
+        with patch.object(course_builder, "messagebox", mock_mb):
+            builder.new_course()
+        self.assertEqual(
+            builder._details, library_course.CourseDetails())
+
+    def test_empty_queue_details_save_block_sentence(self):
+        builder = make_builder()
+        builder._details = library_course.CourseDetails(lives=4)
+        mock_mb = Mock()
+        with patch.object(course_builder, "messagebox", mock_mb):
+            self.assertFalse(builder.validate())
+        self.assertIn(
+            "details cannot be saved until a chart is added",
+            mock_mb.showerror.call_args[0][1])
+
+    def test_gain_input_normalised_through_float32(self):
+        builder = make_builder()
+        details, error = builder._details_from_input(
+            {"gain": "0.333333333333"})
+        self.assertIsNone(error)
+        self.assertEqual(
+            library_course.format_course_gain(details.gain),
+            "0.33333334")
+        import struct
+        self.assertEqual(
+            details.gain,
+            struct.unpack("f", struct.pack("f", 0.333333333333))[0])
+
+    def test_reload_after_apply_does_not_resurrect_warning(self):
+        builder = make_builder([], _open_library())
+        builder.title_var = _TitleVar()
+        builder.tree = Mock()
+        builder.tree.get_children.return_value = ()
+        builder.tree.selection.return_value = ()
+        builder.count_var = Mock()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mine.crs"
+            path.write_bytes(
+                b"#COURSE:Mine;\n#GAINSECONDS:60;\n"
+                b"#SONG:Pack/Alpha:Hard:;\n")
+            mock_fd = Mock(askopenfilename=Mock(return_value=str(path)))
+            mock_mb = Mock()
+            mock_mb.askyesno.return_value = True
+            with patch.object(course_builder, "filedialog", mock_fd), \
+                    patch.object(course_builder, "messagebox", mock_mb):
+                builder.open_course()
+            builder._apply_details(library_course.CourseDetails())
+            self.assertIsNone(library_course.effect_warning(
+                builder._document, builder.entries,
+                builder._effect_baseline, builder._details))
+            builder.on_library_reloaded()
+            self.assertIsNone(library_course.effect_warning(
+                builder._document, builder.entries,
+                builder._effect_baseline, builder._details))

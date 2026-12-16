@@ -1134,3 +1134,381 @@ class CourseEffectIdentityTests(unittest.TestCase):
         # two and report a phantom mods change.
         self.assertIsNone(
             data.effect_warning(document, rows[:1], baseline))
+
+
+class CourseDetailsTests(unittest.TestCase):
+    """Proposal 0037: header occurrence parsing and span editing."""
+
+    def parse(self, text):
+        document, nodes = data.parse_course_document(text.encode())
+        rows = data.resolve_course_entries(nodes, [])
+        return document, rows
+
+    def serialize(self, text, details=None, title=None):
+        document, rows = self.parse(text)
+        return data.serialize_course_document(
+            document, rows, document.title if title is None else title,
+            details).decode()
+
+    def test_fixture_details_and_byte_identity(self):
+        from pathlib import Path
+        raw = Path("tests/fixtures/course_headers.crs").read_bytes()
+        document, nodes = data.parse_course_document(raw)
+        rows = data.resolve_course_entries(nodes, [])
+        self.assertEqual(document.details, data.CourseDetails(
+            translit="Headers Translit", scripter="Someone",
+            description="A course", banner="banner.png",
+            background="bg.png", lives=4, meter=12, gain=60.0))
+        self.assertEqual(data.serialize_course_document(
+            document, rows, document.title), raw)
+        self.assertEqual(data.serialize_course_document(
+            document, rows, document.title, document.details), raw)
+
+    def test_last_occurrence_wins_and_only_it_rewrites(self):
+        text = ("#COURSE:T;\n#LIVES:4; // shadowed\n"
+                "#SONG:P/A:Hard:;\n#LIVES:2;\n")
+        document, _rows = self.parse(text)
+        self.assertEqual(document.details.lives, 2)
+        out = self.serialize(text, data.CourseDetails(lives=3))
+        self.assertIn("#LIVES:4; // shadowed", out)
+        self.assertTrue(out.endswith("#LIVES:3;\n"))
+        cleared = self.serialize(text, data.CourseDetails())
+        self.assertEqual(cleared.count("#LIVES:0;"), 2)
+
+    def test_repeat_any_yes_and_uncheck_rewrites_yes_only(self):
+        text = ("#COURSE:T;\n#REPEAT:yes;\n#SONG:P/A:Hard:;\n"
+                "#REPEAT:no;\n")
+        document, _rows = self.parse(text)
+        self.assertTrue(document.details.repeat)
+        self.assertEqual(self.serialize(
+            text, data.CourseDetails(repeat=True)), text)
+        out = self.serialize(text, data.CourseDetails(repeat=False))
+        self.assertNotIn("yes", out)
+        self.assertEqual(out.count("#REPEAT:no;"), 2)
+
+    def test_meter_strict_recognition(self):
+        cases = [
+            ("#METER:Regular:12;", 12),
+            ("#METER:9;", 9),
+            ("#METER:Regular:0;", 0),
+            ("#METER:;", 0),
+            ("#METER:Difficult;", 0),
+            ("#METER:Difficult:14;", None),
+            ("#METER: Regular:5;", None),
+            ("#METER:Regular:5:x;", None),
+            ("#METER;", None),
+            ("#METER:Banana:5;", None),
+        ]
+        for directive, expected in cases:
+            with self.subTest(directive=directive):
+                document, _rows = self.parse(
+                    f"#COURSE:T;\n{directive}\n#SONG:P/A:Hard:;\n")
+                self.assertEqual(document.details.meter, expected)
+        document, _rows = self.parse(
+            "#COURSE:T;\n#METER:Regular:12;\n#METER;\n"
+            "#SONG:P/A:Hard:;\n")
+        self.assertEqual(document.details.meter, 12)
+
+    def test_meter_clear_deletes_directives_not_values(self):
+        text = ("#COURSE:T;\n#METER:Regular:12;\n"
+                "#METER:Difficult:14;\n#SONG:P/A:Hard:;\n")
+        out = self.serialize(text, data.CourseDetails())
+        self.assertNotIn("Regular", out)
+        self.assertIn("#METER:Difficult:14;", out)
+        document, _rows = self.parse(out)
+        self.assertIsNone(document.details.meter)
+        # Explicit 0 is distinct and round-trips as 0.
+        zero = self.serialize(text, data.CourseDetails(meter=0))
+        self.assertIn("#METER:Regular:0;", zero)
+        self.assertEqual(self.parse(zero)[0].details.meter, 0)
+
+    def test_meter_delete_whitespace_edges(self):
+        cases = [
+            # Same-line comment preserved, indentation stays.
+            ("#COURSE:T;\n  #METER:Regular:12; // keep\n"
+             "#SONG:P/A:Hard:;\n",
+             "#COURSE:T;\n   // keep\n#SONG:P/A:Hard:;\n"),
+            # Sharing a line with a song keeps the line ending.
+            ("#COURSE:T;\n#SONG:P/A:Hard:; #METER:Regular:12;\n"
+             "#SONG:P/B:Hard:;\n",
+             "#COURSE:T;\n#SONG:P/A:Hard:; \n#SONG:P/B:Hard:;\n"),
+            # Two deleted directives alone take the whole line.
+            ("#COURSE:T;\n#METER:Regular:12; #METER:9;\n"
+             "#SONG:P/A:Hard:;\n",
+             "#COURSE:T;\n#SONG:P/A:Hard:;\n"),
+            # In-directive comment deleted with the span.
+            ("#COURSE:T;\n#METER:Regular:12 // note\n;\n"
+             "#SONG:P/A:Hard:;\n",
+             "#COURSE:T;\n#SONG:P/A:Hard:;\n"),
+            # Colon-less #METER; untouched.
+            ("#COURSE:T;\n#METER;\n#METER:Regular:12;\n"
+             "#SONG:P/A:Hard:;\n",
+             "#COURSE:T;\n#METER;\n#SONG:P/A:Hard:;\n"),
+        ]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(
+                    self.serialize(text, data.CourseDetails()),
+                    expected)
+
+    def test_engine_numeric_spellings(self):
+        self.assertEqual(data.engine_string_to_int("1e2"), 1)
+        self.assertEqual(data.engine_string_to_int("3abc"), 3)
+        self.assertEqual(data.engine_string_to_int("  -12x"), -12)
+        self.assertEqual(data.engine_string_to_int("9999999999"), 0)
+        self.assertEqual(data.engine_string_to_int(" 3"), 0)
+        self.assertEqual(data.engine_string_to_int("٣"), 0)
+        self.assertEqual(data.engine_string_to_float("60abc"), 60.0)
+        self.assertEqual(data.engine_string_to_float("0x10"), 16.0)
+        self.assertEqual(data.engine_string_to_float("nan"), 0.0)
+        self.assertEqual(data.engine_string_to_float("inf"), 0.0)
+        self.assertEqual(data.engine_string_to_float("1e999"), 0.0)
+        document, _rows = self.parse(
+            "#COURSE:T;\n#LIVES:1e2;\n#GAINSECONDS:nan;\n"
+            "#SONG:P/A:Hard:;\n")
+        self.assertEqual(document.details.lives, 1)
+        self.assertEqual(document.details.gain, 0.0)
+
+    def test_colon_less_rewrites_insert_colon(self):
+        text = "#COURSE;\n#LIVES;\n#SONG:P/A:Hard:;\n"
+        self.assertEqual(self.serialize(text), text)
+        out = self.serialize(
+            text, data.CourseDetails(lives=4), title="New")
+        self.assertEqual(
+            out, "#COURSE:New;\n#LIVES:4;\n#SONG:P/A:Hard:;\n")
+
+    def test_insertion_positions_and_joining(self):
+        details = data.CourseDetails(lives=2, gain=60.0)
+        out = self.serialize(
+            "#COURSE:T;\n#SONG:P/A:Hard:;\n", details)
+        self.assertEqual(
+            out, "#COURSE:T;\n#LIVES:2;\n#GAINSECONDS:60;\n"
+                 "#SONG:P/A:Hard:;\n")
+        # Header-only unterminated title does not fuse.
+        self.assertEqual(
+            self.serialize("#COURSE:T", data.CourseDetails(lives=2)),
+            "#COURSE:T\n#LIVES:2;\n")
+        # Leading #MODS chunk: inserts land after it, before entry.
+        out = self.serialize(
+            "#MODS:TIME=1;\n#COURSE:T;\n#SONG:P/A:Hard:;\n",
+            data.CourseDetails(gain=60.0))
+        self.assertLess(out.index("#GAINSECONDS"),
+                        out.index("#SONG"))
+        self.assertGreater(out.index("#GAINSECONDS"),
+                           out.index("#MODS"))
+
+    def test_unchanged_odd_spellings_survive_other_edit(self):
+        text = ("#COURSE:T;\n#LIVES:04;\n#GAINSECONDS:60.0;\n"
+                "#SONG:P/A:Hard:;\n")
+        document, _rows = self.parse(text)
+        details = data.CourseDetails(
+            lives=4, gain=60.0, description="Hi")
+        out = self.serialize(text, details)
+        self.assertIn("#LIVES:04;", out)
+        self.assertIn("#GAINSECONDS:60.0;", out)
+        self.assertEqual(document.details.lives, 4)
+
+    def test_gain_scope_and_songselect_first(self):
+        text = ("#COURSE:T;\n#GAINSECONDS:60;\n"
+                "#SONGSELECT:METER=10;\n#SONG:P/A:Hard:;\n"
+                "#GAINSECONDS:5;\n#SONG:P/B:Hard:;\n")
+        document, rows = self.parse(text)
+        self.assertEqual(document.details.gain, 60.0)
+        snapshot, course_type = data.effect_snapshot(
+            document, rows, document.details)
+        self.assertEqual(course_type, "Nonstop")
+        gains = [gain for gain, _mods in snapshot.values()]
+        self.assertEqual(gains, [0.0, 60.0, 5.0])
+
+    def test_format_new_course_details(self):
+        body = data.format_new_course(
+            "T", ["#SONG:P/A:Hard:;"],
+            details=data.CourseDetails(
+                description="Hi", meter=0, gain=0.1))
+        self.assertEqual(
+            body, "#COURSE:T;\n#DESCRIPTION:Hi;\n"
+                  "#METER:Regular:0;\n#GAINSECONDS:0.1;\n"
+                  "#SONG:P/A:Hard:;\n")
+        self.assertEqual(
+            data.format_new_course(
+                "T", ["#SONG:P/A:Hard:;"],
+                details=data.CourseDetails()),
+            "#COURSE:T;\n#SONG:P/A:Hard:;\n")
+        self.assertEqual(data.format_course_gain(1 / 3), "0.33333334")
+        self.assertEqual(data.format_course_gain(60.0), "60")
+
+    def test_effect_delta_rebaseline(self):
+        text = ("#COURSE:T;\n#GAINSECONDS:60;\n"
+                "#SONG:P/A:Hard:;\n#SONG:P/B:Hard:;\n")
+        document, rows = self.parse(text)
+        baseline = data.effect_snapshot(document, rows)
+        # Delete-first style edit is simulated by dropping a row
+        # after a mid-course change in the warning tests; here a
+        # description-only apply must not move the baseline.
+        old = data.effect_snapshot(document, rows, document.details)
+        described = data.CourseDetails(
+            gain=60.0, description="Hi")
+        new = data.effect_snapshot(document, rows, described)
+        self.assertEqual(
+            data.adjust_effect_baseline(baseline, old, new), baseline)
+        # Deliberate lives: baseline type moves with current.
+        lived = data.CourseDetails(gain=60.0, lives=4)
+        new = data.effect_snapshot(document, rows, lived)
+        adjusted = data.adjust_effect_baseline(baseline, old, new)
+        self.assertIsNone(data.effect_warning(
+            document, rows, adjusted, lived))
+
+    def test_meter_clear_overlapping_delete_ranges(self):
+        # In-directive comment over a line break plus another
+        # #METER: whole-line ranges overlap without being
+        # identical; union, never half-delete (PR #394 panel).
+        for text in (
+                "#COURSE:T;\n#METER:Regular:7 // c\n;#METER:2;\n"
+                "#SONG:P/A:Hard:;\n",
+                "#COURSE:T;\n#METER:Regular:7 // c\n; #METER:;\n"
+                "#SONG:P/A:Hard:;\n",
+                "#COURSE:T;\n#METER:2; #METER:Regular:7 // c\n;\n"
+                "#SONG:P/A:Hard:;\n"):
+            with self.subTest(text=text):
+                out = self.serialize(text, data.CourseDetails())
+                self.assertEqual(
+                    out, "#COURSE:T;\n#SONG:P/A:Hard:;\n")
+                self.assertIsNone(self.parse(out)[0].details.meter)
+
+    def test_overlapping_rewrites_assert_not_skip(self):
+        with self.assertRaises(AssertionError):
+            data._apply_rewrites(
+                "abcdef", [(0, 3, "x"), (2, 5, "y")])
+
+    def test_meter_clear_cr_only_line_boundaries(self):
+        alone = ("#COURSE:T;\r#METER:Regular:12;\r"
+                 "#SONG:P/A:Hard:;\r")
+        self.assertEqual(
+            self.serialize(alone, data.CourseDetails()),
+            "#COURSE:T;\r#SONG:P/A:Hard:;\r")
+        shared = ("#COURSE:T;\r#SONG:P/A:Hard:; "
+                  "#METER:Regular:12;\r#SONG:P/B:Hard:;\r")
+        self.assertEqual(
+            self.serialize(shared, data.CourseDetails()),
+            "#COURSE:T;\r#SONG:P/A:Hard:; \r"
+            "#SONG:P/B:Hard:;\r")
+
+    def test_meter_clear_crlf_line_boundaries(self):
+        # CRLF is one break: clearing an alone meter line must not
+        # leave a lone LF behind (PR #394 Revision 1 panel).
+        alone = ("#COURSE:T;\r\n#METER:Regular:12;\r\n"
+                 "#SONG:P/A:Hard:;\r\n")
+        self.assertEqual(
+            self.serialize(alone, data.CourseDetails()),
+            "#COURSE:T;\r\n#SONG:P/A:Hard:;\r\n")
+        shared = ("#COURSE:T;\r\n#SONG:P/A:Hard:; "
+                  "#METER:Regular:12;\r\n#SONG:P/B:Hard:;\r\n")
+        self.assertEqual(
+            self.serialize(shared, data.CourseDetails()),
+            "#COURSE:T;\r\n#SONG:P/A:Hard:; \r\n"
+            "#SONG:P/B:Hard:;\r\n")
+        indented = ("#COURSE:T;\r\n  #METER:Regular:12;  \r\n"
+                    "#SONG:P/A:Hard:;\r\n")
+        self.assertEqual(
+            self.serialize(indented, data.CourseDetails()),
+            "#COURSE:T;\r\n#SONG:P/A:Hard:;\r\n")
+        # The CRLF consume must not eat a following blank line
+        # when the meter line ends in a plain LF or CR
+        # (PR #394 Revision 2 panel).
+        for ending in ("\n", "\r"):
+            blank_after = (
+                "#COURSE:T;" + ending + "#METER:Regular:12;"
+                + ending + ending + "#SONG:P/A:Hard:;" + ending)
+            self.assertEqual(
+                self.serialize(blank_after, data.CourseDetails()),
+                "#COURSE:T;" + ending + ending
+                + "#SONG:P/A:Hard:;" + ending)
+
+    def test_numeric_leading_nbsp_reads_as_game(self):
+        # Unicode strip must not skip a no-break space the
+        # game's byte parser stops at (PR #394 panel).
+        document, rows = self.parse(
+            "#COURSE:T;\n#LIVES:\xa04;\n"
+            "#METER:Regular:\xa012;\n#GAINSECONDS:\xa060;\n"
+            "#SONG:P/A:Hard:;\n")
+        self.assertEqual(document.details.lives, 0)
+        self.assertEqual(document.details.meter, 0)
+        self.assertEqual(document.details.gain, 0.0)
+        _snapshot, course_type = data.effect_snapshot(
+            document, rows, document.details)
+        self.assertEqual(course_type, "Nonstop")
+
+    def test_effect_snapshot_engine_numerics(self):
+        cases = [
+            ("#LIVES:3abc;", "Oni"),
+            ("#LIVES:1e2;", "Oni"),
+            ("#LIVES:\xa04;", "Nonstop"),
+            ("#GAINSECONDS:60abc;", "Survival"),
+            ("#GAINSECONDS:0x10;", "Survival"),
+            ("#GAINSECONDS:inf;", "Nonstop"),
+            ("#GAINSECONDS:nan;", "Nonstop"),
+            ("#GAINSECONDS:\xa030;", "Nonstop"),
+        ]
+        for directive, expected in cases:
+            with self.subTest(directive=directive):
+                document, rows = _open(
+                    f"#COURSE:T;\n{directive}\n"
+                    "#SONG:Pack/Alpha:Hard:;\n".encode())
+                _snapshot, course_type = data.effect_snapshot(
+                    document, rows)
+                self.assertEqual(course_type, expected)
+
+    def test_title_trailing_backslash_refused_library_side(self):
+        self.assertIsNotNone(data.validate_course_title("abc\\"))
+        self.assertIsNotNone(data.validate_course_title("abc\\ "))
+
+    def test_gain_float32_normalisation_preserves_spelling(self):
+        text = ("#COURSE:T;\n#GAINSECONDS:0.100;\n"
+                "#SONG:P/A:Hard:;\n")
+        self.assertEqual(
+            self.serialize(text, data.CourseDetails(gain=0.1)),
+            text)
+        self.assertEqual(data.format_course_gain(float("inf")), "0")
+        self.assertEqual(data.format_course_gain(-5.0), "0")
+
+    def test_relative_course_path(self):
+        self.assertEqual(
+            data.relative_course_path(
+                "/courses/pack/banner.png", "/courses"),
+            "pack/banner.png")
+
+
+class CourseDetailsPinTests(unittest.TestCase):
+    """Extra Proposal 0037 pins the mutation list names."""
+
+    def parse(self, text):
+        document, nodes = data.parse_course_document(text.encode())
+        return document, data.resolve_course_entries(nodes, [])
+
+    def test_inserted_fields_before_comment_prefix_chunk(self):
+        text = "#COURSE:T;\n// about Alpha\n#SONG:P/A:Hard:;\n"
+        document, rows = self.parse(text)
+        out = data.serialize_course_document(
+            document, rows, "T",
+            data.CourseDetails(lives=2)).decode()
+        self.assertLess(out.index("#LIVES"), out.index("// about"))
+
+    def test_same_segment_rewrites_do_not_shift(self):
+        text = ("#COURSE:Old;\n#DESCRIPTION:short;\n#LIVES:4;\n"
+                "#SONG:P/A:Hard:;\n")
+        document, rows = self.parse(text)
+        out = data.serialize_course_document(
+            document, rows, "A much longer title",
+            data.CourseDetails(
+                description="a much longer description",
+                lives=0)).decode()
+        self.assertIn("#COURSE:A much longer title;", out)
+        self.assertIn("#DESCRIPTION:a much longer description;", out)
+        self.assertIn("#LIVES:0;", out)
+
+    def test_adjust_baseline_keeps_preexisting_type_warning(self):
+        baseline = ({("entry", 0): (60.0, ())}, "Survival")
+        old = ({("entry", 0): (0.0, ())}, "Nonstop")
+        new = ({("entry", 0): (0.0, ())}, "Nonstop")
+        adjusted = data.adjust_effect_baseline(baseline, old, new)
+        self.assertEqual(adjusted[1], "Survival")
