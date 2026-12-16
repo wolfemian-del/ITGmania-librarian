@@ -11,6 +11,7 @@ import dataclasses
 import hashlib
 import os
 import re
+import struct
 try:
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
@@ -23,15 +24,19 @@ except ImportError:
 from itgmania_library import row_tints
 from itgmania_library import theme
 from itgmania_library.library_course import (
+    CourseDetails,
+    adjust_effect_baseline,
     course_append_bytes,
     course_song_lines,
     effect_snapshot,
     effect_warning,
     expand_playlist,
     find_ambiguous_course_entries,
+    format_course_gain,
     format_new_course,
     mixed_chart_types,
     parse_course_document,
+    relative_course_path,
     resolve_course_entries,
     serialize_course_document,
     validate_course_fields,
@@ -141,6 +146,13 @@ class CourseBuilder:
         self._baseline_identities = ()
         self._effect_baseline = None
         self._next_identity = 0
+        # Course details state (Proposal 0037): one value beside
+        # the title, seeded at open, default for a fresh course.
+        self._details = CourseDetails()
+        self._details_dialog = None
+        self._details_vars = {}
+        self._details_browse_buttons = {}
+        self._details_buttons = {}
         # The tint exists from construction so selection bookkeeping never meets
         # None (issue #92); open_dialog replaces it with one bound to the queue tree.
         self._tint = row_tints.SelectedRowTint(None)
@@ -169,9 +181,14 @@ class CourseBuilder:
         """
         document = getattr(self, "_document", None)
         if document is None:
-            return bool(self.entries)
+            # Non-default details are dirty even with an empty
+            # queue; a title alone still is not (Proposal 0037).
+            return bool(self.entries) or (
+                getattr(self, "_details", CourseDetails())
+                != CourseDetails())
         current = serialize_course_document(
-            document, self.entries, self._title_text())
+            document, self.entries, self._title_text(),
+            getattr(self, "_details", None))
         return current != self._baseline_bytes
 
     def _discard_message(self, action):
@@ -180,6 +197,14 @@ class CourseBuilder:
             return (f"{action} discards the unsaved changes to "
                     f"{name}. Continue anyway?")
         queued = len(self.entries)
+        if getattr(self, "_details", CourseDetails()) \
+                != CourseDetails():
+            if queued:
+                return (f"{action} discards the {queued} queued "
+                        "chart(s) and the unsaved course details. "
+                        "Continue anyway?")
+            return (f"{action} discards the unsaved course "
+                    "details. Continue anyway?")
         return (f"{action} discards the {queued} queued chart(s). "
                 "Continue anyway?")
 
@@ -260,7 +285,8 @@ class CourseBuilder:
             self._row_identity(row) for row in self.entries)
         if self._document is not None:
             self._effect_baseline = effect_snapshot(
-                self._document, self.entries)
+                self._document, self.entries,
+                getattr(self, "_details", None))
         self._update_heading_and_save_button()
 
     def _detach_document(self):
@@ -317,6 +343,7 @@ class CourseBuilder:
         self._baseline_hash = None
         self._baseline_identities = ()
         self._effect_baseline = None
+        self._details = CourseDetails()
 
         side_pad = scale_pixels(12, self._dpi_scale)
         self._heading_var = tk.StringVar(value="Build a new course")
@@ -411,6 +438,8 @@ class CourseBuilder:
             label="New course", command=self.new_course)
         self._course_menu.add_command(
             label="Open…", command=self.open_course)
+        self._course_menu.add_command(
+            label="Course details…", command=self.open_course_details)
         self._course_menu.add_separator()
         self._course_menu.add_command(
             label="Save", command=self.save_course)
@@ -614,7 +643,8 @@ class CourseBuilder:
         # so removing those rows still compares as an edit.
         if self._document is not None:
             self._effect_baseline = effect_snapshot(
-                self._document, self.entries)
+                self._document, self.entries,
+                getattr(self, "_details", None))
         node_less = [row for row in self.entries
                      if row.get("_course_entry") is None]
         has_opened = any(row.get("_course_entry") is not None
@@ -958,7 +988,8 @@ class CourseBuilder:
         if getattr(self, "_document", None) is not None \
                 and getattr(self, "_effect_baseline", None) is not None:
             warning = effect_warning(
-                self._document, self.entries, self._effect_baseline)
+                self._document, self.entries, self._effect_baseline,
+                getattr(self, "_details", None))
             if warning is not None:
                 # First among confirms, so the four-line cap cannot
                 # hide it behind "and N more" (Proposal 0036).
@@ -1195,6 +1226,9 @@ class CourseBuilder:
         self._last_removal = None  # the remembered removal belonged to the cleared queue
         if getattr(self, "_document", None) is not None:
             self._detach_document()
+            # Clear-detach resets the details; the title keeps its
+            # text, as today (Proposal 0037, settled divergence).
+            self._details = CourseDetails()
         self.refresh_queue()
 
     def validate(self, title=None, prompt_always=False):
@@ -1212,6 +1246,10 @@ class CourseBuilder:
         error = None
         if not self.entries:
             error = "Add at least one chart to the course."
+            if getattr(self, "_details", CourseDetails()) \
+                    != CourseDetails():
+                error += (" The course details cannot be saved "
+                          "until a chart is added.")
         elif title is not None and self._title_changed(title):
             error = validate_course_title(title)
         if error is None:
@@ -1268,7 +1306,8 @@ class CourseBuilder:
         if getattr(self, "_document", None) is not None \
                 and getattr(self, "_effect_baseline", None) is not None:
             warning = effect_warning(
-                self._document, self.entries, self._effect_baseline)
+                self._document, self.entries, self._effect_baseline,
+                getattr(self, "_details", None))
             if warning is not None and not messagebox.askyesno(
                     "Course effect changed",
                     warning.message + "\n\nSave the course anyway?",
@@ -1282,6 +1321,249 @@ class CourseBuilder:
             return True
         return title.strip() != document.title
 
+    # --- Course details (Proposal 0037) ------------------------------
+
+    def _details_from_input(self, raw):
+        """Validate dialog input into a CourseDetails, or an error.
+
+        raw maps field name to the typed string (repeat a bool).
+        Returns (details, None) or (None, message naming the field).
+        Text is trimmed before comparison and storage; validation
+        runs per changed field only, so an existing value the
+        builder would refuse to write round-trips untouched while
+        another field is edited.
+        """
+        current = getattr(self, "_details", CourseDetails())
+        values = {}
+        labels = {
+            "translit": "Translit", "scripter": "Scripter",
+            "description": "Description", "banner": "Banner",
+            "background": "Background", "lives": "Lives",
+            "meter": "Custom meter", "gain": "Time bonus",
+        }
+        for field in ("translit", "scripter", "description",
+                      "banner", "background"):
+            text = str(raw.get(field, "")).strip()
+            values[field] = text
+            if text != getattr(current, field) and (
+                    any(char in text for char in (";", ":", "\r", "\n"))
+                    or "//" in text or text.endswith("\\")):
+                return None, (
+                    f"{labels[field]} cannot contain semicolons, "
+                    "colons, newlines, '//' comment markers, or end "
+                    "with a backslash. A colon would truncate the "
+                    "value in the game.")
+        for field in ("lives", "meter"):
+            text = str(raw.get(field, "")).strip()
+            if not text:
+                values[field] = 0 if field == "lives" else None
+                continue
+            if not re.fullmatch(r"[0-9]+", text):
+                return None, (
+                    f"{labels[field]} must be a non-negative whole "
+                    "number" + (", or blank for no custom meter."
+                                 if field == "meter"
+                                 else ", or blank for 0."))
+            number = int(text)
+            if number > 2147483647:
+                return None, (
+                    f"{labels[field]} is larger than the game can "
+                    "read back (at most 2,147,483,647).")
+            values[field] = number
+        gain_text = str(raw.get("gain", "")).strip()
+        if not gain_text:
+            values["gain"] = 0.0
+        elif not re.fullmatch(
+                r"[0-9]+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?"
+                r"|\.[0-9]+(?:[eE][+-]?[0-9]+)?", gain_text):
+            return None, (
+                "Time bonus must be a non-negative number of "
+                "seconds, or blank for 0.")
+        else:
+            gain = float(gain_text)
+            if gain > 3.4028235e38:
+                return None, (
+                    "Time bonus is larger than the game can read "
+                    "back.")
+            # Normalised through float32 at Apply, as the game
+            # stores it, so display and file agree (Proposal 0037).
+            values["gain"] = struct.unpack(
+                "f", struct.pack("f", gain))[0]
+        values["repeat"] = bool(raw.get("repeat", False))
+        return CourseDetails(**values), None
+
+    def _apply_details(self, details):
+        """Replace the details state, delta-rebaselining the effect
+        warning so a deliberate lives/gain change warns about
+        nothing and an earlier queue-edit warning survives
+        (Proposal 0037)."""
+        document = getattr(self, "_document", None)
+        if document is not None \
+                and getattr(self, "_effect_baseline", None) is not None:
+            old_snapshot = effect_snapshot(
+                document, self.entries,
+                getattr(self, "_details", None))
+            new_snapshot = effect_snapshot(
+                document, self.entries, details)
+            self._effect_baseline = adjust_effect_baseline(
+                self._effect_baseline, old_snapshot, new_snapshot)
+        self._details = details
+        self.refresh_queue()
+
+    def open_course_details(self):
+        """The Course details… modal (Proposal 0037)."""
+        if getattr(self, "_details_dialog", None) is not None:
+            try:
+                if self._details_dialog.winfo_exists():
+                    self._details_dialog.lift()
+                    self._details_dialog.focus_force()
+                    return
+            except Exception:
+                pass
+        details = getattr(self, "_details", CourseDetails())
+        dialog = tk.Toplevel(self.window)
+        self._details_dialog = dialog
+        dialog.title("Course details")
+        dialog.configure(bg=theme.BG_WINDOW)
+        dialog.transient(self.window)
+        pad = scale_pixels(18, self._dpi_scale)
+        gap = scale_pixels(6, self._dpi_scale)
+        frame = tk.Frame(dialog, bg=theme.BG_WINDOW, padx=pad,
+                         pady=scale_pixels(14, self._dpi_scale))
+        frame.pack(fill="both", expand=True)
+        seed = {
+            "translit": details.translit,
+            "scripter": details.scripter,
+            "description": details.description,
+            "banner": details.banner,
+            "background": details.background,
+            "lives": "" if details.lives == 0 else str(details.lives),
+            "meter": ("" if details.meter is None
+                      else str(details.meter)),
+            "gain": ("" if details.gain == 0
+                     else format_course_gain(details.gain)),
+        }
+        self._details_vars = {}
+        self._details_browse_buttons = {}
+        self._details_buttons = {}
+        rows = [
+            ("translit", "Translit", None),
+            ("scripter", "Scripter", None),
+            ("description", "Description", None),
+            ("banner", "Banner", "browse"),
+            ("background", "Background", "browse"),
+            ("lives", "Lives", None),
+            ("repeat", "Endless (repeat)", "check"),
+            ("meter", "Custom meter (Regular)", None),
+            ("gain", "Time bonus (seconds; applies to fixed "
+                     "songs from this point)", None),
+        ]
+        for row, (field, label, kind) in enumerate(rows):
+            tk.Label(frame, text=label, anchor="w",
+                     fg=theme.TEXT_FIELD_LABEL, bg=theme.BG_WINDOW,
+                     font=theme.FONT_BODY).grid(
+                         row=row, column=0, sticky="w",
+                         pady=(0, gap), padx=(0, gap))
+            if kind == "check":
+                variable = tk.BooleanVar(value=details.repeat)
+                self._details_vars[field] = variable
+                tk.Checkbutton(
+                    frame, variable=variable, bg=theme.BG_WINDOW,
+                    fg=theme.TEXT_PRIMARY, selectcolor=theme.BG_INPUT,
+                    activebackground=theme.BG_WINDOW,
+                    font=theme.FONT_BODY).grid(
+                        row=row, column=1, sticky="w", pady=(0, gap))
+                continue
+            variable = tk.StringVar(value=seed[field])
+            self._details_vars[field] = variable
+            tk.Entry(
+                frame, textvariable=variable, width=42,
+                bg=theme.BG_INPUT, fg=theme.TEXT_PRIMARY,
+                insertbackground=theme.CURSOR, relief="flat",
+                font=theme.FONT_BODY,
+                highlightthickness=scale_pixels(1, self._dpi_scale),
+                highlightbackground=theme.BORDER,
+                highlightcolor=theme.ACCENT).grid(
+                    row=row, column=1, sticky="ew", pady=(0, gap))
+            if kind == "browse":
+                button = self._button(
+                    frame, "Browse…",
+                    lambda field=field: self._browse_details_image(field))
+                if not getattr(self, "_current_path", None):
+                    button.configure(state="disabled")
+                button.grid(row=row, column=2, sticky="w",
+                            padx=(gap, 0), pady=(0, gap))
+                self._details_browse_buttons[field] = button
+        frame.grid_columnconfigure(1, weight=1)
+        hint = tk.Label(
+            frame,
+            text="Empty banner means the same-basename image beside "
+                 "the course file. The time bonus makes the course "
+                 "Survival unless the first entry is a #SONGSELECT "
+                 "criteria entry, which does not receive it; it "
+                 "still applies to later fixed songs.",
+            fg=theme.TEXT_MUTED, bg=theme.BG_WINDOW,
+            font=theme.FONT_SMALL, justify="left",
+            wraplength=scale_pixels(520, self._dpi_scale))
+        hint.grid(row=len(rows), column=0, columnspan=3, sticky="w",
+                  pady=(gap, gap))
+        buttons = tk.Frame(frame, bg=theme.BG_WINDOW)
+        buttons.grid(row=len(rows) + 1, column=0, columnspan=3,
+                     sticky="e")
+
+        def apply(_event=None):
+            raw = {field: variable.get()
+                   for field, variable in self._details_vars.items()}
+            new_details, error = self._details_from_input(raw)
+            if error is not None:
+                messagebox.showerror(
+                    "Course details", error, parent=dialog)
+                return "break"
+            self._details_dialog = None
+            dialog.destroy()
+            self._apply_details(new_details)
+            return "break"
+
+        def cancel(_event=None):
+            self._details_dialog = None
+            dialog.destroy()
+            return "break"
+
+        cancel_button = self._button(buttons, "Cancel", cancel)
+        cancel_button.pack(side="right")
+        apply_button = self._button(
+            buttons, "Apply", apply, primary=True)
+        apply_button.pack(side="right", padx=(0, gap))
+        self._details_buttons = {
+            "Apply": apply_button, "Cancel": cancel_button}
+        dialog.bind("<Escape>", cancel)
+        dialog.bind("<Return>", apply)
+        dialog.protocol("WM_DELETE_WINDOW", cancel)
+        dialog.grab_set()
+        dialog.focus_force()
+
+    def _browse_details_image(self, field):
+        """Pick a banner/background image, relativized (Proposal 0037)."""
+        folder = os.path.dirname(
+            os.path.abspath(self._current_path))
+        path = filedialog.askopenfilename(
+            parent=self._details_dialog or self.window,
+            title="Choose image", initialdir=folder,
+            filetypes=[("Image files", "*.png *.jpg *.jpeg *.gif *.bmp"),
+                       ("All files", "*.*")])
+        if not path:
+            return
+        relative = relative_course_path(path, folder)
+        if relative is None:
+            messagebox.showerror(
+                "Cannot use that image",
+                "That image is on a different drive, so its path "
+                "cannot be written relative to the course file. "
+                "The field was left as it was.",
+                parent=self._details_dialog or self.window)
+            return
+        self._details_vars[field].set(relative)
+
     def new_course(self):
         """Detach from the open file and start fresh (Proposal 0036)."""
         if not self._confirm_discard("Starting a new course"):
@@ -1291,6 +1573,7 @@ class CourseBuilder:
         if self.title_var is not None:
             self.title_var.set("")
         self._detach_document()
+        self._details = CourseDetails()
         self.refresh_queue()
         self._set_dialog_status("New course.")
 
@@ -1332,6 +1615,7 @@ class CourseBuilder:
         if not self._confirm_discard("Opening this course"):
             return
         self._document = document
+        self._details = document.details
         self.entries = rows
         self._last_removal = None
         self._next_identity = max(
@@ -1360,8 +1644,11 @@ class CourseBuilder:
     def _serialized_bytes(self, title):
         if getattr(self, "_document", None) is not None:
             return serialize_course_document(
-                self._document, self.entries, title)
-        body = format_new_course(title, course_song_lines(self.entries))
+                self._document, self.entries, title,
+                getattr(self, "_details", None))
+        body = format_new_course(
+            title, course_song_lines(self.entries),
+            details=getattr(self, "_details", None))
         return body.encode("utf-8")
 
     def _save_current(self):
@@ -1446,6 +1733,26 @@ class CourseBuilder:
         )
         if not path:
             return
+        if getattr(self, "_current_path", None):
+            details = getattr(self, "_details", CourseDetails())
+            relative = [value for value in
+                        (details.banner, details.background)
+                        if value and not value.startswith("/")]
+            old_folder = os.path.normcase(os.path.abspath(
+                os.path.dirname(self._current_path)))
+            new_folder = os.path.normcase(os.path.abspath(
+                os.path.dirname(path)))
+            if relative and old_folder != new_folder \
+                    and not messagebox.askyesno(
+                        "Banner paths are relative",
+                        "The banner/background path is relative to "
+                        "the course file's folder, so saving into a "
+                        "different folder changes which image it "
+                        "finds. The path itself will not be "
+                        "rewritten, and no image file is copied.\n\n"
+                        "Save there anyway?",
+                        parent=self.window):
+                return
         data = self._serialized_bytes(title)
         try:
             write_course_bytes_atomically(data, path)
@@ -1505,6 +1812,17 @@ class CourseBuilder:
                 "next Save would drop the appended lines. Add the "
                 "charts to the queue and Save instead.",
                 parent=self.window)
+            return
+        if getattr(self, "_details", CourseDetails()) \
+                != CourseDetails() \
+                and not messagebox.askyesno(
+                    "Details will not be appended",
+                    "Appending writes the queued charts only; the "
+                    "course details set in this dialog will not be "
+                    "written to that file. They stay in the builder, "
+                    "so they can still be saved as a new course.\n\n"
+                    "Append the charts anyway?",
+                    parent=self.window):
             return
 
         try:

@@ -22,6 +22,7 @@ import hashlib
 import os
 import re
 import stat
+import struct
 import tempfile
 from typing import NamedTuple
 
@@ -45,14 +46,190 @@ def course_song_lines(rows: list[dict]) -> list[str]:
     return [course_song_line(row["Course path"], row["Difficulty"]) for row in rows]
 
 
-def format_new_course(title: str, song_lines: list[str], newline: str = "\n") -> str:
-    """Build a complete new CRS document body (including a trailing newline)."""
-    lines = [f"#COURSE:{title};", *song_lines]
+@dataclasses.dataclass(frozen=True)
+class CourseDetails:
+    """The editable course-level fields (Proposal 0037).
+
+    Text fields are "" when absent, lives/gain 0, repeat False, and
+    meter None when the course has no Regular custom meter — an
+    explicit meter of 0 is a real override in the game, distinct
+    from absence, so it is not the default here.
+    """
+
+    translit: str = ""
+    scripter: str = ""
+    description: str = ""
+    banner: str = ""
+    background: str = ""
+    lives: int = 0
+    repeat: bool = False
+    meter: int | None = None
+    gain: float = 0.0
+
+
+# Canonical field order for inserted directives and fresh-course
+# header lines (Proposal 0037): gain last, immediately before the
+# first song, where it is the anchored pre-first-entry gain.
+_DETAILS_FIELDS = (
+    "translit", "scripter", "description", "banner", "background",
+    "lives", "repeat", "meter", "gain",
+)
+_DETAILS_TAGS = {
+    "translit": "COURSETRANSLIT",
+    "scripter": "SCRIPTER",
+    "description": "DESCRIPTION",
+    "banner": "BANNER",
+    "background": "BACKGROUND",
+    "lives": "LIVES",
+    "repeat": "REPEAT",
+    "meter": "METER",
+    "gain": "GAINSECONDS",
+}
+_DETAILS_DEFAULTS = CourseDetails()
+
+
+def _float32(value: float) -> float:
+    """Round a float through float32, as the game stores gain."""
+    try:
+        return struct.unpack("f", struct.pack("f", value))[0]
+    except (OverflowError, struct.error):
+        return float("inf") if value > 0 else float("-inf")
+
+
+def format_course_gain(gain: float) -> str:
+    """The shortest decimal that round-trips this float32 gain.
+
+    Integral values write without a decimal point (60, not 60.0)
+    and 0.1 writes as 0.1, never its float64 expansion, so a
+    save/reopen cycle reads back the same value (Proposal 0037).
+    """
+    value = _float32(float(gain))
+    if value == 0:
+        return "0"
+    if float(value).is_integer() and abs(value) < 1e16:
+        return str(int(value))
+    for precision in range(1, 18):
+        text = format(value, f".{precision}g")
+        if _float32(float(text)) == value:
+            return text
+    return format(value, ".17g")
+
+
+def _details_line(field: str, details: CourseDetails) -> str | None:
+    """One canonical header line for a non-default field, or None."""
+    value = getattr(details, field)
+    if value == getattr(_DETAILS_DEFAULTS, field):
+        return None
+    tag = _DETAILS_TAGS[field]
+    if field == "repeat":
+        return "#REPEAT:yes;"
+    if field == "meter":
+        return f"#METER:Regular:{value};"
+    if field == "gain":
+        return f"#GAINSECONDS:{format_course_gain(value)};"
+    if field == "lives":
+        return f"#LIVES:{value};"
+    return f"#{tag}:{str(value).strip()};"
+
+
+def format_new_course(title: str, song_lines: list[str],
+                      newline: str = "\n",
+                      details: CourseDetails | None = None) -> str:
+    """Build a complete new CRS document body (including a trailing newline).
+
+    Non-default details emit one header line each in canonical
+    order after #COURSE and before the songs (Proposal 0037);
+    default details emit nothing, byte-identical to before.
+    """
+    lines = [f"#COURSE:{title};"]
+    if details is not None:
+        for field in _DETAILS_FIELDS:
+            line = _details_line(field, details)
+            if line is not None:
+                lines.append(line)
+    lines.extend(song_lines)
     return newline.join(lines) + newline
 
 
+_ASCII_WHITESPACE = " \t\n\v\f\r"
+_INT_PREFIX = re.compile(r"[ \t\n\v\f\r]*([+-]?[0-9]+)")
+_FLOAT_PREFIX = re.compile(
+    r"[ \t\n\v\f\r]*([+-]?(?:"
+    r"inf(?:inity)?|nan(?:\([0-9A-Za-z_]*\))?|"
+    r"0[xX](?:[0-9A-Fa-f]+(?:\.[0-9A-Fa-f]*)?|\.[0-9A-Fa-f]+)"
+    r"(?:[pP][+-]?[0-9]+)?|"
+    r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?))",
+    re.IGNORECASE)
+
+
+def engine_string_to_int(value: str) -> int:
+    """The game's StringToInt: std::stoi prefix parsing (Proposal 0037).
+
+    Optional ASCII whitespace and sign, leading ASCII digits,
+    trailing junk ignored; no digits or overflow reads 0, as the
+    engine's default on a stoi throw. ASCII-only classes: the game
+    works on bytes, so a no-break space or an Arabic-Indic digit
+    is "no digits" here too.
+    """
+    match = _INT_PREFIX.match(str(value))
+    if not match:
+        return 0
+    number = int(match.group(1))
+    if number > 2147483647 or number < -2147483648:
+        return 0
+    return number
+
+
+def engine_string_to_float(value: str) -> float:
+    """The game's StringToFloat: strtof prefix parsing (Proposal 0037).
+
+    Prefix parse including hex-float and exponent forms, no
+    conversion reads 0, non-finite results (nan/inf spellings and
+    overflow) read 0, and the result is rounded through float32
+    as the game stores it. One known divergence: a long decimal
+    can double-round (Python double, then float32) one float32
+    step from strtof's single rounding — irrelevant at
+    course-gain magnitudes, recorded so nobody re-derives it.
+    """
+    match = _FLOAT_PREFIX.match(str(value))
+    if not match:
+        return 0.0
+    text = match.group(1)
+    try:
+        if text.lstrip("+-").lower().startswith("0x"):
+            sign = -1.0 if text.startswith("-") else 1.0
+            number = sign * float.fromhex(text.lstrip("+-"))
+        else:
+            number = float(text)
+    except (ValueError, OverflowError):
+        return 0.0
+    number = _float32(number)
+    if number != number or number in (float("inf"), float("-inf")):
+        return 0.0
+    return number
+
+
+def relative_course_path(path: str, folder: str) -> str | None:
+    """An image path relative to the course folder, forward slashes.
+
+    None when it cannot be relativized (a different Windows drive
+    makes os.path.relpath raise): the format cannot represent an
+    absolute path, so the caller refuses and keeps the field
+    (Proposal 0037).
+    """
+    try:
+        relative = os.path.relpath(path, folder)
+    except ValueError:
+        return None
+    return relative.replace(os.sep, "/")
+
+
 def _contains_unsafe_course_text(value: str) -> bool:
-    return "//" in value or any(char in value for char in COURSE_UNSAFE_CHARS)
+    # A trailing backslash escapes the terminating ';' in the
+    # game's reader and swallows it into the value (Proposal 0037).
+    return ("//" in value
+            or any(char in value for char in COURSE_UNSAFE_CHARS)
+            or value.strip().endswith("\\"))
 
 
 def validate_course_title(title: str) -> str | None:
@@ -62,7 +239,8 @@ def validate_course_title(title: str) -> str | None:
         return "Enter a title for this course."
     if _contains_unsafe_course_text(cleaned):
         return ("Course titles cannot contain semicolons, colons, "
-                "newlines, or '//' comment markers.")
+                "newlines, '//' comment markers, or end with a "
+                "backslash.")
     return None
 
 
@@ -494,7 +672,7 @@ class AnchoredSegment:
     """
 
     slot: int | None
-    order: int
+    order: float
     text: str
 
 
@@ -530,21 +708,49 @@ class CourseEntry:
 
 
 @dataclasses.dataclass(frozen=True)
+class DetailsOccurrence:
+    """One editable course-level directive occurrence (Proposal 0037).
+
+    span is the value field's trimmed span within its anchored
+    segment's text, directive_span the whole directive's span
+    there (meter clear deletes it), value the interpreted value
+    as the game reads it. colon_less marks a '#LIVES;' shape whose
+    rewrite must insert the missing colon. delete_range is the
+    whole-text range meter clear removes: the directive alone, or
+    its whole line when alone on it (computed at parse time from
+    the whole text, never judged inside the segment).
+    """
+
+    field: str
+    segment_order: float
+    span: tuple
+    directive_span: tuple
+    value: object
+    colon_less: bool = False
+    delete_range: tuple | None = None
+
+
+@dataclasses.dataclass(frozen=True)
 class CourseDocument:
     """The document shell: anchored segments and title location only.
 
     Deliberately no entries field — parse_course_document returns the
     nodes separately, the builder seeds queue rows from them, and
     serialization reads nodes back out of the current rows, so the
-    queue is the single source of truth for entries.
+    queue is the single source of truth for entries. details and
+    occurrences are the parsed header values and their spans
+    (Proposal 0037).
     """
 
     anchored: tuple
     bom: bool
     newline: str
     title: str
-    title_segment_order: int | None
+    title_segment_order: float | None
     title_span: tuple | None
+    title_colon_less: bool = False
+    details: CourseDetails = _DETAILS_DEFAULTS
+    occurrences: tuple = ()
 
 
 class _Directive(NamedTuple):
@@ -732,6 +938,119 @@ def _following_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
+_TAG_FIELDS = {
+    "COURSETRANSLIT": "translit",
+    "SCRIPTER": "scripter",
+    "DESCRIPTION": "description",
+    "BANNER": "banner",
+    "BACKGROUND": "background",
+    "LIVES": "lives",
+    "REPEAT": "repeat",
+}
+
+
+def _details_occurrences(text, directives, anchored, first_entry_start):
+    """Occurrence records plus effective details (Proposal 0037).
+
+    Every occurrence the dialog can edit: the eight course-level
+    tags besides #COURSE, only Regular/bare #METER under the
+    game's strict recognition, and only the anchored
+    pre-first-entry #GAINSECONDS. Effective values are the last
+    occurrence's, except repeat (any yes) and meter (last
+    Regular/bare).
+    """
+    def segment_for(directive):
+        for segment in anchored:
+            start = segment.order
+            if start <= directive.start < start + len(segment.text):
+                return segment
+        return None
+
+    # First pass: which directives are recorded meter occurrences,
+    # so alone-on-line can be judged against all of them at once.
+    meter_directives = []
+    for directive in directives:
+        if directive.name != "METER":
+            continue
+        if text[directive.value_start - 1] != ":":
+            continue  # colon-less #METER; is ignored by the game
+        fields = _directive_fields(text, directive)
+        if len(fields) not in (1, 2):
+            continue
+        if len(fields) == 2:
+            name = _strip_course_comments(
+                text[fields[0][0]:fields[0][1]])
+            if name.casefold() != "regular":
+                continue
+        meter_directives.append(directive)
+
+    def meter_delete_range(directive):
+        line_start = text.rfind("\n", 0, directive.start) + 1
+        break_at = text.find("\n", directive.end)
+        line_end = len(text) if break_at < 0 else break_at + 1
+        remaining = list(text[line_start:line_end])
+        for other in meter_directives:
+            for index in range(max(other.start, line_start),
+                               min(other.end, line_end)):
+                remaining[index - line_start] = " "
+        if "".join(remaining).strip(" \t\r\n"):
+            return (directive.start, directive.end)
+        return (line_start, line_end)
+
+    occurrences = []
+    for directive in directives:
+        colon_less = text[directive.value_start - 1] != ":"
+        fields = _directive_fields(text, directive)
+        if directive.name in _TAG_FIELDS:
+            field = _TAG_FIELDS[directive.name]
+            span = _field_span(text, fields[0])
+            raw_value = _field_value(text, fields[0])
+            if field == "lives":
+                value = max(engine_string_to_int(raw_value), 0)
+            elif field == "repeat":
+                value = "yes" in raw_value.casefold()
+            else:
+                value = raw_value
+        elif directive.name == "METER":
+            if directive not in meter_directives:
+                continue
+            field = "meter"
+            span = _field_span(text, fields[-1])
+            value = max(engine_string_to_int(
+                _field_value(text, fields[-1])), 0)
+        elif directive.name == "GAINSECONDS" \
+                and directive.start < first_entry_start:
+            field = "gain"
+            span = _field_span(text, fields[0])
+            value = max(engine_string_to_float(
+                _field_value(text, fields[0])), 0.0)
+        else:
+            continue
+        segment = segment_for(directive)
+        if segment is None:
+            continue
+        base = segment.order
+        occurrences.append(DetailsOccurrence(
+            field=field,
+            segment_order=segment.order,
+            span=(span[0] - base, span[1] - base),
+            directive_span=(directive.start - base,
+                            directive.end - base),
+            value=value,
+            colon_less=colon_less and field != "meter",
+            delete_range=(meter_delete_range(directive)
+                          if field == "meter" else None),
+        ))
+    values = {}
+    for occurrence in occurrences:
+        if occurrence.field == "repeat":
+            values["repeat"] = bool(
+                values.get("repeat") or occurrence.value)
+        else:
+            values[occurrence.field] = occurrence.value
+    return tuple(occurrences), CourseDetails(**values)
+
+
 def parse_course_document(data: bytes) -> tuple[CourseDocument, list]:
     """Parse course bytes into a document shell plus entry nodes.
 
@@ -895,10 +1214,14 @@ def parse_course_document(data: bytes) -> tuple[CourseDocument, list]:
             )
         entries.append(node)
 
+    occurrences, details = _details_occurrences(
+        text, directives, anchored, first_entry_start)
     document = CourseDocument(
         anchored=tuple(anchored), bom=bom, newline=newline,
         title=title, title_segment_order=title_segment_order,
-        title_span=title_relative_span)
+        title_span=title_relative_span,
+        title_colon_less=text[title_directive.value_start - 1] != ":",
+        details=details, occurrences=occurrences)
     return document, entries
 
 
@@ -907,14 +1230,134 @@ class _Piece(NamedTuple):
     text: str
     node: object = None
     join_before: bool = False
+    source_start: float | None = None
+
+
+def _details_rewrites(document, title_value, details):
+    """Span rewrites, deletions, and insertions for a details edit.
+
+    Returns (rewrites, deletions, insertions): rewrites maps a
+    segment order to (start, end, replacement) spans in that
+    segment's text; deletions are whole-text ranges (meter clear);
+    insertions are (order key, text) slot-0 segments. Unchanged
+    fields rewrite nothing whatever their spelling (Proposal 0037).
+    """
+    rewrites: dict = {}
+    deletions: list = []
+    insertions: list = []
+
+    def rewrite(occurrence, replacement):
+        if occurrence.colon_less:
+            replacement = ":" + replacement
+        rewrites.setdefault(occurrence.segment_order, []).append(
+            (occurrence.span[0], occurrence.span[1], replacement))
+
+    if (document.title_segment_order is not None
+            and document.title_span is not None
+            and title_value != document.title):
+        replacement = title_value
+        if document.title_colon_less:
+            replacement = ":" + replacement
+        rewrites.setdefault(document.title_segment_order, []).append(
+            (document.title_span[0], document.title_span[1],
+             replacement))
+    if details is None:
+        return rewrites, deletions, insertions
+    parsed = document.details
+    by_field: dict = {}
+    for occurrence in document.occurrences:
+        by_field.setdefault(occurrence.field, []).append(occurrence)
+    for index, field in enumerate(_DETAILS_FIELDS):
+        new_value = getattr(details, field)
+        if field == "gain":
+            new_value = _float32(float(new_value))
+        if new_value == getattr(parsed, field):
+            continue
+        occurrences = by_field.get(field, [])
+        default = getattr(_DETAILS_DEFAULTS, field)
+        if field == "repeat":
+            if new_value:
+                if occurrences:
+                    rewrite(occurrences[-1], "yes")
+                else:
+                    insertions.append(
+                        (0.5 + index / 100,
+                         "#REPEAT:yes;" + document.newline))
+            else:
+                for occurrence in occurrences:
+                    if occurrence.value:
+                        rewrite(occurrence, "no")
+            continue
+        if field == "meter" and new_value is None:
+            deletions.extend(
+                occurrence.delete_range for occurrence in occurrences)
+            continue
+        if new_value == default:
+            # Cleared: every occurrence, so a shadowed earlier
+            # duplicate cannot resurrect. Lives/gain write explicit
+            # 0 (empty lives logs a stoi warning in the game).
+            replacement = "0" if field in ("lives", "gain") else ""
+            for occurrence in occurrences:
+                rewrite(occurrence, replacement)
+            continue
+        if occurrences:
+            if field == "gain":
+                replacement = format_course_gain(new_value)
+            elif field in ("lives", "meter"):
+                replacement = str(new_value)
+            else:
+                replacement = str(new_value).strip()
+            rewrite(occurrences[-1], replacement)
+        else:
+            line = _details_line(field, details)
+            insertions.append(
+                (0.5 + index / 100, line + document.newline))
+    return rewrites, deletions, insertions
+
+
+def _apply_rewrites(text, spans):
+    """Apply (start, end, replacement) spans, descending, no overlap."""
+    applied = []
+    for start, end, replacement in sorted(
+            spans, key=lambda span: span[0], reverse=True):
+        if any(start < done_end and end > done_start
+               for done_start, done_end in applied):
+            continue
+        text = text[:start] + replacement + text[end:]
+        applied.append((start, end))
+    return text
+
+
+def _piece_text(text, source_start, segment_order, rewrites, deletions):
+    spans = list(rewrites.get(segment_order, ()))
+    if source_start is not None:
+        for delete_start, delete_end in deletions:
+            start = max(delete_start, source_start)
+            end = min(delete_end, source_start + len(text))
+            if start < end:
+                spans.append((start - source_start,
+                              end - source_start, ""))
+    if spans:
+        text = _apply_rewrites(text, spans)
+    return text
 
 
 def _ordered_pieces(document: CourseDocument, rows: list,
-                    title: str | None) -> list[_Piece]:
+                    title: str | None,
+                    details: CourseDetails | None = None) -> list[_Piece]:
     """The emission order: anchored segments and prefix chunks merged
-    by order key at each slot, then the slot's entry; trailer last."""
-    pieces = []
+    by order key at each slot, then the slot's entry; trailer last.
+
+    Title and details span rewrites apply inside their segments
+    (descending, so same-segment fields cannot shift each other);
+    inserted details segments join slot 0 at fractional order keys
+    with a joining newline whenever the previous text does not end
+    in a line break (Proposal 0037).
+    """
     title_value = document.title if title is None else title.strip()
+    rewrites, deletions, insertions = _details_rewrites(
+        document, title_value, details)
+    pieces = []
     for slot in range(len(rows) + 1):
         items = []
         for segment in document.anchored:
@@ -922,17 +1365,22 @@ def _ordered_pieces(document: CourseDocument, rows: list,
                 continue
             if segment.slot == slot or (
                     slot == len(rows) and segment.slot > slot):
-                text = segment.text
-                if (segment.order == document.title_segment_order
-                        and document.title_span is not None
-                        and title_value != document.title):
-                    start, end = document.title_span
-                    text = text[:start] + title_value + text[end:]
-                items.append((segment.order, _Piece("text", text)))
+                text = _piece_text(
+                    segment.text, segment.order, segment.order,
+                    rewrites, deletions)
+                items.append((segment.order, _Piece(
+                    "text", text, source_start=segment.order)))
+        if slot == 0:
+            for order, text in insertions:
+                items.append((order, _Piece(
+                    "text", text, join_before=True)))
         node = _row_node(rows[slot]) if slot < len(rows) else None
         if node is not None:
             for order, chunk in node.prefix:
-                items.append((order, _Piece("text", chunk)))
+                text = _piece_text(
+                    chunk, order, None, rewrites, deletions)
+                items.append((order, _Piece(
+                    "text", text, source_start=order)))
         items.sort(key=lambda item: item[0])
         slot_pieces = [piece for _order, piece in items]
         if node is not None and node.generated and slot_pieces:
@@ -955,13 +1403,11 @@ def _ordered_pieces(document: CourseDocument, rows: list,
                     "entry", line + document.newline, None, True))
     for segment in document.anchored:
         if segment.slot is None:
-            text = segment.text
-            if (segment.order == document.title_segment_order
-                    and document.title_span is not None
-                    and title_value != document.title):
-                start, end = document.title_span
-                text = text[:start] + title_value + text[end:]
-            pieces.append(_Piece("text", text))
+            text = _piece_text(
+                segment.text, segment.order, segment.order,
+                rewrites, deletions)
+            pieces.append(_Piece(
+                "text", text, source_start=segment.order))
     return pieces
 
 
@@ -1014,7 +1460,8 @@ def _repair_unterminated(raw: str) -> str:
 
 
 def serialize_course_document(document: CourseDocument, rows: list,
-                              title: str | None) -> bytes:
+                              title: str | None,
+                              details: CourseDetails | None = None) -> bytes:
     """Serialize the shell with the current queue rows and title.
 
     Anchored segments emit at their slots, entry nodes emit
@@ -1029,7 +1476,7 @@ def serialize_course_document(document: CourseDocument, rows: list,
     repaired in. An unchanged document triggers none of these and
     round-trips byte-identical, BOM included.
     """
-    pieces = _ordered_pieces(document, rows, title)
+    pieces = _ordered_pieces(document, rows, title, details)
     out = ""
     for index, piece in enumerate(pieces):
         if not piece.text:
@@ -1188,7 +1635,8 @@ def _row_identity(row: dict) -> tuple:
     return ("row", id(row))
 
 
-def effect_snapshot(document: CourseDocument, rows: list) -> tuple:
+def effect_snapshot(document: CourseDocument, rows: list,
+                    details: CourseDetails | None = None) -> tuple:
     """Snapshot effective state keyed by entry identity (Proposal 0036).
 
     Returns (per_entry, course_type): per_entry maps each row's
@@ -1203,7 +1651,7 @@ def effect_snapshot(document: CourseDocument, rows: list) -> tuple:
     per_entry = {}
     # Walk slots in emission order, pairing each entry piece with its
     # row: pieces and rows advance together.
-    pieces = _ordered_pieces(document, rows, document.title)
+    pieces = _ordered_pieces(document, rows, document.title, details)
     row_index = 0
     for piece in pieces:
         if piece.kind == "text":
@@ -1211,10 +1659,7 @@ def effect_snapshot(document: CourseDocument, rows: list) -> tuple:
                 fields = _directive_fields(piece.text, directive)
                 value = _field_value(piece.text, fields[0])
                 if directive.name == "GAINSECONDS":
-                    try:
-                        gain = float(value)
-                    except ValueError:
-                        gain = 0.0
+                    gain = engine_string_to_float(value)
                 elif directive.name == "MODS":
                     # The whole directive, every TIME/LEN/END/MODS
                     # field: recording only the first field made
@@ -1227,10 +1672,7 @@ def effect_snapshot(document: CourseDocument, rows: list) -> tuple:
                     if "yes" in value.casefold():
                         repeat = True
                 elif directive.name == "LIVES":
-                    try:
-                        lives = max(int(float(value)), 0)
-                    except ValueError:
-                        lives = 0
+                    lives = max(engine_string_to_int(value), 0)
             continue
         row = rows[row_index]
         row_index += 1
@@ -1253,8 +1695,34 @@ def effect_snapshot(document: CourseDocument, rows: list) -> tuple:
     return per_entry, course_type
 
 
+def adjust_effect_baseline(baseline: tuple, old_snapshot: tuple,
+                           new_snapshot: tuple) -> tuple:
+    """Delta-only effect re-baseline on applying details (0037).
+
+    Each baseline entry's gain shifts by that entry's gain delta
+    between the snapshots taken under the old and new details, and
+    the baseline course type moves only when the old current type
+    still equalled it — so a deliberate lives/gain change warns
+    about nothing, and a description-only apply cannot forgive a
+    warning earlier queue edits earned. Timed mods are untouched.
+    """
+    baseline_entries, baseline_type = baseline
+    old_entries, old_type = old_snapshot
+    new_entries, new_type = new_snapshot
+    adjusted = {}
+    for identity, (gain, mods) in baseline_entries.items():
+        if identity in old_entries and identity in new_entries:
+            gain = gain + (new_entries[identity][0]
+                           - old_entries[identity][0])
+        adjusted[identity] = (gain, mods)
+    if old_type == baseline_type:
+        baseline_type = new_type
+    return adjusted, baseline_type
+
+
 def effect_warning(document: CourseDocument, rows: list,
-                   baseline: tuple) -> QueueIssue | None:
+                   baseline: tuple,
+                   details: CourseDetails | None = None) -> QueueIssue | None:
     """The confirm issue naming changed effect, or None (Proposal 0036).
 
     Compares each surviving entry's effective gain and timed mods
@@ -1263,7 +1731,8 @@ def effect_warning(document: CourseDocument, rows: list,
     through the course type and their effect on survivors.
     """
     baseline_entries, baseline_type = baseline
-    current_entries, current_type = effect_snapshot(document, rows)
+    current_entries, current_type = effect_snapshot(
+        document, rows, details)
     gain_changed = 0
     mods_changed = 0
     for identity, (gain, mods) in current_entries.items():
@@ -1343,15 +1812,21 @@ __all__ = [
     "COURSE_LEVEL_TAGS",
     "COURSE_UNSAFE_CHARS",
     "AnchoredSegment",
+    "CourseDetails",
     "CourseDocument",
     "CourseEntry",
+    "DetailsOccurrence",
     "QueueIssue",
+    "adjust_effect_baseline",
     "course_append_bytes",
     "course_song_line",
     "course_song_lines",
     "course_trailing_risk",
     "difficulty_key",
     "effect_snapshot",
+    "engine_string_to_float",
+    "engine_string_to_int",
+    "format_course_gain",
     "effect_warning",
     "expand_playlist",
     "find_ambiguous_course_entries",
@@ -1359,6 +1834,7 @@ __all__ = [
     "mixed_chart_types",
     "parse_course_document",
     "parse_course_text",
+    "relative_course_path",
     "resolve_course_entries",
     "serialize_course_document",
     "validate_course_fields",

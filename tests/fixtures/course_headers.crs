@@ -1,0 +1,11 @@
+#COURSE:Headers;
+#COURSETRANSLIT:Headers Translit;
+#SCRIPTER:Someone;
+#DESCRIPTION:A course;
+#BANNER:banner.png;
+#BACKGROUND:bg.png;
+#LIVES:4;
+#METER:Regular:12;
+#GAINSECONDS:60;
+#SONG:Pack/Alpha:Hard:;
+#SONG:Pack/Beta:Hard:;
