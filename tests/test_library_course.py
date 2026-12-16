@@ -1412,6 +1412,17 @@ class CourseDetailsTests(unittest.TestCase):
         self.assertEqual(
             self.serialize(indented, data.CourseDetails()),
             "#COURSE:T;\r\n#SONG:P/A:Hard:;\r\n")
+        # The CRLF consume must not eat a following blank line
+        # when the meter line ends in a plain LF or CR
+        # (PR #394 Revision 2 panel).
+        for ending in ("\n", "\r"):
+            blank_after = (
+                "#COURSE:T;" + ending + "#METER:Regular:12;"
+                + ending + ending + "#SONG:P/A:Hard:;" + ending)
+            self.assertEqual(
+                self.serialize(blank_after, data.CourseDetails()),
+                "#COURSE:T;" + ending + ending
+                + "#SONG:P/A:Hard:;" + ending)
 
     def test_numeric_leading_nbsp_reads_as_game(self):
         # Unicode strip must not skip a no-break space the
