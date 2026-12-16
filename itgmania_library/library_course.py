@@ -1007,7 +1007,15 @@ def _details_occurrences(text, directives, anchored, first_entry_start):
         breaks = [at for at in (text.find("\n", directive.end),
                                 text.find("\r", directive.end))
                   if at >= 0]
-        line_end = min(breaks) + 1 if breaks else len(text)
+        if breaks:
+            line_end = min(breaks) + 1
+            # CRLF is one break: consume the LF completing the pair
+            # (PR #394 Revision 1 panel).
+            if text[line_end - 1] == "\r" and line_end < len(text) \
+                    and text[line_end] == "\n":
+                line_end += 1
+        else:
+            line_end = len(text)
         remaining = list(text[line_start:line_end])
         for other in meter_directives:
             for index in range(max(other.start, line_start),

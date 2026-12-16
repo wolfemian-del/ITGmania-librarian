@@ -1393,6 +1393,26 @@ class CourseDetailsTests(unittest.TestCase):
             "#COURSE:T;\r#SONG:P/A:Hard:; \r"
             "#SONG:P/B:Hard:;\r")
 
+    def test_meter_clear_crlf_line_boundaries(self):
+        # CRLF is one break: clearing an alone meter line must not
+        # leave a lone LF behind (PR #394 Revision 1 panel).
+        alone = ("#COURSE:T;\r\n#METER:Regular:12;\r\n"
+                 "#SONG:P/A:Hard:;\r\n")
+        self.assertEqual(
+            self.serialize(alone, data.CourseDetails()),
+            "#COURSE:T;\r\n#SONG:P/A:Hard:;\r\n")
+        shared = ("#COURSE:T;\r\n#SONG:P/A:Hard:; "
+                  "#METER:Regular:12;\r\n#SONG:P/B:Hard:;\r\n")
+        self.assertEqual(
+            self.serialize(shared, data.CourseDetails()),
+            "#COURSE:T;\r\n#SONG:P/A:Hard:; \r\n"
+            "#SONG:P/B:Hard:;\r\n")
+        indented = ("#COURSE:T;\r\n  #METER:Regular:12;  \r\n"
+                    "#SONG:P/A:Hard:;\r\n")
+        self.assertEqual(
+            self.serialize(indented, data.CourseDetails()),
+            "#COURSE:T;\r\n#SONG:P/A:Hard:;\r\n")
+
     def test_numeric_leading_nbsp_reads_as_game(self):
         # Unicode strip must not skip a no-break space the
         # game's byte parser stops at (PR #394 panel).
@@ -1416,6 +1436,7 @@ class CourseDetailsTests(unittest.TestCase):
             ("#GAINSECONDS:0x10;", "Survival"),
             ("#GAINSECONDS:inf;", "Nonstop"),
             ("#GAINSECONDS:nan;", "Nonstop"),
+            ("#GAINSECONDS:\xa030;", "Nonstop"),
         ]
         for directive, expected in cases:
             with self.subTest(directive=directive):
