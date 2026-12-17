@@ -36,14 +36,39 @@ def difficulty_key(name) -> str:
     return str(name or "").strip().casefold()
 
 
-def course_song_line(course_path: str, difficulty: str) -> str:
-    """Format one #SONG entry for a CRS file."""
-    return f"#SONG:{course_path}:{difficulty}:;"
+def course_song_line(course_path: str, difficulty: str,
+                     settings=None) -> str:
+    """Format one #SONG entry for a CRS file.
+
+    With non-default third-field settings (Proposal 0038) the
+    canonical third field is written — secret keyword,
+    nodifficult, award, then mods; default settings generate
+    today's bytes exactly.
+    """
+    third = _third_field_text(settings) if settings else ""
+    return f"#SONG:{course_path}:{difficulty}:{third};"
 
 
 def course_song_lines(rows: list[dict]) -> list[str]:
-    """Format #SONG lines from chart rows that already carry Course path and Difficulty."""
-    return [course_song_line(row["Course path"], row["Difficulty"]) for row in rows]
+    """Format generated lines from chart rows (Proposal 0038).
+
+    Per row: an optional #GAINSECONDS line, an optional canonical
+    #MODS line when the row carries timed attacks, and the #SONG
+    line. Rows read settings through row_entry_settings, so a
+    row with no _entry_settings key generates today's single
+    line byte-identical.
+    """
+    lines = []
+    for row in rows:
+        settings = row_entry_settings(row)
+        if settings.gain is not None:
+            lines.append(
+                f"#GAINSECONDS:{format_course_gain(settings.gain)};")
+        if settings.attacks:
+            lines.append(_canonical_mods_line(settings.attacks))
+        lines.append(course_song_line(
+            row["Course path"], row["Difficulty"], settings))
+    return lines
 
 
 @dataclasses.dataclass(frozen=True)
@@ -117,6 +142,275 @@ def format_course_gain(gain: float) -> str:
         if _float32(float(text)) == value:
             return text
     return format(value, ".17g")
+
+
+# --- Per-entry settings (Proposal 0038) ------------------------------
+# One frozen value rides on the queue row; parse records ride on
+# the opened node. Stage 1 edits the third field and mid-course
+# gain; attacks are parsed, counted, and carried through, with
+# their editor in stage 2.
+
+_ENTRY_TRIM = " \t\r\n"
+
+
+def _ascii_fold(text: str) -> str:
+    """Fold A-Z only, as the game's byte-oriented compares do."""
+    return "".join(
+        chr(ord(char) + 32) if "A" <= char <= "Z" else char
+        for char in text)
+
+
+@dataclasses.dataclass(frozen=True)
+class TimedAttack:
+    """One timed #MODS attack (Proposal 0038).
+
+    start/length are float32-normalized as the game stores them;
+    a no-TIME attack's -10000 sentinel displays as start 0 while
+    an END=-without-TIME length keeps its true value. mods is
+    the canonical token join.
+    """
+
+    start: float = 0.0
+    length: float = 0.0
+    mods: str = ""
+
+
+@dataclasses.dataclass(frozen=True)
+class EntrySettings:
+    """The editable per-entry settings (Proposal 0038).
+
+    secret is None (the entry's default), "show", or "hide";
+    award None means the theme decides, 0 is a real value;
+    gain None inherits the sticky time bonus, 0.0 writes a
+    bonus of zero from here. attacks holds only the attacks
+    the user controls; preserved attacks stay on the node.
+    """
+
+    secret: str | None = None
+    no_difficult: bool = False
+    award: int | None = None
+    mods: str = ""
+    gain: float | None = None
+    attacks: tuple = ()
+
+
+_DEFAULT_SETTINGS = EntrySettings()
+
+
+def row_entry_settings(row: dict) -> EntrySettings:
+    """A row's settings; an absent key means all-default.
+
+    Fresh rows are library dicts shared with the main table, so
+    no add path writes the key into one — only applying the
+    Entry settings modal writes it, onto a copy (Proposal 0038).
+    """
+    settings = row.get("_entry_settings")
+    return settings if isinstance(settings, EntrySettings) \
+        else _DEFAULT_SETTINGS
+
+
+def entry_secret_default(path: str) -> str:
+    """Whether an entry is "shown" or "hidden" by default.
+
+    The engine's check order: an exact-case BEST/WORST/
+    GRADEBEST/GRADEWORST prefix is a shown random pick; any
+    other path ending in * is secret; everything else shown.
+    """
+    selector = str(path or "").strip()
+    if selector.startswith(
+            ("BEST", "WORST", "GRADEBEST", "GRADEWORST")):
+        return "shown"
+    if selector.endswith("*"):
+        return "hidden"
+    return "shown"
+
+
+_KEYWORD_CONTROLS = {
+    "showcourse": "the contents-list Show choice",
+    "noshowcourse": "the contents-list Hide choice",
+    "nodifficult": "the locked-difficulty checkbox",
+}
+
+
+def normalize_entry_mods(text: str, timed: bool = False):
+    """Canonical mods join, or an error naming the problem.
+
+    Returns (canonical, None) or (None, message). Format
+    validation only (Proposal 0038): characters that would
+    break the format or be silently reinterpreted are refused,
+    and keyword tokens are refused naming the control that
+    owns them. Tokens split on commas, trim exactly space,
+    tab, CR, and LF, and keep their case — a vertical-tab or
+    no-break-space prefix is not trimmed into a keyword, as
+    in the game. Bare "award" stays a legal mod.
+    """
+    text = str(text or "")
+    for char, name in ((";", "semicolons"), (":", "colons"),
+                       ("#", "'#'"), ("\r", "newlines"),
+                       ("\n", "newlines"),
+                       ("\\", "backslashes")):
+        if char in text:
+            return None, f"Mods cannot contain {name}."
+    if "//" in text:
+        return None, "Mods cannot contain '//' comment markers."
+    if timed and "=" in text:
+        return None, (
+            "Timed mods cannot contain '='; the game would "
+            "truncate the mod string there.")
+    tokens = []
+    for raw in text.split(","):
+        token = raw.strip(_ENTRY_TRIM)
+        if not token:
+            continue
+        folded = _ascii_fold(token)
+        if folded in _KEYWORD_CONTROLS:
+            return None, (
+                f"'{token}' is set with "
+                f"{_KEYWORD_CONTROLS[folded]}, not typed as a mod.")
+        if len(folded) > 5 and folded.startswith("award"):
+            return None, (
+                f"'{token}' is set with the Award lives field, "
+                "not typed as a mod.")
+        tokens.append(token)
+    return ", ".join(tokens), None
+
+
+def _third_field_text(settings) -> str:
+    """The canonical third field for generated rows."""
+    parts = []
+    if settings.secret == "show":
+        parts.append("showcourse")
+    elif settings.secret == "hide":
+        parts.append("noshowcourse")
+    if settings.no_difficult:
+        parts.append("nodifficult")
+    if settings.award is not None:
+        parts.append(f"award{settings.award}")
+    if settings.mods:
+        parts.append(settings.mods)
+    return ", ".join(parts)
+
+
+def _canonical_mods_line(attacks) -> str:
+    """One canonical #MODS directive for generated rows."""
+    groups = []
+    for attack in attacks:
+        groups.append(
+            f"TIME={format_course_gain(attack.start)}"
+            f":LEN={format_course_gain(attack.length)}"
+            f":MODS={attack.mods}")
+    return "#MODS:" + ":".join(groups) + ";"
+
+
+def entry_settings_summary(row: dict) -> str:
+    """The Settings column text for one queue row.
+
+    Only non-default, explicit settings show; a criteria row
+    summarizes its preserved prefix instead, suffixed once
+    with "preserved", and is blank only when its prefix
+    carries no gain or #MODS at all (Proposal 0038).
+    """
+    node = row.get("_course_entry")
+    if node is not None and getattr(node, "kind", "") == "songselect":
+        record = getattr(node, "criteria_prefix", None)
+        if record is None:
+            return ""
+        parts = []
+        if record.gain is not None:
+            parts.append(
+                f"gain {format_course_gain(record.gain)}s "
+                "for later songs")
+        if record.attack_count:
+            parts.append(
+                f"{record.attack_count} timed "
+                f"attack{'s' if record.attack_count != 1 else ''}")
+        elif record.zero_attack_mods:
+            parts.append("preserved #MODS")
+        if not parts:
+            return ""
+        return " · ".join(parts) + " · preserved"
+    settings = row_entry_settings(row)
+    parts = []
+    if settings.secret == "hide":
+        parts.append("hidden")
+    elif settings.secret == "show":
+        parts.append("shown")
+    if settings.no_difficult:
+        parts.append("locked difficulty")
+    if settings.award is not None:
+        parts.append(f"award {settings.award}")
+    if settings.mods:
+        parts.append(settings.mods)
+    if settings.gain is not None:
+        parts.append(
+            f"gain {format_course_gain(settings.gain)}s from here")
+    attacks = len(settings.attacks) + len(
+        getattr(node, "preserved_attacks", ()) or ())
+    if attacks:
+        parts.append(
+            f"{attacks} timed attack{'s' if attacks != 1 else ''}")
+    return " · ".join(parts)
+
+
+def first_entry_gain_shadow(rows: list):
+    """Why Course details' time bonus is shadowed, or None.
+
+    A position-0 gain override, or a position-0 criteria row's
+    preserved prefix gain, emits after the anchored details
+    line and wins, so the details field disables with the
+    reason named (Proposal 0038). Derived from the current
+    queue at open; no state is stored.
+    """
+    if not rows:
+        return None
+    row = rows[0]
+    node = row.get("_course_entry")
+    if node is not None and getattr(node, "kind", "") == "songselect":
+        record = getattr(node, "criteria_prefix", None)
+        if record is not None and record.gain is not None:
+            return ("set in preserved text before the first "
+                    "criteria entry — move that entry down to "
+                    "edit the course time bonus")
+        return None
+    if row_entry_settings(row).gain is not None:
+        return ("set on the first entry — edit or clear it in "
+                "Entry settings")
+    return None
+
+
+def entry_gain_inherited(document, rows: list, details,
+                         index: int) -> float:
+    """The sticky time bonus a row inherits (Proposal 0038).
+
+    Walks the queue before index with effect_snapshot's rules:
+    a criteria prefix gain sets the sticky value for later
+    songs (its own GAINSECONDS= does not), an unresolved
+    entry's prefix gain still sets it, and an edited override
+    replaces or clears what its occurrences would have set.
+    """
+    if details is not None:
+        gain = float(details.gain)
+    elif document is not None:
+        gain = float(document.details.gain)
+    else:
+        gain = 0.0
+    for row in rows[:index]:
+        node = row.get("_course_entry")
+        if node is not None and node.kind == "songselect":
+            record = getattr(node, "criteria_prefix", None)
+            if record is not None and record.gain is not None:
+                gain = float(record.gain)
+            continue
+        settings = row_entry_settings(row)
+        if node is None:
+            if settings.gain is not None:
+                gain = float(settings.gain)
+        elif settings.gain != node.parsed_settings.gain:
+            if settings.gain is not None:
+                gain = float(settings.gain)
+        elif node.gain_occurrences:
+            gain = float(node.parsed_settings.gain)
+    return gain
 
 
 def _details_line(field: str, details: CourseDetails) -> str | None:
@@ -269,6 +563,22 @@ def validate_course_fields(rows: list[dict], title: str | None = None) -> str | 
         return "Song paths cannot contain semicolons, colons, newlines, or '//' comment markers."
     if any(_contains_unsafe_course_text(str(row.get("Difficulty", ""))) for row in rows):
         return "Difficulties cannot contain semicolons, colons, newlines, or '//' comment markers."
+    # Generated-text backstop (Proposal 0038): settings mods on
+    # concrete node-less rows only. Opened, random-pick,
+    # unresolved, and criteria rows are exempt — their text
+    # already sits in a file the game reads.
+    for row in rows:
+        if row.get("_course_entry") is not None:
+            continue
+        settings = row_entry_settings(row)
+        _canonical, error = normalize_entry_mods(settings.mods)
+        if error:
+            return error
+        for attack in settings.attacks:
+            _canonical, error = normalize_entry_mods(
+                attack.mods, timed=True)
+            if error:
+                return error
     return None
 
 
@@ -681,6 +991,66 @@ class AnchoredSegment:
 
 
 @dataclasses.dataclass(frozen=True)
+class ThirdFieldToken:
+    """One third-field token record (Proposal 0038).
+
+    span is the significant span within raw, raw_span the
+    whole token between commas; discontinuous marks a comment
+    inside the token splitting its significant text, whose
+    whole span surgery must spend when its family changes.
+    """
+
+    kind: str       # secret | no_difficult | award | mod | empty
+    span: tuple
+    raw_span: tuple
+    value: object = None
+    discontinuous: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
+class GainOccurrence:
+    """One prefix #GAINSECONDS occurrence (Proposal 0038).
+
+    span/directive_span are within the prefix chunk named by
+    chunk_order; delete_range is in whole-text coordinates,
+    applied only to the owning queue position's pieces.
+    """
+
+    chunk_order: float
+    span: tuple
+    directive_span: tuple
+    value: float
+    colon_less: bool = False
+    delete_range: tuple | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class AttackDirective:
+    """One prefix #MODS directive record (Proposal 0038)."""
+
+    chunk_order: float
+    directive_span: tuple
+    delete_range: tuple | None
+    clean: bool
+    attacks: tuple = ()
+    raw: str = ""
+
+
+@dataclasses.dataclass(frozen=True)
+class CriteriaPrefix:
+    """A criteria entry's display-only preserved prefix.
+
+    Feeds only the summary column, the disabled modal, and
+    first_entry_gain_shadow; never consulted by the
+    serializer, so it cannot turn into a rewrite.
+    """
+
+    gain: float | None = None
+    attack_count: int = 0
+    zero_attack_mods: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
 class CourseEntry:
     """One opened entry's node, carried in its queue row (Proposal 0036).
 
@@ -709,6 +1079,14 @@ class CourseEntry:
     unterminated: bool = False
     following_hash: str | None = None
     generated: bool = False
+    # Per-entry settings parse records (Proposal 0038).
+    parsed_settings: EntrySettings = _DEFAULT_SETTINGS
+    third_tokens: tuple = ()
+    gain_occurrences: tuple = ()
+    attack_directives: tuple = ()
+    preserved_attacks: tuple = ()
+    preserved_notes: tuple = ()
+    criteria_prefix: CriteriaPrefix | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -964,6 +1342,37 @@ _TAG_FIELDS = {
 }
 
 
+def _alone_line_delete_range(text, directive, siblings):
+    """Whole-line delete range when alone on its line.
+
+    CR and LF are both line breaks (CR-only files, PR #394
+    panel); CRLF is one break, so the LF completing the pair
+    is consumed too. Alone is judged after removing every
+    sibling directive on the line, so two directives sharing
+    an otherwise-empty line delete the line once between them.
+    """
+    line_start = max(text.rfind("\n", 0, directive.start),
+                     text.rfind("\r", 0, directive.start)) + 1
+    breaks = [at for at in (text.find("\n", directive.end),
+                            text.find("\r", directive.end))
+              if at >= 0]
+    if breaks:
+        line_end = min(breaks) + 1
+        if text[line_end - 1] == "\r" and line_end < len(text) \
+                and text[line_end] == "\n":
+            line_end += 1
+    else:
+        line_end = len(text)
+    remaining = list(text[line_start:line_end])
+    for other in siblings:
+        for index in range(max(other.start, line_start),
+                           min(other.end, line_end)):
+            remaining[index - line_start] = " "
+    if "".join(remaining).strip(" \t\r\n"):
+        return (directive.start, directive.end)
+    return (line_start, line_end)
+
+
 def _details_occurrences(text, directives, anchored, first_entry_start):
     """Occurrence records plus effective details (Proposal 0037).
 
@@ -1000,30 +1409,8 @@ def _details_occurrences(text, directives, anchored, first_entry_start):
         meter_directives.append(directive)
 
     def meter_delete_range(directive):
-        # CR and LF are both line breaks (CR-only files, PR #394
-        # panel): alone-on-line judged against either.
-        line_start = max(text.rfind("\n", 0, directive.start),
-                         text.rfind("\r", 0, directive.start)) + 1
-        breaks = [at for at in (text.find("\n", directive.end),
-                                text.find("\r", directive.end))
-                  if at >= 0]
-        if breaks:
-            line_end = min(breaks) + 1
-            # CRLF is one break: consume the LF completing the pair
-            # (PR #394 Revision 1 panel).
-            if text[line_end - 1] == "\r" and line_end < len(text) \
-                    and text[line_end] == "\n":
-                line_end += 1
-        else:
-            line_end = len(text)
-        remaining = list(text[line_start:line_end])
-        for other in meter_directives:
-            for index in range(max(other.start, line_start),
-                               min(other.end, line_end)):
-                remaining[index - line_start] = " "
-        if "".join(remaining).strip(" \t\r\n"):
-            return (directive.start, directive.end)
-        return (line_start, line_end)
+        return _alone_line_delete_range(
+            text, directive, meter_directives)
 
     occurrences = []
     for directive in directives:
@@ -1078,6 +1465,284 @@ def _details_occurrences(text, directives, anchored, first_entry_start):
         else:
             values[occurrence.field] = occurrence.value
     return tuple(occurrences), CourseDetails(**values)
+
+
+
+def _canonical_join(text: str) -> str:
+    """Comma tokens trimmed (exact set), empties dropped, joined."""
+    return ", ".join(
+        token for token in
+        (part.strip(_ENTRY_TRIM) for part in str(text).split(","))
+        if token)
+
+
+def _tokenize_third_field(text, span, base):
+    """Third-field token records (Proposal 0038).
+
+    Splits on commas outside comments only — the engine
+    removes comments before splitting, so a comma inside a
+    comment separates nothing. Interpretation trims exactly
+    space/tab/CR/LF and ASCII-folds A-Z only, with no
+    backslash unescaping: a vertical-tab-prefixed or escaped
+    keyword spelling records as a mod, as the game reads it.
+    Spans are relative to base (the directive start).
+    """
+    start, end = span
+    raw_spans = []
+    cursor = start
+    token_start = start
+    in_comment = False
+    while cursor < end:
+        char = text[cursor]
+        if in_comment:
+            if char == "\n":
+                in_comment = False
+            cursor += 1
+            continue
+        if char == "\\" and cursor + 1 < end:
+            cursor += 2
+            continue
+        if char == "/" and text[cursor + 1:cursor + 2] == "/":
+            in_comment = True
+            cursor += 2
+            continue
+        if char == ",":
+            raw_spans.append((token_start, cursor))
+            token_start = cursor + 1
+        cursor += 1
+    raw_spans.append((token_start, end))
+    tokens = []
+    for raw_start, raw_end in raw_spans:
+        significant = []
+        cursor = raw_start
+        in_comment = False
+        while cursor < raw_end:
+            char = text[cursor]
+            if in_comment:
+                if char == "\n":
+                    in_comment = False
+                cursor += 1
+                continue
+            if char == "\\" and cursor + 1 < raw_end:
+                significant.append((char, cursor))
+                significant.append((text[cursor + 1], cursor + 1))
+                cursor += 2
+                continue
+            if char == "/" and text[cursor + 1:cursor + 2] == "/":
+                in_comment = True
+                cursor += 2
+                continue
+            significant.append((char, cursor))
+            cursor += 1
+        while significant and significant[0][0] in _ENTRY_TRIM:
+            significant.pop(0)
+        while significant and significant[-1][0] in _ENTRY_TRIM:
+            significant.pop()
+        if not significant:
+            tokens.append(ThirdFieldToken(
+                "empty", (raw_start - base, raw_start - base),
+                (raw_start - base, raw_end - base)))
+            continue
+        value_text = "".join(char for char, _pos in significant)
+        discontinuous = any(
+            significant[i + 1][1] != significant[i][1] + 1
+            for i in range(len(significant) - 1))
+        span_rel = (significant[0][1] - base,
+                    significant[-1][1] + 1 - base)
+        raw_rel = (raw_start - base, raw_end - base)
+        folded = _ascii_fold(value_text)
+        if folded == "showcourse":
+            kind, value = "secret", "show"
+        elif folded == "noshowcourse":
+            kind, value = "secret", "hide"
+        elif folded == "nodifficult":
+            kind, value = "no_difficult", True
+        elif len(folded) > 5 and folded.startswith("award"):
+            kind = "award"
+            value = engine_string_to_int(value_text[5:])
+        else:
+            kind, value = "mod", value_text
+        tokens.append(ThirdFieldToken(
+            kind, span_rel, raw_rel, value, discontinuous))
+    return tuple(tokens)
+
+
+def _third_field_settings(tokens):
+    """Settings from token records: first secret/award win."""
+    secret = None
+    award = None
+    award_seen = False
+    no_difficult = False
+    mods = []
+    for token in tokens:
+        if token.kind == "secret" and secret is None:
+            secret = token.value
+        elif token.kind == "no_difficult":
+            no_difficult = True
+        elif token.kind == "award" and not award_seen:
+            award_seen = True
+            award = token.value if token.value >= 0 else None
+        elif token.kind == "mod":
+            mods.append(token.value)
+    return secret, no_difficult, award, ", ".join(mods)
+
+
+def _parse_attack_directive(text, directive):
+    """(clean, attacks) for one #MODS directive (Proposal 0038).
+
+    Effective attacks follow the engine: TIME/LEN persist
+    across groups within the directive, END= converts at the
+    completing MODS=, the no-TIME sentinel is -10000 (displayed
+    as start 0, but END=10 alone yields length 10010),
+    non-positive length clamps to 0, and a mods value is cut
+    at a second '='. Clean means terminated, no comment or
+    escape, every field KEY=VALUE with a known key, no second
+    '=' in a MODS value, and no partial group trailing.
+    """
+    fields = _directive_fields(text, directive)
+    raw = text[directive.start:directive.end]
+    clean = directive.terminated and "\\" not in raw
+    cursor = 0
+    while clean and cursor < len(raw):
+        if raw[cursor:cursor + 2] == "//":
+            clean = False
+        cursor += 1
+    attacks = []
+    start = -10000.0
+    length = 0.0
+    end_value = None
+    last_mods_index = -1
+    for index, span in enumerate(fields):
+        field_text = _strip_course_comments(text[span[0]:span[1]])
+        if "=" not in field_text:
+            clean = False
+            continue
+        key, _eq, rest = field_text.partition("=")
+        key = _ascii_fold(key.strip(_ENTRY_TRIM)).upper()
+        if key not in ("TIME", "LEN", "END", "MODS"):
+            clean = False
+            continue
+        value = rest.split("=")[0]
+        if key == "MODS" and "=" in rest:
+            clean = False
+        if key == "TIME":
+            start = max(engine_string_to_float(value), 0.0)
+        elif key == "LEN":
+            length = engine_string_to_float(value)
+        elif key == "END":
+            end_value = engine_string_to_float(value)
+        else:
+            last_mods_index = index
+            attack_length = length
+            if end_value is not None:
+                attack_length = end_value - start
+                end_value = None
+            if attack_length <= 0:
+                attack_length = 0.0
+            attacks.append(TimedAttack(
+                start=_float32(0.0 if start == -10000.0 else start),
+                length=_float32(attack_length),
+                mods=_canonical_join(value)))
+    if last_mods_index != len(fields) - 1:
+        clean = False
+    if text[directive.value_start - 1] != ":":
+        clean = False
+    return clean, tuple(attacks)
+
+
+def document_has_anchored_gain(document) -> bool:
+    """Whether anchored text carries a #GAINSECONDS directive.
+
+    The append confirmation reads this from the file text, so
+    an explicit zero folded into details by save-new — equal
+    to the default details value — still asks before being
+    left unappended (Proposal 0038).
+    """
+    if document is None:
+        return False
+    return any(
+        directive.name == "GAINSECONDS"
+        for segment in document.anchored
+        for directive in _scan_directives(segment.text))
+
+
+def _prefix_records(text, directives, chunks, kind):
+    """Gain/attack records for one entry's prefix.
+
+    Returns (gain_occurrences, attack_directives,
+    preserved_attacks, preserved_notes, parsed_gain,
+    clean_attacks, criteria_prefix). Criteria entries get
+    only the display record: no occurrence or directive
+    records, so the serializer can never rewrite their prefix.
+    """
+    def chunk_for(directive):
+        for order, chunk in chunks:
+            if order <= directive.start < order + len(chunk):
+                return order, chunk
+        return None
+
+    gain_directives = [
+        d for d in directives
+        if d.name == "GAINSECONDS" and chunk_for(d) is not None]
+    mods_directives = [
+        d for d in directives
+        if d.name == "MODS" and chunk_for(d) is not None]
+    parsed_gain = None
+    for directive in gain_directives:
+        fields = _directive_fields(text, directive)
+        parsed_gain = max(engine_string_to_float(
+            _numeric_field_value(text, fields[0])), 0.0)
+    if kind == "songselect":
+        attack_count = 0
+        zero_attack = False
+        for directive in mods_directives:
+            _clean, attacks = _parse_attack_directive(
+                text, directive)
+            attack_count += len(attacks)
+            if not attacks:
+                zero_attack = True
+        return ((), (), (), (), None, (),
+                CriteriaPrefix(parsed_gain, attack_count,
+                               zero_attack))
+    occurrences = []
+    for directive in gain_directives:
+        order, _chunk = chunk_for(directive)
+        fields = _directive_fields(text, directive)
+        span = _field_span(text, fields[0])
+        occurrences.append(GainOccurrence(
+            chunk_order=order,
+            span=(span[0] - order, span[1] - order),
+            directive_span=(directive.start - order,
+                            directive.end - order),
+            value=max(engine_string_to_float(
+                _numeric_field_value(text, fields[0])), 0.0),
+            colon_less=text[directive.value_start - 1] != ":",
+            delete_range=_alone_line_delete_range(
+                text, directive, gain_directives)))
+    attack_records = []
+    preserved = []
+    notes = []
+    clean_attacks = []
+    for directive in mods_directives:
+        order, _chunk = chunk_for(directive)
+        clean, attacks = _parse_attack_directive(text, directive)
+        attack_records.append(AttackDirective(
+            chunk_order=order,
+            directive_span=(directive.start - order,
+                            directive.end - order),
+            delete_range=_alone_line_delete_range(
+                text, directive, mods_directives),
+            clean=clean, attacks=attacks,
+            raw=text[directive.start:directive.end]))
+        if clean:
+            clean_attacks.extend(attacks)
+        elif attacks:
+            preserved.extend(attacks)
+        else:
+            notes.append(text[directive.start:directive.end])
+    return (tuple(occurrences), tuple(attack_records),
+            tuple(preserved), tuple(notes), parsed_gain,
+            tuple(clean_attacks), None)
 
 
 def parse_course_document(data: bytes) -> tuple[CourseDocument, list]:
@@ -1214,10 +1879,17 @@ def parse_course_document(data: bytes) -> tuple[CourseDocument, list]:
     for index, directive in enumerate(entry_directives):
         fields = _directive_fields(text, directive)
         suffix_end = suffix_ends[index] if entry_directives else 0
+        chunks = tuple(prefix_chunks[index])
+        (gain_occurrences, attack_directives, preserved_attacks,
+         preserved_notes, parsed_gain, clean_attacks,
+         criteria_prefix) = _prefix_records(
+             text, directives, chunks,
+             "songselect" if directive.name == "SONGSELECT"
+             else "song")
         if directive.name == "SONGSELECT":
             node = CourseEntry(
                 entry_id=index,
-                prefix=tuple(prefix_chunks[index]),
+                prefix=chunks,
                 raw=text[directive.start:directive.end],
                 suffix=text[directive.end:suffix_end],
                 kind="songselect",
@@ -1226,11 +1898,20 @@ def parse_course_document(data: bytes) -> tuple[CourseDocument, list]:
                 classification="criteria",
                 unterminated=not directive.terminated,
                 following_hash=_following_hash(text[suffix_end:]),
+                criteria_prefix=criteria_prefix,
             )
         else:
+            tokens = ()
+            secret = no_difficult = award = None
+            mods = ""
+            if len(fields) >= 3:
+                tokens = _tokenize_third_field(
+                    text, fields[2], directive.start)
+                (secret, no_difficult,
+                 award, mods) = _third_field_settings(tokens)
             node = CourseEntry(
                 entry_id=index,
-                prefix=tuple(prefix_chunks[index]),
+                prefix=chunks,
                 raw=text[directive.start:directive.end],
                 suffix=text[directive.end:suffix_end],
                 kind="song",
@@ -1240,6 +1921,16 @@ def parse_course_document(data: bytes) -> tuple[CourseDocument, list]:
                 classification="unresolved",
                 unterminated=not directive.terminated,
                 following_hash=_following_hash(text[suffix_end:]),
+                parsed_settings=EntrySettings(
+                    secret=secret,
+                    no_difficult=bool(no_difficult),
+                    award=award, mods=mods, gain=parsed_gain,
+                    attacks=clean_attacks),
+                third_tokens=tokens,
+                gain_occurrences=gain_occurrences,
+                attack_directives=attack_directives,
+                preserved_attacks=preserved_attacks,
+                preserved_notes=preserved_notes,
             )
         entries.append(node)
 
@@ -1260,6 +1951,7 @@ class _Piece(NamedTuple):
     node: object = None
     join_before: bool = False
     source_start: float | None = None
+    entry_raw: str | None = None
 
 
 def _details_rewrites(document, title_value, details):
@@ -1373,18 +2065,194 @@ def _apply_rewrites(text, spans):
     return text
 
 
-def _piece_text(text, source_start, segment_order, rewrites, deletions):
+def _piece_text(text, source_start, segment_order, rewrites,
+                deletions, extra_spans=()):
     spans = list(rewrites.get(segment_order, ()))
+    spans.extend(extra_spans)
+    deletion_spans = []
     if source_start is not None:
         for delete_start, delete_end in deletions:
             start = max(delete_start, source_start)
             end = min(delete_end, source_start + len(text))
             if start < end:
-                spans.append((start - source_start,
-                              end - source_start, ""))
+                deletion_spans.append(
+                    (start - source_start, end - source_start, ""))
+    # Union overlapping/touching deletions (cross-mechanism,
+    # Proposal 0038): a gain clear overlapping a meter clear
+    # through a line-crossing comment deletes once.
+    merged = []
+    for start, end, _repl in sorted(deletion_spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end), "")
+        else:
+            merged.append((start, end, ""))
+    # A value rewrite inside its own piece's deletion is
+    # subsumed by it rather than applied.
+    spans = [
+        span for span in spans
+        if not any(span[0] >= start and span[1] <= end
+                   for start, end, _repl in merged)]
+    spans.extend(merged)
     if spans:
         text = _apply_rewrites(text, spans)
     return text
+
+
+def _last_significant(text, start, end):
+    """Offset just past the last significant char in a span.
+
+    Significant means outside comments and not space/tab/CR/LF.
+    Returns start when the span holds nothing significant.
+    """
+    last = start
+    cursor = start
+    in_comment = False
+    while cursor < end:
+        char = text[cursor]
+        if in_comment:
+            if char == "\n":
+                in_comment = False
+            cursor += 1
+            continue
+        if char == "\\" and cursor + 1 < end:
+            last = cursor + 2
+            cursor += 2
+            continue
+        if char == "/" and text[cursor + 1:cursor + 2] == "/":
+            in_comment = True
+            cursor += 2
+            continue
+        if char not in _ENTRY_TRIM:
+            last = cursor + 1
+        cursor += 1
+    return last
+
+
+def _rewrite_third_field(node, settings) -> str:
+    """Token surgery inside raw for changed families (0038).
+
+    Removing a keyword removes every token of that family with
+    one adjacent comma, so a shadowed duplicate cannot
+    resurrect; setting one replaces the first token's place
+    or appends before any trailing comment. Comments, extra
+    fields, and untouched spellings are preserved; the one
+    exception is a comment inside a changed token, whose
+    whole span is spent.
+    """
+    parsed = node.parsed_settings
+    secret_changed = settings.secret != parsed.secret
+    nodiff_changed = settings.no_difficult != parsed.no_difficult
+    award_changed = settings.award != parsed.award
+    mods_changed = settings.mods != parsed.mods
+    if not (secret_changed or nodiff_changed
+            or award_changed or mods_changed):
+        return node.raw
+    directives = _scan_directives(node.raw)
+    directive = directives[0] if directives else None
+    if directive is None or \
+            node.raw[directive.value_start - 1] != ":":
+        # Colon-less #SONG;: no field structure to preserve.
+        return (f"#SONG:{node.path}:{node.difficulty}:"
+                f"{_third_field_text(settings)};")
+    fields = _directive_fields(node.raw, directive)
+    if len(fields) < 3:
+        insert_at = _last_significant(
+            node.raw, directive.value_start, directive.value_end)
+        missing = ":" * (3 - len(fields))
+        addition = missing + _third_field_text(settings)
+        return (node.raw[:insert_at] + addition
+                + node.raw[insert_at:])
+    tokens = node.third_tokens
+    replacements = {}
+    removals = set()
+    appends = []
+
+    def plan_family(kind, changed, new_text):
+        if not changed:
+            return
+        family = [i for i, token in enumerate(tokens)
+                  if token.kind == kind]
+        if new_text is None:
+            removals.update(family)
+        elif family:
+            replacements[family[0]] = new_text
+            removals.update(family[1:])
+        else:
+            appends.append(new_text)
+
+    plan_family(
+        "secret", secret_changed,
+        {"show": "showcourse", "hide": "noshowcourse"}.get(
+            settings.secret))
+    plan_family(
+        "no_difficult", nodiff_changed,
+        "nodifficult" if settings.no_difficult else None)
+    plan_family(
+        "award", award_changed,
+        f"award{settings.award}"
+        if settings.award is not None else None)
+    plan_family(
+        "mod", mods_changed, settings.mods or None)
+    spans = []
+    for index, text in replacements.items():
+        token = tokens[index]
+        span = token.raw_span if token.discontinuous else token.span
+        spans.append((span[0], span[1], text))
+    removal_spans = []
+    for index in removals:
+        token = tokens[index]
+        # Delete the significant text and one adjacent comma as
+        # separate spans, so a comment beside the token stands
+        # (clearing the mods of "2x // a, b" leaves the comment
+        # in an otherwise empty field). A discontinuous token
+        # spends its whole span, comment included.
+        if token.discontinuous:
+            removal_spans.append(token.raw_span)
+        else:
+            removal_spans.append(token.span)
+        start, end = token.raw_span
+        if index + 1 < len(tokens) and end < len(node.raw) \
+                and node.raw[end] == ",":
+            comma_end = end + 1
+            while comma_end < len(node.raw) \
+                    and node.raw[comma_end] in " \t":
+                comma_end += 1
+            removal_spans.append((end, comma_end))
+        elif index > 0 and start > 0 and node.raw[start - 1] == ",":
+            comma_start = start - 1
+            while comma_start > 0 \
+                    and node.raw[comma_start - 1] in " \t":
+                comma_start -= 1
+            comma_end = start
+            while comma_end < token.span[0] \
+                    and node.raw[comma_end] in " \t":
+                comma_end += 1
+            removal_spans.append((comma_start, comma_end))
+    merged = []
+    for start, end in sorted(removal_spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    spans.extend((start, end, "") for start, end in merged)
+    if appends:
+        field_start, field_end = fields[2]
+        insert_at = _last_significant(
+            node.raw, field_start, field_end)
+        if insert_at == field_start:
+            addition = ", ".join(appends)
+            # Before a leading comment, with a space so the
+            # comment stays a comment.
+            if node.raw[field_start:field_end].lstrip(
+                    _ENTRY_TRIM).startswith("//"):
+                addition += " "
+            spans.append((field_start, field_start, addition))
+        else:
+            spans.append((insert_at, insert_at,
+                          ", " + ", ".join(appends)))
+    if not spans:
+        return node.raw
+    return _apply_rewrites(node.raw, spans)
 
 
 def _ordered_pieces(document: CourseDocument, rows: list,
@@ -1398,12 +2266,67 @@ def _ordered_pieces(document: CourseDocument, rows: list,
     inserted details segments join slot 0 at fractional order keys
     with a joining newline whenever the previous text does not end
     in a line break (Proposal 0037).
+
+    Per-entry rewrites derive here too (Proposal 0038) — this is
+    load-bearing: effect_snapshot and the deliberate-edit
+    re-baseline read these pieces, so a rewrite derived only at
+    serialize time would save correctly while the warning saw
+    the old text. Deletions union per queue position, never
+    globally: duplicate copies share source offsets, and one
+    copy's clear must not reach its twin. Criteria rows derive
+    no rewrites or ranges at all.
     """
     title_value = document.title if title is None else title.strip()
-    rewrites, deletions, insertions = _details_rewrites(
+    rewrites, meter_deletions, insertions = _details_rewrites(
         document, title_value, details)
     pieces = []
     for slot in range(len(rows) + 1):
+        row = rows[slot] if slot < len(rows) else None
+        node = _row_node(row) if row is not None else None
+        settings = row_entry_settings(row) if row is not None \
+            else _DEFAULT_SETTINGS
+        # This position's entry plan.
+        gain_deletions = []
+        chunk_spans: dict = {}
+        generated = []
+        entry_raw = node.raw if node is not None else None
+        if node is not None and node.kind == "song":
+            parsed = node.parsed_settings
+            entry_raw = _rewrite_third_field(node, settings)
+            gain = settings.gain
+            if gain is not None:
+                gain = _float32(float(gain))
+            if gain != parsed.gain:
+                if gain is None:
+                    gain_deletions = [
+                        occurrence.delete_range
+                        for occurrence in node.gain_occurrences
+                        if occurrence.delete_range is not None]
+                elif node.gain_occurrences:
+                    occurrence = node.gain_occurrences[-1]
+                    replacement = format_course_gain(gain)
+                    if occurrence.colon_less:
+                        replacement = ":" + replacement
+                    chunk_spans.setdefault(
+                        occurrence.chunk_order, []).append(
+                            (occurrence.span[0],
+                             occurrence.span[1], replacement))
+                else:
+                    generated.append(
+                        f"#GAINSECONDS:"
+                        f"{format_course_gain(gain)};"
+                        + document.newline)
+        elif row is not None and node is None:
+            if settings.gain is not None:
+                generated.append(
+                    f"#GAINSECONDS:"
+                    f"{format_course_gain(settings.gain)};"
+                    + document.newline)
+            if settings.attacks:
+                generated.append(
+                    _canonical_mods_line(settings.attacks)
+                    + document.newline)
+        prefix_deletions = list(meter_deletions) + gain_deletions
         items = []
         for segment in document.anchored:
             if segment.slot is None:
@@ -1412,18 +2335,19 @@ def _ordered_pieces(document: CourseDocument, rows: list,
                     slot == len(rows) and segment.slot > slot):
                 text = _piece_text(
                     segment.text, segment.order, segment.order,
-                    rewrites, deletions)
+                    rewrites, meter_deletions)
                 items.append((segment.order, _Piece(
                     "text", text, source_start=segment.order)))
         if slot == 0:
             for order, text in insertions:
                 items.append((order, _Piece(
                     "text", text, join_before=True)))
-        node = _row_node(rows[slot]) if slot < len(rows) else None
         if node is not None:
             for order, chunk in node.prefix:
                 text = _piece_text(
-                    chunk, order, None, rewrites, deletions)
+                    chunk, order, None, rewrites,
+                    prefix_deletions,
+                    chunk_spans.get(order, ()))
                 items.append((order, _Piece(
                     "text", text, source_start=order)))
         items.sort(key=lambda item: item[0])
@@ -1433,24 +2357,27 @@ def _ordered_pieces(document: CourseDocument, rows: list,
             if first.text and not first.text.startswith(("\n", "\r")):
                 slot_pieces[0] = first._replace(join_before=True)
         pieces.extend(slot_pieces)
+        for text in generated:
+            pieces.append(_Piece("text", text, join_before=True))
         if slot < len(rows):
-            row = rows[slot]
             if node is not None:
                 join = (node.generated and not node.prefix
+                        and not generated
                         and not node.raw.startswith(("\n", "\r")))
                 pieces.append(_Piece(
-                    "entry", node.raw + node.suffix, node, join))
+                    "entry", entry_raw + node.suffix, node, join,
+                    entry_raw=entry_raw))
             else:
                 line = course_song_line(
                     str(row.get("Course path", "")),
-                    str(row.get("Difficulty", "")))
+                    str(row.get("Difficulty", "")), settings)
                 pieces.append(_Piece(
                     "entry", line + document.newline, None, True))
     for segment in document.anchored:
         if segment.slot is None:
             text = _piece_text(
                 segment.text, segment.order, segment.order,
-                rewrites, deletions)
+                rewrites, meter_deletions)
             pieces.append(_Piece(
                 "text", text, source_start=segment.order))
     return pieces
@@ -1538,8 +2465,10 @@ def serialize_course_document(document: CourseDocument, rows: list,
             following = "".join(
                 later.text for later in pieces[index + 1:])
             if node.following_hash is None or \
+                    (piece.entry_raw or node.raw) != node.raw or \
                     _following_hash(following) != node.following_hash:
-                text = _repair_unterminated(node.raw) + node.suffix
+                text = _repair_unterminated(
+                    piece.entry_raw or node.raw) + node.suffix
         out += text
     data = out.encode("utf-8")
     if document.bom:
@@ -1566,7 +2495,8 @@ def resolve_course_entries(entries: list, library_rows: list) -> list:
     "_course_entry" with its classification stored on it. Matching
     mirrors the engine's spelling rules: path separators normalized
     and compared casefolded, difficulty compared through the alias
-    table. Classification is by the first field: only *, Pack/*, and
+    table. Classification is by the first field: *, a two-component
+    path ending in * (Pack/*, Pack/foo* — Proposal 0038), and
     BEST/WORST/GRADEBEST/GRADEWORST<n> are random picks; a fixed or
     bare song with a meter value or range resolves, is ambiguous, or
     is unresolved like any other fixed song. Library rows are copied,
@@ -1596,18 +2526,19 @@ def resolve_course_entries(entries: list, library_rows: list) -> list:
             continue
         selector = node.path.strip()
         normalized = selector.replace("\\", "/")
+        parts = normalized.split("/")
         is_random = (
             selector == "*"
             or _RANDOM_PICK.match(selector) is not None
-            or (normalized.endswith("/*")
-                and normalized.count("/") == 1
-                and len(normalized) > 2))
+            or (len(parts) == 2 and parts[0]
+                and parts[1].endswith("*")))
         if is_random:
             row = {"Pack": "", "Title": f"Random pick — {selector}",
                    "Type": "", "Difficulty": node.difficulty,
                    "Meter": "", "Time": ""}
             row["_course_entry"] = dataclasses.replace(
                 node, classification="random-pick")
+            row["_entry_settings"] = node.parsed_settings
             rows.append(row)
             continue
         if "/" in normalized:
@@ -1658,6 +2589,7 @@ def resolve_course_entries(entries: list, library_rows: list) -> list:
             classification = "unresolved"
         row["_course_entry"] = dataclasses.replace(
             node, classification=classification)
+        row["_entry_settings"] = node.parsed_settings
         rows.append(row)
     return rows
 
@@ -1767,6 +2699,37 @@ def adjust_effect_baseline(baseline: tuple, old_snapshot: tuple,
     return adjusted, baseline_type
 
 
+def adjust_entry_effect_baseline(baseline: tuple,
+                                 old_snapshot: tuple,
+                                 new_snapshot: tuple) -> tuple:
+    """Replace-rule re-baseline on applying entry settings.
+
+    A per-entry override replaces the sticky value rather
+    than shifting it, so details' delta arithmetic would
+    double-count (Proposal 0038). Per entry and field, the
+    baseline moves to the new value only where that entry's
+    value actually changed and its baseline equalled the old
+    value — the changed condition keeps coincidental equality
+    from manufacturing a warning on untouched inheritors.
+    """
+    baseline_entries, baseline_type = baseline
+    old_entries, old_type = old_snapshot
+    new_entries, new_type = new_snapshot
+    adjusted = {}
+    for identity, (gain, mods) in baseline_entries.items():
+        if identity in old_entries and identity in new_entries:
+            old_gain, old_mods = old_entries[identity]
+            new_gain, new_mods = new_entries[identity]
+            if new_gain != old_gain and gain == old_gain:
+                gain = new_gain
+            if new_mods != old_mods and mods == old_mods:
+                mods = new_mods
+        adjusted[identity] = (gain, mods)
+    if new_type != old_type and baseline_type == old_type:
+        baseline_type = new_type
+    return adjusted, baseline_type
+
+
 def effect_warning(document: CourseDocument, rows: list,
                    baseline: tuple,
                    details: CourseDetails | None = None) -> QueueIssue | None:
@@ -1859,30 +2822,44 @@ __all__ = [
     "COURSE_LEVEL_TAGS",
     "COURSE_UNSAFE_CHARS",
     "AnchoredSegment",
+    "AttackDirective",
     "CourseDetails",
     "CourseDocument",
     "CourseEntry",
+    "CriteriaPrefix",
     "DetailsOccurrence",
+    "EntrySettings",
+    "GainOccurrence",
     "QueueIssue",
+    "ThirdFieldToken",
+    "TimedAttack",
     "adjust_effect_baseline",
+    "adjust_entry_effect_baseline",
     "course_append_bytes",
     "course_song_line",
     "course_song_lines",
     "course_trailing_risk",
     "difficulty_key",
+    "document_has_anchored_gain",
     "effect_snapshot",
+    "entry_gain_inherited",
+    "entry_secret_default",
+    "entry_settings_summary",
     "engine_string_to_float",
     "engine_string_to_int",
     "format_course_gain",
     "effect_warning",
     "expand_playlist",
     "find_ambiguous_course_entries",
+    "first_entry_gain_shadow",
     "format_new_course",
     "mixed_chart_types",
+    "normalize_entry_mods",
     "parse_course_document",
     "parse_course_text",
     "relative_course_path",
     "resolve_course_entries",
+    "row_entry_settings",
     "serialize_course_document",
     "validate_course_fields",
     "validate_course_title",

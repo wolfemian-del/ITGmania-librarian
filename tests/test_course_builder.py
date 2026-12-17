@@ -66,6 +66,12 @@ def make_builder(entries=(), library_rows=()):
     builder._details_vars = {}
     builder._details_browse_buttons = {}
     builder._details_buttons = {}
+    builder._details_gain_entry = None
+    builder._entry_dialog = None
+    builder._entry_vars = {}
+    builder._entry_widgets = {}
+    builder._entry_buttons = {}
+    builder._entry_index = None
     builder.count_var = None
     builder.tree = None
     return builder
@@ -2631,6 +2637,454 @@ class CourseBuilderDetailsPinTests(unittest.TestCase):
                 builder._document, builder.entries,
                 builder._effect_baseline, builder._details))
             builder.on_library_reloaded()
+            self.assertIsNone(library_course.effect_warning(
+                builder._document, builder.entries,
+                builder._effect_baseline, builder._details))
+
+
+class CourseBuilderEntrySettingsTests(unittest.TestCase):
+    """Proposal 0038 stage 1: modal input, apply, fold, append."""
+
+    def _builder(self, entries=()):
+        builder = make_builder(entries, _open_library())
+        builder.title_var = _TitleVar()
+        builder.tree = Mock()
+        builder.tree.get_children.return_value = ()
+        builder.tree.selection.return_value = ()
+        builder.count_var = Mock()
+        return builder
+
+    def _open(self, builder, path):
+        mock_fd = Mock(askopenfilename=Mock(return_value=str(path)))
+        mock_mb = Mock()
+        mock_mb.askyesno.return_value = True
+        with patch.object(course_builder, "filedialog", mock_fd), \
+                patch.object(course_builder, "messagebox", mock_mb):
+            builder.open_course()
+        return mock_mb
+
+    def test_entry_input_validation_per_changed_field(self):
+        builder = self._builder()
+        current = library_course.EntrySettings(
+            mods="a\\b", award=2,
+            attacks=(library_course.TimedAttack(10.0, 5.0, "wave"),))
+        raw = {"secret": "hide", "no_difficult": True,
+               "award": "2", "mods": "a\\b", "gain": "30"}
+        settings, error = builder._entry_from_input(
+            raw, current, True)
+        self.assertIsNone(error)
+        self.assertEqual(settings.secret, "hide")
+        self.assertEqual(settings.mods, "a\\b")  # unchanged exempt
+        self.assertEqual(settings.attacks, current.attacks)
+        for changed, needle in [
+                ({"award": "2147483648"}, "larger"),
+                ({"award": "-1"}, "Award lives"),
+                ({"mods": "showcourse"}, "Show"),
+                ({"mods": "award2"}, "Award lives"),
+                ({"mods": "a;b"}, "semicolons"),
+                ({"gain": "nan"}, "Time bonus"),
+                ({"gain": "1e999"}, "larger")]:
+            with self.subTest(changed=changed):
+                attempt = dict(raw, **changed)
+                _settings, error = builder._entry_from_input(
+                    attempt, current, True)
+                self.assertIn(needle, error)
+        # Position-0 disabled gain keeps the current value.
+        settings, error = builder._entry_from_input(
+            dict(raw, gain="99"), current, False)
+        self.assertIsNone(error)
+        self.assertIsNone(settings.gain)
+
+    def test_apply_preserves_selection_removal_and_library_row(self):
+        library_row = dict(_open_library()[0])
+        builder = self._builder([library_row])
+        builder._last_removal = [(0, dict(_open_library()[1]))]
+        builder._apply_entry_settings(
+            0, library_course.EntrySettings(secret="hide"))
+        self.assertNotIn("_entry_settings", library_row)
+        self.assertEqual(
+            builder.entries[0]["_entry_settings"].secret, "hide")
+        self.assertIsNotNone(builder._last_removal)
+        builder.tree.selection_set.assert_called_with("0")
+
+    def test_save_new_fold_zero_and_append_confirmation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "new.crs"
+            target = Path(directory) / "target.crs"
+            target.write_bytes(
+                b"#COURSE:Target;\n#GAINSECONDS:45;\n"
+                b"#SONG:Pack/Alpha:Hard:;\n")
+            first = dict(_open_library()[0])
+            first["_entry_settings"] = library_course.EntrySettings(
+                gain=0.0)
+            builder = self._builder(
+                [first, dict(_open_library()[1])])
+            builder.title_var.set("New")
+            mock_fd = Mock(
+                asksaveasfilename=Mock(return_value=str(path)),
+                askopenfilename=Mock(return_value=str(target)))
+            mock_mb = Mock()
+            mock_mb.askyesno.return_value = False
+            with patch.object(course_builder, "filedialog", mock_fd), \
+                    patch.object(course_builder, "messagebox", mock_mb):
+                builder.save_new()
+                written = path.read_bytes()
+                self.assertIn(b"#GAINSECONDS:0;", written)
+                self.assertEqual(builder._details.gain, 0.0)
+                self.assertIsNone(
+                    builder.entries[0]["_entry_settings"].gain)
+                self.assertFalse(builder._is_dirty())
+                builder._dialog_status_var.set.assert_called_with(
+                    "The first entry's time bonus is now the "
+                    "course time bonus.")
+                # Second save byte-identical.
+                builder.save_course()
+                self.assertEqual(path.read_bytes(), written)
+                # Append asks despite details equalling default,
+                # because anchored text carries the folded zero.
+                builder.append_to_existing()
+            self.assertTrue(mock_mb.askyesno.called)
+            self.assertNotIn(b"Pack/Beta", target.read_bytes())
+
+    def test_append_writes_settings_and_shadow_asks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "target.crs"
+            target.write_bytes(
+                b"#COURSE:Target;\n#SONG:Pack/Alpha:Hard:;\n")
+            row = dict(_open_library()[1])
+            row["_entry_settings"] = library_course.EntrySettings(
+                secret="hide", gain=30.0)
+            builder = self._builder([row])
+            builder._details = library_course.CourseDetails(gain=45.0)
+            mock_fd = Mock(
+                askopenfilename=Mock(return_value=str(target)))
+            mock_mb = Mock()
+            mock_mb.askyesno.return_value = True
+            with patch.object(course_builder, "filedialog", mock_fd), \
+                    patch.object(course_builder, "messagebox", mock_mb):
+                builder.append_to_existing()
+            self.assertTrue(mock_mb.askyesno.called)
+            data = target.read_bytes()
+            self.assertIn(b"#GAINSECONDS:30;", data)
+            self.assertIn(b"noshowcourse", data)
+            self.assertNotIn(b"#GAINSECONDS:45;", data)
+
+    def test_reload_preserves_settings_across_classification(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mine.crs"
+            path.write_bytes(
+                b"#COURSE:Mine;\n#SONG:Pack/Missing:Hard:;\n")
+            builder = self._builder()
+            self._open(builder, path)
+            self.assertEqual(
+                builder.entries[0]["_course_entry"].classification,
+                "unresolved")
+            builder._apply_entry_settings(
+                0, library_course.EntrySettings(secret="show"))
+            library = _open_library() + [{
+                "Pack": "Pack", "Title": "Missing",
+                "Type": "dance-single", "Difficulty": "Hard",
+                "Meter": "9", "Time": 90,
+                "Course path": "Pack/Missing", "Chart": ""}]
+            builder._library_rows = lambda: list(library)
+            mock_mb = Mock()
+            mock_mb.askyesno.return_value = True
+            with patch.object(course_builder, "messagebox", mock_mb):
+                builder.on_library_reloaded()
+            self.assertEqual(
+                builder.entries[0]["_course_entry"].classification,
+                "resolved")
+            self.assertEqual(
+                builder.entries[0]["_entry_settings"].secret,
+                "show")
+
+    def test_entry_modal_and_columns_live(self):
+        """Live Tk: seven columns inside 700px, modal routes."""
+        if course_builder.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = course_builder.tk.Tk()
+        except course_builder.tk.TclError:
+            self.skipTest("No display available for Tk")
+        loaded = load_fonts()
+        theme.apply_fonts(barlow=loaded.barlow, wendy=loaded.wendy)
+        self.addCleanup(theme.apply_fonts, barlow=False, wendy=False)
+        self.addCleanup(root.destroy)
+        tk = course_builder.tk
+
+        def factory(parent, text, command, primary=False):
+            return tk.Button(
+                parent, text=text, command=command,
+                bg=theme.ACCENT_BG if primary else theme.BG_BUTTON,
+                fg=theme.TEXT_ON_ACCENT, relief="flat",
+                padx=theme.BUTTON_PADX, pady=theme.BUTTON_PADY,
+                font=theme.FONT_BODY_BOLD, cursor="hand2")
+
+        entries = [queue_row(f"S{i}") for i in range(4)]
+        builder = CourseBuilder(
+            parent=root, status=tk.StringVar(),
+            button_factory=factory,
+            selected_rows=lambda: list(entries),
+            library_rows=lambda: list(entries))
+        builder.open_dialog()
+        builder.window.geometry("700x440+0+0")
+        root.update_idletasks()
+        root.update()
+        # Visibility criterion: every column's right edge inside
+        # the tree width, Meter/Time included.
+        tree_width = builder.tree.winfo_width()
+        right = 0
+        for column in builder.tree["columns"]:
+            width = builder.tree.column(column, "width")
+            right += width
+            self.assertLessEqual(right, tree_width, column)
+        self.assertGreaterEqual(
+            builder.tree.column("Settings", "width"), 110)
+        # Menu enablement at popup time.
+        builder.tree.selection_set("1")
+        builder._popup_course_menu()
+        self.assertEqual(
+            str(builder._course_menu.entrycget(3, "state")),
+            "normal")
+        builder._course_menu.unpost()
+        builder.tree.selection_remove("1")
+        builder._popup_course_menu()
+        self.assertEqual(
+            str(builder._course_menu.entrycget(3, "state")),
+            "disabled")
+        builder._course_menu.unpost()
+        # Return with one selected opens; position-0 gain is
+        # disabled with its pointer, later rows editable.
+        builder.tree.selection_set("0")
+        self.assertEqual(builder._entry_settings_on_return(), "break")
+        root.update_idletasks()
+        root.update()
+        self.assertEqual(
+            str(builder._entry_widgets["gain"].cget("state")),
+            "disabled")
+        for widget in builder._entry_widgets.values():
+            self.assertTrue(widget.winfo_ismapped())
+        builder._entry_buttons["Cancel"].invoke()
+        root.update()
+        builder.tree.selection_set("1")
+        builder.open_entry_settings()
+        root.update_idletasks()
+        root.update()
+        self.assertNotEqual(
+            str(builder._entry_widgets["gain"].cget("state")),
+            "disabled")
+        builder._entry_vars["secret"].set("hide")
+        builder._entry_vars["gain"].set("30")
+        builder._entry_buttons["Apply"].invoke()
+        root.update()
+        self.assertEqual(
+            builder.entries[1]["_entry_settings"].secret, "hide")
+        self.assertEqual(
+            builder.tree.item("1", "values")[4],
+            "hidden · gain 30s from here")
+        # Double-click route selects the row alone and opens;
+        # heading/empty space does nothing.
+        bbox = builder.tree.bbox("2")
+        event = Mock(x=bbox[0] + 5, y=bbox[1] + 2)
+        self.assertEqual(
+            builder._entry_settings_on_click(event), "break")
+        root.update()
+        self.assertEqual(builder._entry_index, 2)
+        builder._entry_buttons["Cancel"].invoke()
+        event = Mock(x=5, y=2)
+        self.assertIsNone(builder._entry_settings_on_click(event))
+
+    def test_criteria_modal_disabled_and_details_shadow_live(self):
+        if course_builder.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = course_builder.tk.Tk()
+        except course_builder.tk.TclError:
+            self.skipTest("No display available for Tk")
+        loaded = load_fonts()
+        theme.apply_fonts(barlow=loaded.barlow, wendy=loaded.wendy)
+        self.addCleanup(theme.apply_fonts, barlow=False, wendy=False)
+        self.addCleanup(root.destroy)
+        tk = course_builder.tk
+
+        def factory(parent, text, command, primary=False):
+            return tk.Button(
+                parent, text=text, command=command,
+                bg=theme.ACCENT_BG if primary else theme.BG_BUTTON,
+                fg=theme.TEXT_ON_ACCENT, relief="flat",
+                padx=theme.BUTTON_PADX, pady=theme.BUTTON_PADY,
+                font=theme.FONT_BODY_BOLD, cursor="hand2")
+
+        entries = [queue_row("S0"), queue_row("S1")]
+        builder = CourseBuilder(
+            parent=root, status=tk.StringVar(),
+            button_factory=factory,
+            selected_rows=lambda: list(entries),
+            library_rows=lambda: list(entries))
+        builder.open_dialog()
+        builder.window.geometry("700x440+0+0")
+        document, nodes = library_course.parse_course_document(
+            b"#COURSE:T;\n#GAINSECONDS:30;\n"
+            b"#SONGSELECT:METER=10;\n"
+            b"#SONG:PackA/S0:Hard:;\n")
+        builder._document = document
+        builder._details = document.details
+        builder.entries = library_course.resolve_course_entries(
+            nodes, entries)
+        builder.refresh_queue()
+        root.update_idletasks()
+        root.update()
+        builder.open_entry_settings(0)
+        root.update_idletasks()
+        root.update()
+        self.assertIn("Close", builder._entry_buttons)
+        for widget in builder._entry_widgets.values():
+            self.assertEqual(str(widget.cget("state")), "disabled")
+        builder._entry_buttons["Close"].invoke()
+        # Position-0 criteria prefix gain shadows details; the
+        # anchored gain is details', so use an override row too.
+        builder.entries[0]["_entry_settings"] = (
+            library_course.EntrySettings(gain=0.0))
+        # Criteria shadow derives from the node, not settings:
+        # prefix gain is anchored here, so shadow is None until
+        # an override sits on a song row at position 0.
+        builder.entries = [builder.entries[1], builder.entries[0]]
+        builder.entries[0]["_entry_settings"] = (
+            library_course.EntrySettings(gain=0.0))
+        builder.open_course_details()
+        root.update_idletasks()
+        root.update()
+        self.assertEqual(
+            str(builder._details_gain_entry.cget("state")),
+            "disabled")
+        builder._details_vars["description"].set("Hi")
+        builder._details_buttons["Apply"].invoke()
+        root.update()
+        self.assertEqual(builder._details.gain, 30.0)
+        self.assertEqual(builder._details.description, "Hi")
+        # Clearing the override re-enables at next open.
+        builder.entries[0]["_entry_settings"] = (
+            library_course.EntrySettings())
+        builder.open_course_details()
+        root.update_idletasks()
+        root.update()
+        self.assertNotEqual(
+            str(builder._details_gain_entry.cget("state")),
+            "disabled")
+        builder._details_buttons["Cancel"].invoke()
+
+
+class CourseBuilderEntrySettingsPinTests(unittest.TestCase):
+    """Proposal 0038 pins: warning restore, save routes, reload."""
+
+    def _builder(self, entries=()):
+        builder = make_builder(entries, _open_library())
+        builder.title_var = _TitleVar()
+        builder.tree = Mock()
+        builder.tree.get_children.return_value = ()
+        builder.tree.selection.return_value = ()
+        builder.count_var = Mock()
+        return builder
+
+    def _open(self, builder, path):
+        mock_fd = Mock(askopenfilename=Mock(return_value=str(path)))
+        mock_mb = Mock()
+        mock_mb.askyesno.return_value = True
+        with patch.object(course_builder, "filedialog", mock_fd), \
+                patch.object(course_builder, "messagebox", mock_mb):
+            builder.open_course()
+        return mock_mb
+
+    def test_restore_original_gain_clears_warning(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mine.crs"
+            path.write_bytes(
+                b"#COURSE:Mine;\n#SONG:Pack/Alpha:Hard:;\n"
+                b"#GAINSECONDS:30;\n#SONG:Pack/Beta:Medium:;\n"
+                b"#SONG:Pack/Alpha:Hard:;\n")
+            builder = self._builder()
+            self._open(builder, path)
+            # Move the third entry above the second: it loses
+            # the 30 bonus and the warning earns itself.
+            builder.entries = [builder.entries[0],
+                               builder.entries[2],
+                               builder.entries[1]]
+            warning = library_course.effect_warning(
+                builder._document, builder.entries,
+                builder._effect_baseline, builder._details)
+            self.assertIsNotNone(warning)
+            # Typing the original 30 back clears it (replace
+            # rule, not delta arithmetic).
+            current = builder.entries[1]["_entry_settings"]
+            builder._apply_entry_settings(
+                1, library_course.EntrySettings(
+                    gain=30.0, attacks=current.attacks))
+            self.assertIsNone(library_course.effect_warning(
+                builder._document, builder.entries,
+                builder._effect_baseline, builder._details))
+
+    def test_save_as_opened_leaves_override_reopen_folds(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mine.crs"
+            destination = Path(directory) / "copy.crs"
+            path.write_bytes(
+                b"#COURSE:Mine;\n#SONG:Pack/Alpha:Hard:;\n"
+                b"#GAINSECONDS:30;\n#SONG:Pack/Beta:Medium:;\n")
+            builder = self._builder()
+            self._open(builder, path)
+            builder.entries = [builder.entries[1],
+                               builder.entries[0]]
+            mock_fd = Mock(asksaveasfilename=Mock(
+                return_value=str(destination)))
+            mock_mb = Mock()
+            mock_mb.askyesno.return_value = True
+            with patch.object(course_builder, "filedialog", mock_fd), \
+                    patch.object(course_builder, "messagebox", mock_mb):
+                builder.save_as()
+            # No fold on this route: the override stays on the
+            # row, and reopening folds it into details.
+            self.assertEqual(
+                builder.entries[0]["_entry_settings"].gain, 30.0)
+            document, nodes = library_course.parse_course_document(
+                destination.read_bytes())
+            self.assertEqual(document.details.gain, 30.0)
+            rows = library_course.resolve_course_entries(
+                nodes, _open_library())
+            self.assertIsNone(rows[0]["_entry_settings"].gain)
+
+    def test_fresh_reload_keep_preserves_settings(self):
+        row = dict(_open_library()[0])
+        row["_entry_settings"] = library_course.EntrySettings(
+            secret="hide")
+        builder = self._builder([row])
+        mock_mb = Mock()
+        mock_mb.askyesno.return_value = False  # keep the queue
+        with patch.object(course_builder, "messagebox", mock_mb):
+            builder.on_library_reloaded()
+        self.assertEqual(
+            builder.entries[0]["_entry_settings"].secret, "hide")
+
+class CourseBuilderEntryDeliberateEditTests(unittest.TestCase):
+    def test_deliberate_gain_edit_warns_about_nothing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mine.crs"
+            path.write_bytes(
+                b"#COURSE:Mine;\n#SONG:Pack/Alpha:Hard:;\n"
+                b"#GAINSECONDS:30;\n#SONG:Pack/Beta:Medium:;\n")
+            builder = make_builder([], _open_library())
+            builder.title_var = _TitleVar()
+            builder.tree = Mock()
+            builder.tree.get_children.return_value = ()
+            builder.tree.selection.return_value = ()
+            builder.count_var = Mock()
+            mock_fd = Mock(askopenfilename=Mock(return_value=str(path)))
+            mock_mb = Mock()
+            mock_mb.askyesno.return_value = True
+            with patch.object(course_builder, "filedialog", mock_fd), \
+                    patch.object(course_builder, "messagebox", mock_mb):
+                builder.open_course()
+            builder._apply_entry_settings(
+                1, library_course.EntrySettings(gain=45.0))
             self.assertIsNone(library_course.effect_warning(
                 builder._document, builder.entries,
                 builder._effect_baseline, builder._details))
