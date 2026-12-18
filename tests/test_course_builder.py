@@ -2840,19 +2840,19 @@ class CourseBuilderEntrySettingsTests(unittest.TestCase):
             self.assertLessEqual(right, tree_width, column)
         self.assertGreaterEqual(
             builder.tree.column("Settings", "width"), 110)
-        # Menu enablement at popup time.
+        # Menu enablement at popup time. Assert the refresh
+        # without posting: tk_popup is modal on Windows and
+        # would block CI until a human dismisses the menu.
         builder.tree.selection_set("1")
-        builder._popup_course_menu()
+        builder._refresh_course_menu_state()
         self.assertEqual(
             str(builder._course_menu.entrycget(3, "state")),
             "normal")
-        builder._course_menu.unpost()
         builder.tree.selection_remove("1")
-        builder._popup_course_menu()
+        builder._refresh_course_menu_state()
         self.assertEqual(
             str(builder._course_menu.entrycget(3, "state")),
             "disabled")
-        builder._course_menu.unpost()
         # Return with one selected opens; position-0 gain is
         # disabled with its pointer, later rows editable.
         builder.tree.selection_set("0")

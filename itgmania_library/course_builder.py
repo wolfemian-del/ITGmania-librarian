@@ -329,13 +329,18 @@ class CourseBuilder:
             self._buttons.pop("Save new .CRS…", None)
             self._buttons[label] = button
 
-    def _popup_course_menu(self):
+    def _refresh_course_menu_state(self):
         # Entry settings enablement is evaluated at popup time
         # against the current selection (Proposal 0038): no
-        # selection-change binding exists for menu state.
+        # selection-change binding exists for menu state. Split
+        # from posting so tests can assert enablement without
+        # tk_popup, which blocks on Windows until dismissed.
         selected = self._selected_indices() if self.tree else []
         self._course_menu.entryconfigure(
             3, state="normal" if len(selected) == 1 else "disabled")
+
+    def _popup_course_menu(self):
+        self._refresh_course_menu_state()
         button = self._buttons["Course ▾"]
         self._course_menu.tk_popup(
             button.winfo_rootx(),
