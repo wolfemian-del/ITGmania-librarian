@@ -1781,6 +1781,28 @@ class EntrySettingsTests(unittest.TestCase):
         self.assertEqual(
             (got.no_difficult, got.award, got.mods),
             (True, 5, "award"))
+        # The fallback rebuild preserves comments and
+        # spelling outside changed tokens; only a changed
+        # token's own comment is spent (PR #398 panel).
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:"
+               b"award2//c\n, // keep\n, Reverse;\n")
+        document, rows = _open(raw)
+        node = rows[0]["_course_entry"]
+        rebuilt = data._rebuild_third_field(
+            node, data.EntrySettings(
+                award=5, mods="Reverse"))
+        self.assertIn("// keep", rebuilt)
+        self.assertIn("Reverse", rebuilt)
+        self.assertIn("award5", rebuilt)
+        # Adjacent removals across line breaks leave no
+        # empty slot between commas (PR #398 panel nit).
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:"
+               b"reverse,\nshowcourse,\nnodifficult;\n")
+        out = self._serialize_with(
+            raw, 0, data.EntrySettings(
+                mods="reverse", award=1))
+        self.assertIn(b":reverse,\naward1;", out)
+        self.assertNotIn(b",\n,", out)
         # The unterminated crash reproducer from the panel.
         raw = (b"#COURSE:T;\n"
                b"#SONG:Pack/Alpha:Hard:awar//c\nd2\n")

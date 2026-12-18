@@ -2836,6 +2836,23 @@ class CourseBuilderEntrySettingsTests(unittest.TestCase):
             self.assertNotIn(b"#MODS", target.read_bytes())
             self.assertIn(b"Pack/Beta", path.read_bytes())
             self.assertNotIn(b"#MODS", path.read_bytes())
+            # The rows stay node-less behind the document
+            # shell, so the next ordinary Save warns again
+            # instead of dropping the attacks silently
+            # (PR #398 panel).
+            written = path.read_bytes()
+            mock_mb.askyesno.reset_mock()
+            mock_mb.askyesno.return_value = False
+            with patch.object(course_builder, "messagebox", mock_mb):
+                builder.save_course()
+                self.assertEqual(path.read_bytes(), written)
+                mock_mb.askyesno.return_value = True
+                builder.save_course()
+            titles = [call[0][0] for call in
+                      mock_mb.askyesno.call_args_list]
+            self.assertEqual(titles, [
+                "Timed attacks will not be written",
+                "Timed attacks will not be written"])
             # Saving an opened document preserves attacks in
             # its original text, so no warning there.
             opened = Path(directory) / "opened.crs"

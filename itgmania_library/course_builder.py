@@ -2074,17 +2074,37 @@ class CourseBuilder:
         else:
             self.save_new()
 
-    def _queued_attack_count(self):
-        """Timed attacks riding on queue rows (Proposal 0038).
+    def _dropped_attack_count(self):
+        """Timed attacks a generated serialization would drop.
 
         Generated lines cannot write them yet (stage 2), so
-        append and save-new from a fresh queue would drop them
-        silently without a confirmation; saving an opened
-        document preserves their original text instead.
+        append and every save of a node-less row carrying
+        attacks would drop them silently without a
+        confirmation — including the ordinary Save after a
+        save-new, whose rows stay node-less behind the
+        document shell. An opened entry's attacks ride in
+        its preserved prefix text and are never dropped, so
+        node rows do not count (PR #398 panel).
         """
         return sum(
             len(row_entry_settings(row).attacks)
-            for row in self.entries)
+            for row in self.entries
+            if row.get("_course_entry") is None)
+
+    def _confirm_dropped_attacks(self):
+        """Ask before a save drops queued timed attacks."""
+        attacks = self._dropped_attack_count()
+        if not attacks:
+            return True
+        return messagebox.askyesno(
+            "Timed attacks will not be written",
+            f"This queue carries {attacks} timed "
+            f"attack{'s' if attacks != 1 else ''}, and "
+            "writing timed attacks from a queued entry "
+            "is not supported yet, so they will not be "
+            "written to that file. They stay in the "
+            "builder.\n\nSave anyway?",
+            parent=self.window)
 
     def _serialized_bytes(self, title):
         if getattr(self, "_document", None) is not None:
@@ -2099,6 +2119,8 @@ class CourseBuilder:
     def _save_current(self):
         title = self.title_var.get().strip()
         if not self.validate(title):
+            return
+        if not self._confirm_dropped_attacks():
             return
         path = self._current_path
         if not os.path.exists(path):
@@ -2198,18 +2220,8 @@ class CourseBuilder:
                         "Save there anyway?",
                         parent=self.window):
                 return
-        if getattr(self, "_document", None) is None:
-            attacks = self._queued_attack_count()
-            if attacks and not messagebox.askyesno(
-                    "Timed attacks will not be written",
-                    f"This queue carries {attacks} timed "
-                    f"attack{'s' if attacks != 1 else ''}, and "
-                    "writing timed attacks from a queued entry "
-                    "is not supported yet, so they will not be "
-                    "written to that file. They stay in the "
-                    "builder.\n\nSave anyway?",
-                    parent=self.window):
-                return
+        if not self._confirm_dropped_attacks():
+            return
         data = self._serialized_bytes(title)
         try:
             write_course_bytes_atomically(data, path)
@@ -2296,7 +2308,7 @@ class CourseBuilder:
             != CourseDetails()
             or document_has_anchored_gain(
                 getattr(self, "_document", None)))
-        attacks = self._queued_attack_count()
+        attacks = self._dropped_attack_count()
         if details_lost or attacks:
             reasons = []
             if details_lost:

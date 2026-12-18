@@ -2233,11 +2233,13 @@ def _rewrite_third_field(node, settings) -> str:
             removal_spans.append((comma_start, comma_end))
     merged = []
     for start, end in sorted(removal_spans):
-        # Merge across a space/tab-only gap too (the space
-        # before a removed token's comma); a gap holding a
-        # comment keeps the spans separate so it stands.
+        # Merge across a whitespace-only gap too (the space
+        # or line break before a removed token's comma, so
+        # adjacent removals leave no empty slot between
+        # commas); a gap holding a comment keeps the spans
+        # separate so it stands.
         if merged and (start <= merged[-1][1] or all(
-                char in " \t"
+                char in _ENTRY_TRIM
                 for char in node.raw[merged[-1][1]:start])):
             merged[-1] = (merged[-1][0], max(merged[-1][1], end))
         else:
@@ -2319,7 +2321,7 @@ def _rewrite_third_field(node, settings) -> str:
                 if start < insert_at <= end:
                     before = start
                     while before > field_start and \
-                            node.raw[before - 1] in " \t":
+                            node.raw[before - 1] in _ENTRY_TRIM:
                         before -= 1
                     if before > field_start and \
                             node.raw[before - 1] == ",":
@@ -2338,13 +2340,146 @@ def _rewrite_third_field(node, settings) -> str:
     # Surgery on a comment-split token with several families
     # changing at once can still fuse tokens or overlap spans
     # in shapes no separator rule covers. Rather than crash or
-    # write values the game reads differently, regenerate the
-    # third field canonically; extra fields after it stand.
-    # This is reachable only where surgery already failed, so
-    # no comment preservation is lost that would have held.
+    # write values the game reads differently, rebuild the
+    # field token by token: untouched tokens keep their exact
+    # text and comments outside a changed token stand, so
+    # only a changed token's own comment is spent — the
+    # proposal's one exception, never a whole-field erase
+    # (PR #398 panel). Extra fields after it stand.
     field_start, field_end = fields[2]
-    return (node.raw[:field_start] + _third_field_text(settings)
-            + node.raw[field_end:])
+    rebuilt = _rebuild_third_field(node, settings)
+    result = (node.raw[:field_start] + rebuilt
+              + node.raw[field_end:])
+    if not _third_field_matches(result, settings):
+        # A model bug, never a silent wrong write.
+        raise AssertionError(
+            "third-field rebuild does not re-read as target")
+    return result
+
+
+def _comments_in(text):
+    """Comment texts (// to line end) in a fragment, in order."""
+    comments = []
+    cursor = 0
+    while cursor < len(text):
+        if text[cursor] == "\\" and cursor + 1 < len(text):
+            cursor += 2
+            continue
+        if text[cursor:cursor + 2] == "//":
+            end = text.find("\n", cursor)
+            if end == -1:
+                end = len(text)
+            comments.append(text[cursor:end])
+            cursor = end
+            continue
+        cursor += 1
+    return comments
+
+
+def _has_unterminated_comment(text):
+    """Whether a comment in text runs to its end unclosed."""
+    cursor = 0
+    while cursor < len(text):
+        if text[cursor] == "\\" and cursor + 1 < len(text):
+            cursor += 2
+            continue
+        if text[cursor:cursor + 2] == "//":
+            end = text.find("\n", cursor)
+            if end == -1:
+                return True
+            cursor = end
+            continue
+        cursor += 1
+    return False
+
+
+def _rebuild_third_field(node, settings) -> str:
+    """Token-by-token third field (the surgery fallback).
+
+    Untouched tokens keep their exact raw text; a changed
+    family's first token is replaced in place (comment
+    material beside a non-discontinuous token stands), its
+    duplicates and cleared tokens drop leaving any comment
+    beside them, and a discontinuous changed token spends
+    its whole span, comment included. Settings with no
+    token append. Comment-only pieces join by line break,
+    never by a comma that would leave an empty slot.
+    """
+    parsed = node.parsed_settings
+    new_text = {}
+    if settings.secret != parsed.secret:
+        new_text["secret"] = {
+            "show": "showcourse",
+            "hide": "noshowcourse"}.get(settings.secret)
+    if settings.no_difficult != parsed.no_difficult:
+        new_text["no_difficult"] = (
+            "nodifficult" if settings.no_difficult else None)
+    if settings.award != parsed.award:
+        new_text["award"] = (
+            f"award{settings.award}"
+            if settings.award is not None else None)
+    if settings.mods != parsed.mods:
+        new_text["mod"] = settings.mods or None
+    pieces = []          # (text, comment_only)
+    seen = set()
+    for token in node.third_tokens:
+        raw_start, raw_end = token.raw_span
+        raw_text = node.raw[raw_start:raw_end]
+        if token.kind == "empty":
+            comments = _comments_in(raw_text)
+            if comments:
+                pieces.append(("\n".join(comments), True))
+            continue
+        if token.kind not in new_text:
+            pieces.append((raw_text, False))
+            continue
+        first = token.kind not in seen
+        seen.add(token.kind)
+        replacement = new_text[token.kind] if first else None
+        if token.discontinuous:
+            # The one spent comment: inside a changed token.
+            if replacement is not None:
+                pieces.append((replacement, False))
+            continue
+        prefix = node.raw[raw_start:token.span[0]]
+        suffix = node.raw[token.span[1]:raw_end]
+        if replacement is not None:
+            pieces.append(
+                (prefix + replacement + suffix, False))
+        else:
+            comments = _comments_in(prefix + suffix)
+            if comments:
+                pieces.append(("\n".join(comments), True))
+    for kind in ("secret", "no_difficult", "award", "mod"):
+        if kind in new_text and kind not in seen \
+                and new_text[kind] is not None:
+            pieces.append((new_text[kind], False))
+    rebuilt = ""
+    previous_comment_only = False
+    for text, comment_only in pieces:
+        if not rebuilt:
+            rebuilt = text
+        elif comment_only and not previous_comment_only:
+            # The comma goes before the comment, so the next
+            # token can follow its line break with no empty
+            # slot between commas.
+            if _has_unterminated_comment(rebuilt):
+                rebuilt += "\n"
+            rebuilt += "," + text
+        elif comment_only or previous_comment_only:
+            if not rebuilt.endswith("\n"):
+                rebuilt += "\n"
+            rebuilt += text
+        else:
+            if _has_unterminated_comment(rebuilt):
+                rebuilt += "\n"
+            rebuilt += "," + text
+        previous_comment_only = comment_only
+    if _has_unterminated_comment(rebuilt):
+        # Do not let a trailing comment swallow the field
+        # terminator or an extra field after it.
+        rebuilt += "\n"
+    return rebuilt
 
 
 def _third_field_matches(raw, settings) -> bool:
