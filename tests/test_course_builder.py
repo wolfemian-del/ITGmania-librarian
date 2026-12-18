@@ -2707,6 +2707,34 @@ class CourseBuilderEntrySettingsTests(unittest.TestCase):
         self.assertIsNotNone(builder._last_removal)
         builder.tree.selection_set.assert_called_with("0")
 
+    def test_apply_failure_leaves_row_unchanged(self):
+        # The prospective snapshot is taken before assigning,
+        # so a failure cannot half-apply (PR #398 panel).
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mine.crs"
+            path.write_bytes(
+                b"#COURSE:Mine;\n"
+                b"#SONG:Pack/Alpha:Hard:noshowcourse , ;\n")
+            builder = self._builder()
+            self._open(builder, path)
+            before = builder.entries[0]["_entry_settings"]
+            real = course_builder.effect_snapshot
+            calls = []
+
+            def flaky(*args):
+                calls.append(1)
+                if len(calls) > 1:
+                    raise AssertionError("boom")
+                return real(*args)
+
+            with patch.object(
+                    course_builder, "effect_snapshot", flaky):
+                with self.assertRaises(AssertionError):
+                    builder._apply_entry_settings(
+                        0, library_course.EntrySettings(award=1))
+            self.assertIs(
+                builder.entries[0]["_entry_settings"], before)
+
     def test_save_new_fold_zero_and_append_confirmation(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "new.crs"

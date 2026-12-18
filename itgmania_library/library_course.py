@@ -52,9 +52,12 @@ def course_song_line(course_path: str, difficulty: str,
 def course_song_lines(rows: list[dict]) -> list[str]:
     """Format generated lines from chart rows (Proposal 0038).
 
-    Per row: an optional #GAINSECONDS line, an optional canonical
-    #MODS line when the row carries timed attacks, and the #SONG
-    line. Rows read settings through row_entry_settings, so a
+    Per row: an optional #GAINSECONDS line and the #SONG line.
+    Timed attacks are parsed, counted, and carried through on
+    opened entries in stage 1; generating canonical #MODS lines
+    for generated rows is stage 2 (Proposal 0038), so attacks
+    on a generated row write nothing here. Rows read settings
+    through row_entry_settings, so a
     row with no _entry_settings key generates today's single
     line byte-identical.
     """
@@ -64,8 +67,6 @@ def course_song_lines(rows: list[dict]) -> list[str]:
         if settings.gain is not None:
             lines.append(
                 f"#GAINSECONDS:{format_course_gain(settings.gain)};")
-        if settings.attacks:
-            lines.append(_canonical_mods_line(settings.attacks))
         lines.append(course_song_line(
             row["Course path"], row["Difficulty"], settings))
     return lines
@@ -291,15 +292,6 @@ def _third_field_text(settings) -> str:
     return ", ".join(parts)
 
 
-def _canonical_mods_line(attacks) -> str:
-    """One canonical #MODS directive for generated rows."""
-    groups = []
-    for attack in attacks:
-        groups.append(
-            f"TIME={format_course_gain(attack.start)}"
-            f":LEN={format_course_gain(attack.length)}"
-            f":MODS={attack.mods}")
-    return "#MODS:" + ":".join(groups) + ";"
 
 
 def entry_settings_summary(row: dict) -> str:
@@ -1520,6 +1512,11 @@ def _tokenize_third_field(text, span, base):
             char = text[cursor]
             if in_comment:
                 if char == "\n":
+                    # The game keeps the newline ending a comment
+                    # in the token text, so a comment splitting a
+                    # word does not join it: showcou//c<LF>rse is
+                    # a mod, not the keyword (PR #398 panel).
+                    significant.append((char, cursor))
                     in_comment = False
                 cursor += 1
                 continue
@@ -1592,7 +1589,9 @@ def _parse_attack_directive(text, directive):
 
     Effective attacks follow the engine: TIME/LEN persist
     across groups within the directive, END= converts at the
-    completing MODS=, the no-TIME sentinel is -10000 (displayed
+    completing MODS= into that persistent length (END=-9999 is
+    the engine's unset sentinel and converts nothing), the
+    no-TIME sentinel is -10000 (displayed
     as start 0, but END=10 alone yields length 10010),
     non-positive length clamps to 0, and a mods value is cut
     at a second '='. Clean means terminated, no comment or
@@ -1610,7 +1609,9 @@ def _parse_attack_directive(text, directive):
     attacks = []
     start = -10000.0
     length = 0.0
-    end_value = None
+    # The engine's unset END sentinel; an explicit END=-9999
+    # therefore leaves the current length alone.
+    end_value = -9999.0
     last_mods_index = -1
     for index, span in enumerate(fields):
         field_text = _strip_course_comments(text[span[0]:span[1]])
@@ -1633,15 +1634,17 @@ def _parse_attack_directive(text, directive):
             end_value = engine_string_to_float(value)
         else:
             last_mods_index = index
-            attack_length = length
-            if end_value is not None:
-                attack_length = end_value - start
-                end_value = None
-            if attack_length <= 0:
-                attack_length = 0.0
+            if end_value != -9999.0:
+                # END converts into the persistent length, so a
+                # later group with no LEN/END inherits it, as in
+                # the engine (PR #398 panel).
+                length = end_value - start
+                end_value = -9999.0
+            if length <= 0:
+                length = 0.0
             attacks.append(TimedAttack(
                 start=_float32(0.0 if start == -10000.0 else start),
-                length=_float32(attack_length),
+                length=_float32(length),
                 mods=_canonical_join(value)))
     if last_mods_index != len(fields) - 1:
         clean = False
@@ -2230,10 +2233,37 @@ def _rewrite_third_field(node, settings) -> str:
             removal_spans.append((comma_start, comma_end))
     merged = []
     for start, end in sorted(removal_spans):
-        if merged and start <= merged[-1][1]:
+        # Merge across a space/tab-only gap too (the space
+        # before a removed token's comma); a gap holding a
+        # comment keeps the spans separate so it stands.
+        if merged and (start <= merged[-1][1] or all(
+                char in " \t"
+                for char in node.raw[merged[-1][1]:start])):
             merged[-1] = (merged[-1][0], max(merged[-1][1], end))
         else:
             merged.append((start, end))
+    if appends:
+        field_start, field_end = fields[2]
+        insert_at = _last_significant(
+            node.raw, field_start, field_end)
+        # A trailing empty token ("noshowcourse , ") puts the
+        # insertion point inside the merged removal of the last
+        # significant token and its following comma. Replace
+        # that removal with the appended settings plus the
+        # separator suffix it carried, instead of emitting an
+        # insertion overlapping a deletion (PR #398 panel).
+        containing = [
+            (start, end) for start, end in merged
+            if start < insert_at < end]
+        if containing:
+            start, end = containing[0]
+            suffix = node.raw[insert_at:end]
+            if not all(char in " \t," for char in suffix):
+                suffix = ""
+            spans.append(
+                (start, end, ", ".join(appends) + suffix))
+            merged.remove((start, end))
+            appends = []
     spans.extend((start, end, "") for start, end in merged)
     if appends:
         field_start, field_end = fields[2]
@@ -2321,10 +2351,6 @@ def _ordered_pieces(document: CourseDocument, rows: list,
                 generated.append(
                     f"#GAINSECONDS:"
                     f"{format_course_gain(settings.gain)};"
-                    + document.newline)
-            if settings.attacks:
-                generated.append(
-                    _canonical_mods_line(settings.attacks)
                     + document.newline)
         prefix_deletions = list(meter_deletions) + gain_deletions
         items = []

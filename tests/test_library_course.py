@@ -1577,6 +1577,16 @@ class EntrySettingsTests(unittest.TestCase):
             raw, 0, data.EntrySettings(award=3))
         self.assertIn(b"#SONG:Pack/Alpha:Hard:award3;", out)
         self.assertNotIn(b"//c", out)
+        # The newline ending a comment stays in the token, so a
+        # comment splitting a word does not join it (PR #398).
+        for third, check in [
+                ("showcou//c\nrse", ("secret", None)),
+                ("nodiff//c\nicult", ("no_difficult", False))]:
+            settings = self._settings(third)
+            self.assertEqual(getattr(settings, check[0]), check[1])
+            self.assertEqual(settings.mods, third.replace("//c", ""))
+        self.assertEqual(self._settings("2//c\nx").mods, "2\nx")
+        self.assertEqual(self._settings("award1//c\n2").award, 1)
 
     def test_secret_defaults_and_normalize_mods(self):
         for path, expected in [
@@ -1663,6 +1673,42 @@ class EntrySettingsTests(unittest.TestCase):
         out = self._serialize_with(raw, 0, data.EntrySettings(
             mods="showcours\\e, wave"))
         self.assertIn(b"showcours\\e, wave;", out)
+
+    def test_trailing_empty_token_removal_plus_append(self):
+        # Removing the last significant token while appending
+        # another setting, with a trailing ", " empty token,
+        # must not overlap rewrites (PR #398 panel crash).
+        cases = [
+            ("noshowcourse , ", data.EntrySettings(award=1),
+             b"#SONG:Pack/Alpha:Hard:award1 ;"),
+            ("nodifficult, ", data.EntrySettings(award=1),
+             b"#SONG:Pack/Alpha:Hard:award1 ;"),
+            ("award2, ", data.EntrySettings(mods="x"),
+             b"#SONG:Pack/Alpha:Hard:x ;"),
+            ("2x, ", data.EntrySettings(award=1),
+             b"#SONG:Pack/Alpha:Hard:award1 ;"),
+            ("a,showcourse, ",
+             data.EntrySettings(mods="a", award=1),
+             b"#SONG:Pack/Alpha:Hard:a,award1 ;"),
+        ]
+        for third, settings, expected in cases:
+            with self.subTest(third=third):
+                raw = ("#COURSE:T;\n#SONG:Pack/Alpha:Hard:"
+                       f"{third};\n").encode()
+                document, rows = _open(raw)
+                rows[0]["_entry_settings"] = settings
+                out = data.serialize_course_document(
+                    document, rows, document.title)
+                self.assertIn(expected, out)
+                # The effect snapshot derives the same pieces.
+                data.effect_snapshot(document, rows)
+                _doc, reparsed = _open(out)
+                self.assertEqual(
+                    reparsed[0]["_entry_settings"].award,
+                    settings.award)
+                self.assertEqual(
+                    reparsed[0]["_entry_settings"].mods,
+                    settings.mods)
 
     def test_insert_fields_into_short_entries(self):
         cases = [
@@ -1926,6 +1972,43 @@ class EntrySettingsTests(unittest.TestCase):
         attack = rows[1]["_entry_settings"].attacks[0]
         self.assertEqual(attack.start, 0.0)
         self.assertEqual(attack.length, 10010.0)
+        # END converts into the persistent length; a later
+        # group with no LEN/END inherits it (PR #398 panel).
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+               b"#MODS:TIME=10:END=15:MODS=a:"
+               b"TIME=20:MODS=b;\n"
+               b"#SONG:Pack/Beta:Medium:;\n")
+        _doc, rows = _open(raw)
+        self.assertEqual(
+            [(a.start, a.length)
+             for a in rows[1]["_entry_settings"].attacks],
+            [(10.0, 5.0), (20.0, 5.0)])
+        # END=-9999 is the unset sentinel: LEN stands.
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+               b"#MODS:TIME=5:LEN=7:END=-9999:MODS=a;\n"
+               b"#SONG:Pack/Beta:Medium:;\n")
+        _doc, rows = _open(raw)
+        attack = rows[1]["_entry_settings"].attacks[0]
+        self.assertEqual((attack.start, attack.length), (5.0, 7.0))
+        # Stage 1 generates no canonical #MODS line for a
+        # generated row carrying attacks; that is stage 2.
+        row = {"Course path": "Pack/Alpha", "Difficulty": "Hard",
+               "_entry_settings": data.EntrySettings(
+                   attacks=(data.TimedAttack(10.0, 5.0, "wave"),))}
+        self.assertEqual(
+            data.course_song_lines([row]),
+            ["#SONG:Pack/Alpha:Hard:;"])
+        document, rows = _open(
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n")
+        fresh = {"Pack": "Pack", "Title": "Beta",
+                 "Course path": "Pack/Beta",
+                 "Difficulty": "Medium", "_queue_id": 98,
+                 "_entry_settings": data.EntrySettings(
+                     attacks=(data.TimedAttack(
+                         10.0, 5.0, "wave"),))}
+        out = data.serialize_course_document(
+            document, rows + [fresh], document.title)
+        self.assertNotIn(b"#MODS", out)
 
     def test_validate_backstop_concrete_only(self):
         row = {"Course path": "Pack/Alpha", "Difficulty": "Hard",

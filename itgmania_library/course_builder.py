@@ -1718,13 +1718,18 @@ class CourseBuilder:
                 getattr(self, "_details", None))
         row = dict(self.entries[index])
         row["_entry_settings"] = settings
-        self.entries[index] = row
         if old_snapshot is not None:
+            # Snapshot the prospective queue before assigning, so
+            # a failure cannot leave a half-applied row behind
+            # (PR #398 panel).
+            prospective = list(self.entries)
+            prospective[index] = row
             new_snapshot = effect_snapshot(
-                document, self.entries,
+                document, prospective,
                 getattr(self, "_details", None))
             self._effect_baseline = adjust_entry_effect_baseline(
                 self._effect_baseline, old_snapshot, new_snapshot)
+        self.entries[index] = row
         self.refresh_queue([index])
         if self.tree is not None:
             self.tree.focus_set()
