@@ -2074,6 +2074,18 @@ class CourseBuilder:
         else:
             self.save_new()
 
+    def _queued_attack_count(self):
+        """Timed attacks riding on queue rows (Proposal 0038).
+
+        Generated lines cannot write them yet (stage 2), so
+        append and save-new from a fresh queue would drop them
+        silently without a confirmation; saving an opened
+        document preserves their original text instead.
+        """
+        return sum(
+            len(row_entry_settings(row).attacks)
+            for row in self.entries)
+
     def _serialized_bytes(self, title):
         if getattr(self, "_document", None) is not None:
             return serialize_course_document(
@@ -2186,6 +2198,18 @@ class CourseBuilder:
                         "Save there anyway?",
                         parent=self.window):
                 return
+        if getattr(self, "_document", None) is None:
+            attacks = self._queued_attack_count()
+            if attacks and not messagebox.askyesno(
+                    "Timed attacks will not be written",
+                    f"This queue carries {attacks} timed "
+                    f"attack{'s' if attacks != 1 else ''}, and "
+                    "writing timed attacks from a queued entry "
+                    "is not supported yet, so they will not be "
+                    "written to that file. They stay in the "
+                    "builder.\n\nSave anyway?",
+                    parent=self.window):
+                return
         data = self._serialized_bytes(title)
         try:
             write_course_bytes_atomically(data, path)
@@ -2267,19 +2291,41 @@ class CourseBuilder:
                 "charts to the queue and Save instead.",
                 parent=self.window)
             return
-        if (getattr(self, "_details", CourseDetails())
-                != CourseDetails()
-                or document_has_anchored_gain(
-                    getattr(self, "_document", None))) \
-                and not messagebox.askyesno(
-                    "Details will not be appended",
-                    "Appending writes the queued charts only; the "
-                    "course details set in this dialog will not be "
-                    "written to that file. They stay in the builder, "
-                    "so they can still be saved as a new course.\n\n"
-                    "Append the charts anyway?",
+        details_lost = (
+            getattr(self, "_details", CourseDetails())
+            != CourseDetails()
+            or document_has_anchored_gain(
+                getattr(self, "_document", None)))
+        attacks = self._queued_attack_count()
+        if details_lost or attacks:
+            reasons = []
+            if details_lost:
+                reasons.append(
+                    "the course details set in this dialog will "
+                    "not be written to that file")
+            if attacks:
+                reasons.append(
+                    f"the {attacks} timed "
+                    f"attack{'s' if attacks != 1 else ''} on this "
+                    "queue will not be written, because writing "
+                    "timed attacks from a queued entry is not "
+                    "supported yet")
+            title = (
+                "Some settings will not be appended"
+                if details_lost and attacks else
+                "Details will not be appended" if details_lost
+                else "Timed attacks will not be appended")
+            if not messagebox.askyesno(
+                    title,
+                    "Appending writes the queued charts only; "
+                    + "; ".join(reasons)
+                    + (". They stay in the builder, so they can "
+                       "still be saved as a new course.\n\n"
+                       if details_lost and not attacks else
+                       ". They stay in the builder.\n\n")
+                    + "Append the charts anyway?",
                     parent=self.window):
-            return
+                return
 
         try:
             with open(path, "rb") as handle:

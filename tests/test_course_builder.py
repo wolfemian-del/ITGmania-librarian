@@ -2797,6 +2797,64 @@ class CourseBuilderEntrySettingsTests(unittest.TestCase):
             self.assertIn(b"noshowcourse", data)
             self.assertNotIn(b"#GAINSECONDS:45;", data)
 
+    def test_dropped_attacks_warn_on_append_and_save_new(self):
+        # Generated lines cannot write timed attacks yet, so
+        # append and save-new from a fresh queue confirm first
+        # instead of dropping them silently (PR #398 panel).
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "target.crs"
+            target.write_bytes(
+                b"#COURSE:Target;\n#SONG:Pack/Alpha:Hard:;\n")
+            path = Path(directory) / "new.crs"
+            row = dict(_open_library()[1])
+            row["_entry_settings"] = library_course.EntrySettings(
+                attacks=(library_course.TimedAttack(
+                    start=5.0, length=3.0, mods="wave"),))
+            builder = self._builder([row])
+            builder.title_var.set("New")
+            mock_fd = Mock(
+                askopenfilename=Mock(return_value=str(target)),
+                asksaveasfilename=Mock(return_value=str(path)))
+            mock_mb = Mock()
+            mock_mb.askyesno.return_value = False
+            with patch.object(course_builder, "filedialog", mock_fd), \
+                    patch.object(course_builder, "messagebox", mock_mb):
+                builder.append_to_existing()
+                self.assertNotIn(b"Pack/Beta", target.read_bytes())
+                builder.save_new()
+                self.assertFalse(path.exists())
+                titles = [call[0][0] for call in
+                          mock_mb.askyesno.call_args_list]
+                self.assertEqual(titles, [
+                    "Timed attacks will not be appended",
+                    "Timed attacks will not be written"])
+                # Accepting writes the charts, attacks omitted.
+                mock_mb.askyesno.return_value = True
+                builder.append_to_existing()
+                builder.save_new()
+            self.assertIn(b"Pack/Beta", target.read_bytes())
+            self.assertNotIn(b"#MODS", target.read_bytes())
+            self.assertIn(b"Pack/Beta", path.read_bytes())
+            self.assertNotIn(b"#MODS", path.read_bytes())
+            # Saving an opened document preserves attacks in
+            # its original text, so no warning there.
+            opened = Path(directory) / "opened.crs"
+            opened.write_bytes(
+                b"#COURSE:Opened;\n"
+                b"#MODS:TIME=5:LEN=3:MODS=wave;\n"
+                b"#SONG:Pack/Alpha:Hard:;\n")
+            builder = self._builder()
+            self._open(builder, opened)
+            copy = Path(directory) / "copy.crs"
+            mock_fd = Mock(
+                asksaveasfilename=Mock(return_value=str(copy)))
+            mock_mb = Mock()
+            with patch.object(course_builder, "filedialog", mock_fd), \
+                    patch.object(course_builder, "messagebox", mock_mb):
+                builder.save_as()
+            mock_mb.askyesno.assert_not_called()
+            self.assertIn(b"#MODS:TIME=5", copy.read_bytes())
+
     def test_reload_preserves_settings_across_classification(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "mine.crs"

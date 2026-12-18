@@ -1710,6 +1710,88 @@ class EntrySettingsTests(unittest.TestCase):
                     reparsed[0]["_entry_settings"].mods,
                     settings.mods)
 
+    def test_append_reuses_trailing_comma_and_comment_surgery(self):
+        # Retaining the last token while appending reuses the
+        # trailing comma instead of doubling it (PR #398).
+        cases = [
+            ("noshowcourse , ",
+             data.EntrySettings(secret="hide", award=1),
+             b"#SONG:Pack/Alpha:Hard:noshowcourse , award1 ;"),
+            ("2x,", data.EntrySettings(mods="2x", award=1),
+             b"#SONG:Pack/Alpha:Hard:2x, award1;"),
+            ("reverse, noshowcourse,",
+             data.EntrySettings(mods="reverse", award=1),
+             b"#SONG:Pack/Alpha:Hard:reverse, award1;"),
+            ("reverse, noshowcourse",
+             data.EntrySettings(mods="reverse", award=1),
+             b"#SONG:Pack/Alpha:Hard:reverse, award1;"),
+        ]
+        for third, settings, expected in cases:
+            with self.subTest(third=third):
+                raw = ("#COURSE:T;\n#SONG:Pack/Alpha:Hard:"
+                       f"{third};\n").encode()
+                out = self._serialize_with(raw, 0, settings)
+                self.assertIn(expected, out)
+        # Comment-split tokens with several families changing
+        # at once: no crash, no fused token, re-reads as the
+        # target (PR #398 panel fuzz family).
+        cases = [
+            ("awar//c\nd2",
+             data.EntrySettings(
+                 secret="hide", award=1, mods="award")),
+            ("sh//c\nowcourse", data.EntrySettings(award=5)),
+            ("nodifficult//c\n", data.EntrySettings(award=1)),
+            ("showcou//c\nrse, reverse",
+             data.EntrySettings(
+                 secret="show", mods="reverse", award=5)),
+            ("award2//c\n, reverse",
+             data.EntrySettings(
+                 secret="hide", mods="reverse", award=5)),
+            # Surgery cannot place these appends cleanly; the
+            # verified fallback regenerates the third field.
+            ("award2//c\n, award//c\n2",
+             data.EntrySettings(
+                 no_difficult=True, award=5, mods="award")),
+        ]
+        for third, settings in cases:
+            with self.subTest(third=third):
+                raw = ("#COURSE:T;\n#SONG:Pack/Alpha:Hard:"
+                       f"{third};\n").encode()
+                document, rows = _open(raw)
+                rows[0]["_entry_settings"] = settings
+                out = data.serialize_course_document(
+                    document, rows, document.title)
+                data.effect_snapshot(document, rows)
+                _doc, reparsed = _open(out)
+                got = reparsed[0]["_entry_settings"]
+                self.assertEqual(
+                    (got.secret, got.no_difficult, got.award,
+                     got.mods),
+                    (settings.secret, settings.no_difficult,
+                     settings.award, settings.mods))
+        # Unterminated, surgery cannot place the appends and
+        # the verified fallback regenerates the third field.
+        raw = (b"#COURSE:T;\n"
+               b"#SONG:Pack/Alpha:Hard:award2//c\n, award//c\n2\n")
+        out = self._serialize_with(
+            raw, 0, data.EntrySettings(
+                no_difficult=True, award=5, mods="award"))
+        _doc, reparsed = _open(out)
+        got = reparsed[0]["_entry_settings"]
+        self.assertEqual(
+            (got.no_difficult, got.award, got.mods),
+            (True, 5, "award"))
+        # The unterminated crash reproducer from the panel.
+        raw = (b"#COURSE:T;\n"
+               b"#SONG:Pack/Alpha:Hard:awar//c\nd2\n")
+        out = self._serialize_with(
+            raw, 0, data.EntrySettings(
+                secret="hide", award=1, mods="award"))
+        _doc, reparsed = _open(out)
+        self.assertEqual(reparsed[0]["_entry_settings"].award, 1)
+        self.assertEqual(
+            reparsed[0]["_entry_settings"].secret, "hide")
+
     def test_insert_fields_into_short_entries(self):
         cases = [
             (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard;\n",

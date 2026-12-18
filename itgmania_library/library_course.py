@@ -2242,6 +2242,17 @@ def _rewrite_third_field(node, settings) -> str:
             merged[-1] = (merged[-1][0], max(merged[-1][1], end))
         else:
             merged.append((start, end))
+    # Tokens still standing after removals/replacements decide
+    # the append separator: no survivor needs no comma, a
+    # trailing empty token already carries its comma (reusing
+    # it, never doubling it), anything else needs ", ".
+    surviving = [
+        index for index, token in enumerate(tokens)
+        if token.kind != "empty" and index not in removals]
+    trailing_comma = bool(
+        surviving and len(tokens) > 1
+        and tokens[-1].kind == "empty"
+        and surviving[-1] == len(tokens) - 2)
     if appends:
         field_start, field_end = fields[2]
         insert_at = _last_significant(
@@ -2252,6 +2263,10 @@ def _rewrite_third_field(node, settings) -> str:
         # that removal with the appended settings plus the
         # separator suffix it carried, instead of emitting an
         # insertion overlapping a deletion (PR #398 panel).
+        # The same holds inside a replacement span, which a
+        # comment-split token's whole-span replacement can
+        # produce ("awar//c<LF>d2" with mods replaced and a
+        # setting appended): fold the appends into it.
         containing = [
             (start, end) for start, end in merged
             if start < insert_at < end]
@@ -2264,6 +2279,14 @@ def _rewrite_third_field(node, settings) -> str:
                 (start, end, ", ".join(appends) + suffix))
             merged.remove((start, end))
             appends = []
+        else:
+            for position, (start, end, text) in enumerate(spans):
+                if start < insert_at < end:
+                    spans[position] = (
+                        start, end,
+                        text + ", " + ", ".join(appends))
+                    appends = []
+                    break
     spans.extend((start, end, "") for start, end in merged)
     if appends:
         field_start, field_end = fields[2]
@@ -2277,12 +2300,74 @@ def _rewrite_third_field(node, settings) -> str:
                     _ENTRY_TRIM).startswith("//"):
                 addition += " "
             spans.append((field_start, field_start, addition))
-        else:
+        elif not surviving:
+            # Every significant token is being removed, so the
+            # appends stand alone: no leading comma.
             spans.append((insert_at, insert_at,
-                          ", " + ", ".join(appends)))
+                          ", ".join(appends)))
+        elif trailing_comma:
+            spans.append((insert_at, insert_at,
+                          " " + ", ".join(appends)))
+        else:
+            # A removal ending at the insertion point may leave
+            # a separator comma standing before it ("reverse,
+            # noshowcourse," cleared and appended to), or may
+            # have taken the separator with it ("reverse,
+            # noshowcourse"). Only the second needs a comma.
+            separator = ", "
+            for start, end in merged:
+                if start < insert_at <= end:
+                    before = start
+                    while before > field_start and \
+                            node.raw[before - 1] in " \t":
+                        before -= 1
+                    if before > field_start and \
+                            node.raw[before - 1] == ",":
+                        separator = ""
+                    break
+            spans.append((insert_at, insert_at,
+                          separator + ", ".join(appends)))
     if not spans:
         return node.raw
-    return _apply_rewrites(node.raw, spans)
+    try:
+        result = _apply_rewrites(node.raw, spans)
+    except AssertionError:
+        result = None
+    if result is not None and _third_field_matches(result, settings):
+        return result
+    # Surgery on a comment-split token with several families
+    # changing at once can still fuse tokens or overlap spans
+    # in shapes no separator rule covers. Rather than crash or
+    # write values the game reads differently, regenerate the
+    # third field canonically; extra fields after it stand.
+    # This is reachable only where surgery already failed, so
+    # no comment preservation is lost that would have held.
+    field_start, field_end = fields[2]
+    return (node.raw[:field_start] + _third_field_text(settings)
+            + node.raw[field_end:])
+
+
+def _third_field_matches(raw, settings) -> bool:
+    """Whether raw's third field re-reads as settings.
+
+    The surgery verifier: secret, no-difficult, award, and the
+    canonical mods join must all match the target, so a fused
+    token ("ShowCourseaward5") or a swallowed separator is
+    caught before it is written.
+    """
+    directives = _scan_directives(raw)
+    if not directives:
+        return False
+    fields = _directive_fields(raw, directives[0])
+    if len(fields) < 3:
+        return False
+    tokens = _tokenize_third_field(raw, fields[2], 0)
+    secret, no_difficult, award, mods = _third_field_settings(tokens)
+    return (
+        secret == settings.secret
+        and no_difficult == settings.no_difficult
+        and award == settings.award
+        and mods == _canonical_join(settings.mods))
 
 
 def _ordered_pieces(document: CourseDocument, rows: list,
