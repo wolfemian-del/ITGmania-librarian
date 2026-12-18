@@ -1512,3 +1512,659 @@ class CourseDetailsPinTests(unittest.TestCase):
         new = ({("entry", 0): (0.0, ())}, "Nonstop")
         adjusted = data.adjust_effect_baseline(baseline, old, new)
         self.assertEqual(adjusted[1], "Survival")
+
+
+class EntrySettingsTests(unittest.TestCase):
+    """Proposal 0038 stage 1: parsing, surgery, gain, summary."""
+
+    def _settings(self, third):
+        _doc, rows = _open(
+            f"#COURSE:T;\n#SONG:Pack/Alpha:Hard:{third};\n".encode())
+        return rows[0]["_entry_settings"]
+
+    def _serialize_with(self, raw, index, settings, details=None):
+        document, rows = _open(raw)
+        rows[index]["_entry_settings"] = settings
+        return data.serialize_course_document(
+            document, rows, document.title, details)
+
+    def test_third_field_parsing_engine_rules(self):
+        cases = [
+            ("showcourse, noshowcourse", "show"),
+            ("noshowcourse, showcourse", "hide"),
+            ("SHOWCOURSE", "show"),
+            ("\tshowcourse ", "show"),
+        ]
+        for third, secret in cases:
+            with self.subTest(third=third):
+                self.assertEqual(self._settings(third).secret, secret)
+        for third, award in [
+                ("award2, award5", 2), ("award0", 0),
+                ("awardx", 0), ("award2147483648", 0),
+                ("award2x", 2), ("award-5", None), ("award", None)]:
+            with self.subTest(third=third):
+                self.assertEqual(self._settings(third).award, award)
+        self.assertEqual(self._settings("award").mods, "award")
+        self.assertTrue(self._settings("nodifficult").no_difficult)
+        # Exact trim set and no backslash unescaping: these are mods.
+        for third in ("\vshowcourse", "\fshowcourse",
+                      "\u00a0showcourse", "showcours\\e"):
+            with self.subTest(third=repr(third)):
+                settings = self._settings(third)
+                self.assertIsNone(settings.secret)
+                self.assertEqual(settings.mods, third)
+
+    def test_comment_aware_commas_and_comment_inside_token(self):
+        settings = self._settings("2x // a, b")
+        self.assertEqual(settings.mods, "2x")
+        raw = (b"#COURSE:T;\n"
+               b"#SONG:Pack/Alpha:Hard:2x // a, b;\n")
+        out = self._serialize_with(
+            raw, 0, data.EntrySettings(mods="wave"))
+        self.assertIn(b"#SONG:Pack/Alpha:Hard:wave; // a, b;", out)
+        out = self._serialize_with(raw, 0, data.EntrySettings())
+        self.assertIn(b"#SONG:Pack/Alpha:Hard:; // a, b;", out)
+        # Comment inside a token: reads award2, preserved when
+        # unchanged, whole span spent when award changes.
+        raw = (b"#COURSE:T;\n"
+               b"#SONG:Pack/Alpha:Hard:award//c\n2;\n")
+        document, rows = _open(raw)
+        self.assertEqual(rows[0]["_entry_settings"].award, 2)
+        self.assertEqual(
+            data.serialize_course_document(
+                document, rows, document.title), raw)
+        out = self._serialize_with(
+            raw, 0, data.EntrySettings(award=3))
+        self.assertIn(b"#SONG:Pack/Alpha:Hard:award3;", out)
+        self.assertNotIn(b"//c", out)
+        # The newline ending a comment stays in the token, so a
+        # comment splitting a word does not join it (PR #398).
+        for third, check in [
+                ("showcou//c\nrse", ("secret", None)),
+                ("nodiff//c\nicult", ("no_difficult", False))]:
+            settings = self._settings(third)
+            self.assertEqual(getattr(settings, check[0]), check[1])
+            self.assertEqual(settings.mods, third.replace("//c", ""))
+        self.assertEqual(self._settings("2//c\nx").mods, "2\nx")
+        self.assertEqual(self._settings("award1//c\n2").award, 1)
+
+    def test_secret_defaults_and_normalize_mods(self):
+        for path, expected in [
+                ("Pack/Alpha", "shown"), ("*", "hidden"),
+                ("Pack/*", "hidden"), ("Pack/foo*", "hidden"),
+                ("BEST1", "shown"), ("BESTfoo", "shown"),
+                ("best1", "shown")]:
+            with self.subTest(path=path):
+                self.assertEqual(
+                    data.entry_secret_default(path), expected)
+        canonical, error = data.normalize_entry_mods(
+            " Reverse , ,2x ")
+        self.assertEqual((canonical, error), ("Reverse, 2x", None))
+        for text in ("\u00a0showcourse", "\vshowcourse"):
+            canonical, error = data.normalize_entry_mods(text)
+            self.assertIsNone(error)
+            self.assertEqual(canonical, text)
+        for text, needle in [
+                ("showcourse", "Show"), ("noshowcourse", "Hide"),
+                ("nodifficult", "locked-difficulty"),
+                ("award2", "Award lives"), ("a;b", "semicolons"),
+                ("a:b", "colons"), ("a#b", "'#'"),
+                ("a//b", "comment"), ("a\\b", "backslashes")]:
+            with self.subTest(text=text):
+                canonical, error = data.normalize_entry_mods(text)
+                self.assertIsNone(canonical)
+                self.assertIn(needle, error)
+        self.assertEqual(
+            data.normalize_entry_mods("award"), ("award", None))
+        _canonical, error = data.normalize_entry_mods(
+            "wave=2", timed=True)
+        self.assertIn("truncate", error)
+
+    def test_absent_key_default_and_fresh_generation(self):
+        row = {"Course path": "Pack/Alpha", "Difficulty": "Hard"}
+        self.assertEqual(
+            data.row_entry_settings(row), data.EntrySettings())
+        self.assertEqual(
+            data.course_song_lines([row]),
+            ["#SONG:Pack/Alpha:Hard:;"])
+        self.assertNotIn("_entry_settings", row)
+        row["_entry_settings"] = data.EntrySettings(
+            secret="hide", no_difficult=True, award=0,
+            mods="reverse", gain=30.0)
+        self.assertEqual(data.course_song_lines([row]), [
+            "#GAINSECONDS:30;",
+            "#SONG:Pack/Alpha:Hard:noshowcourse, nodifficult, "
+            "award0, reverse;",
+        ])
+        # Node-less generated gain is visible to effect_snapshot.
+        document, rows = _open(
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n")
+        fresh = {"Pack": "Pack", "Title": "Beta",
+                 "Course path": "Pack/Beta",
+                 "Difficulty": "Medium", "_queue_id": 99,
+                 "_entry_settings": data.EntrySettings(gain=45.0)}
+        snapshot, course_type = data.effect_snapshot(
+            document, rows + [fresh])
+        self.assertEqual(snapshot[("queue", 99)][0], 45.0)
+        # Append writes settings honestly.
+        addition = data.course_append_bytes(
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n",
+            data.course_song_lines([row]))
+        self.assertIn(b"#GAINSECONDS:30;", addition)
+        self.assertIn(b"noshowcourse", addition)
+
+    def test_token_surgery_preserves_and_removes_shadowed(self):
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:"
+               b"showcourse, noshowcourse, reverse:extra;\n")
+        out = self._serialize_with(raw, 0, data.EntrySettings(
+            mods="reverse"))
+        self.assertIn(
+            b"#SONG:Pack/Alpha:Hard:reverse:extra;", out)
+        # Append before a trailing comment; extra fields kept.
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:"
+               b"reverse // note:extra;\n")
+        out = self._serialize_with(raw, 0, data.EntrySettings(
+            secret="hide", mods="reverse"))
+        self.assertIn(
+            b"reverse, noshowcourse; // note:extra;", out)
+        # Backslash spelling in an untouched token survives.
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:"
+               b"showcours\\e, reverse;\n")
+        out = self._serialize_with(raw, 0, data.EntrySettings(
+            mods="showcours\\e, wave"))
+        self.assertIn(b"showcours\\e, wave;", out)
+
+    def test_trailing_empty_token_removal_plus_append(self):
+        # Removing the last significant token while appending
+        # another setting, with a trailing ", " empty token,
+        # must not overlap rewrites (PR #398 panel crash).
+        cases = [
+            ("noshowcourse , ", data.EntrySettings(award=1),
+             b"#SONG:Pack/Alpha:Hard:award1 ;"),
+            ("nodifficult, ", data.EntrySettings(award=1),
+             b"#SONG:Pack/Alpha:Hard:award1 ;"),
+            ("award2, ", data.EntrySettings(mods="x"),
+             b"#SONG:Pack/Alpha:Hard:x ;"),
+            ("2x, ", data.EntrySettings(award=1),
+             b"#SONG:Pack/Alpha:Hard:award1 ;"),
+            ("a,showcourse, ",
+             data.EntrySettings(mods="a", award=1),
+             b"#SONG:Pack/Alpha:Hard:a,award1 ;"),
+        ]
+        for third, settings, expected in cases:
+            with self.subTest(third=third):
+                raw = ("#COURSE:T;\n#SONG:Pack/Alpha:Hard:"
+                       f"{third};\n").encode()
+                document, rows = _open(raw)
+                rows[0]["_entry_settings"] = settings
+                out = data.serialize_course_document(
+                    document, rows, document.title)
+                self.assertIn(expected, out)
+                # The effect snapshot derives the same pieces.
+                data.effect_snapshot(document, rows)
+                _doc, reparsed = _open(out)
+                self.assertEqual(
+                    reparsed[0]["_entry_settings"].award,
+                    settings.award)
+                self.assertEqual(
+                    reparsed[0]["_entry_settings"].mods,
+                    settings.mods)
+
+    def test_append_reuses_trailing_comma_and_comment_surgery(self):
+        # Retaining the last token while appending reuses the
+        # trailing comma instead of doubling it (PR #398).
+        cases = [
+            ("noshowcourse , ",
+             data.EntrySettings(secret="hide", award=1),
+             b"#SONG:Pack/Alpha:Hard:noshowcourse , award1 ;"),
+            ("2x,", data.EntrySettings(mods="2x", award=1),
+             b"#SONG:Pack/Alpha:Hard:2x, award1;"),
+            ("reverse, noshowcourse,",
+             data.EntrySettings(mods="reverse", award=1),
+             b"#SONG:Pack/Alpha:Hard:reverse, award1;"),
+            ("reverse, noshowcourse",
+             data.EntrySettings(mods="reverse", award=1),
+             b"#SONG:Pack/Alpha:Hard:reverse, award1;"),
+        ]
+        for third, settings, expected in cases:
+            with self.subTest(third=third):
+                raw = ("#COURSE:T;\n#SONG:Pack/Alpha:Hard:"
+                       f"{third};\n").encode()
+                out = self._serialize_with(raw, 0, settings)
+                self.assertIn(expected, out)
+        # Comment-split tokens with several families changing
+        # at once: no crash, no fused token, re-reads as the
+        # target (PR #398 panel fuzz family).
+        cases = [
+            ("awar//c\nd2",
+             data.EntrySettings(
+                 secret="hide", award=1, mods="award")),
+            ("sh//c\nowcourse", data.EntrySettings(award=5)),
+            ("nodifficult//c\n", data.EntrySettings(award=1)),
+            ("showcou//c\nrse, reverse",
+             data.EntrySettings(
+                 secret="show", mods="reverse", award=5)),
+            ("award2//c\n, reverse",
+             data.EntrySettings(
+                 secret="hide", mods="reverse", award=5)),
+            # Surgery cannot place these appends cleanly; the
+            # verified fallback regenerates the third field.
+            ("award2//c\n, award//c\n2",
+             data.EntrySettings(
+                 no_difficult=True, award=5, mods="award")),
+        ]
+        for third, settings in cases:
+            with self.subTest(third=third):
+                raw = ("#COURSE:T;\n#SONG:Pack/Alpha:Hard:"
+                       f"{third};\n").encode()
+                document, rows = _open(raw)
+                rows[0]["_entry_settings"] = settings
+                out = data.serialize_course_document(
+                    document, rows, document.title)
+                data.effect_snapshot(document, rows)
+                _doc, reparsed = _open(out)
+                got = reparsed[0]["_entry_settings"]
+                self.assertEqual(
+                    (got.secret, got.no_difficult, got.award,
+                     got.mods),
+                    (settings.secret, settings.no_difficult,
+                     settings.award, settings.mods))
+        # Unterminated, surgery cannot place the appends and
+        # the verified fallback regenerates the third field.
+        raw = (b"#COURSE:T;\n"
+               b"#SONG:Pack/Alpha:Hard:award2//c\n, award//c\n2\n")
+        out = self._serialize_with(
+            raw, 0, data.EntrySettings(
+                no_difficult=True, award=5, mods="award"))
+        _doc, reparsed = _open(out)
+        got = reparsed[0]["_entry_settings"]
+        self.assertEqual(
+            (got.no_difficult, got.award, got.mods),
+            (True, 5, "award"))
+        # The fallback rebuild preserves comments and
+        # spelling outside changed tokens; only a changed
+        # token's own comment is spent (PR #398 panel).
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:"
+               b"award2//c\n, // keep\n, Reverse;\n")
+        document, rows = _open(raw)
+        node = rows[0]["_course_entry"]
+        rebuilt = data._rebuild_third_field(
+            node, data.EntrySettings(
+                award=5, mods="Reverse"))
+        self.assertIn("// keep", rebuilt)
+        self.assertIn("Reverse", rebuilt)
+        self.assertIn("award5", rebuilt)
+        # Adjacent removals across line breaks leave no
+        # empty slot between commas (PR #398 panel nit).
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:"
+               b"reverse,\nshowcourse,\nnodifficult;\n")
+        out = self._serialize_with(
+            raw, 0, data.EntrySettings(
+                mods="reverse", award=1))
+        self.assertIn(b":reverse,\naward1;", out)
+        self.assertNotIn(b",\n,", out)
+        # The unterminated crash reproducer from the panel.
+        raw = (b"#COURSE:T;\n"
+               b"#SONG:Pack/Alpha:Hard:awar//c\nd2\n")
+        out = self._serialize_with(
+            raw, 0, data.EntrySettings(
+                secret="hide", award=1, mods="award"))
+        _doc, reparsed = _open(out)
+        self.assertEqual(reparsed[0]["_entry_settings"].award, 1)
+        self.assertEqual(
+            reparsed[0]["_entry_settings"].secret, "hide")
+
+    def test_insert_fields_into_short_entries(self):
+        cases = [
+            (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard;\n",
+             b"#SONG:Pack/Alpha:Hard:noshowcourse;"),
+            (b"#COURSE:T;\n#SONG:Pack/Alpha;\n",
+             b"#SONG:Pack/Alpha::noshowcourse;"),
+            (b"#COURSE:T;\n#SONG;\n",
+             b"#SONG:Pack/Alpha:Hard:noshowcourse;"),
+            (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard // note\n"
+             b"#SONG:Pack/Beta:Medium:;\n",
+             b"#SONG:Pack/Alpha:Hard:noshowcourse; // note"),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                document, rows = _open(raw)
+                # Colon-less regeneration uses node fields, which
+                # are empty there; seed them as resolve would not.
+                if b"#SONG;" in raw:
+                    node = rows[0]["_course_entry"]
+                    import dataclasses
+                    rows[0]["_course_entry"] = dataclasses.replace(
+                        node, path="Pack/Alpha", difficulty="Hard")
+                rows[0]["_entry_settings"] = data.EntrySettings(
+                    secret="hide")
+                out = data.serialize_course_document(
+                    document, rows, document.title)
+                self.assertIn(expected, out)
+
+    def test_gain_rewrite_clear_insert(self):
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+               b"#GAINSECONDS:10;\n#GAINSECONDS;\n"
+               b"#SONG:Pack/Beta:Medium:;\n")
+        document, rows = _open(raw)
+        self.assertEqual(rows[1]["_entry_settings"].gain, 0.0)
+        out = self._serialize_with(
+            raw, 1, data.EntrySettings(gain=25.0))
+        self.assertIn(b"#GAINSECONDS:10;\n#GAINSECONDS:25;", out)
+        out = self._serialize_with(raw, 1, data.EntrySettings())
+        self.assertNotIn(b"GAINSECONDS", out)
+        # Negative/junk read as written 0.
+        for spelling in (b"-5", b"junk"):
+            raw2 = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+                    b"#GAINSECONDS:" + spelling + b";\n"
+                    b"#SONG:Pack/Beta:Medium:;\n")
+            _doc, rows2 = _open(raw2)
+            self.assertEqual(rows2[1]["_entry_settings"].gain, 0.0)
+        # Insertion after a comment directly above the song.
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+               b"// about Beta\n#SONG:Pack/Beta:Medium:;\n")
+        out = self._serialize_with(
+            raw, 1, data.EntrySettings(gain=30.0))
+        self.assertIn(
+            b"// about Beta\n#GAINSECONDS:30;\n"
+            b"#SONG:Pack/Beta:Medium:;", out)
+        # Clear ranges: shared line keeps the rest; CRLF/CR alone.
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+               b"#GAINSECONDS:30; #SONG:Pack/Beta:Medium:;\n")
+        out = self._serialize_with(raw, 1, data.EntrySettings())
+        self.assertIn(b" #SONG:Pack/Beta:Medium:;", out)
+        self.assertNotIn(b"GAINSECONDS", out)
+        for newline in (b"\r\n", b"\r", b"\n"):
+            raw = newline.join([
+                b"#COURSE:T;", b"#SONG:Pack/Alpha:Hard:;",
+                b"#GAINSECONDS:30;", b"#SONG:Pack/Beta:Medium:;",
+                b""])
+            out = self._serialize_with(
+                raw, 1, data.EntrySettings())
+            self.assertNotIn(b"GAINSECONDS", out)
+            self.assertNotIn(newline + newline, out)
+
+    def test_duplicate_clear_and_cross_mechanism_union(self):
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+               b"#GAINSECONDS:30;\n#SONG:Pack/Beta:Medium:;\n")
+        document, rows = _open(raw)
+        import dataclasses
+        copy = dict(rows[1])
+        node = copy["_course_entry"]
+        copy["_course_entry"] = dataclasses.replace(
+            node, entry_id=99, following_hash=None, generated=True)
+        copy["_entry_settings"] = data.EntrySettings()
+        out = data.serialize_course_document(
+            document, rows + [copy], document.title)
+        self.assertEqual(out.count(b"#GAINSECONDS:30;"), 1)
+        # Gain clear overlapping meter clear through a comment
+        # crossing a line break serializes and snapshots.
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+               b"#METER:Regular:7 // c\n;\n"
+               b"#GAINSECONDS:30;\n#SONG:Pack/Beta:Medium:;\n")
+        document, rows = _open(raw)
+        rows[1]["_entry_settings"] = data.EntrySettings()
+        out = data.serialize_course_document(
+            document, rows, document.title,
+            data.CourseDetails(meter=None))
+        self.assertNotIn(b"#METER", out)
+        self.assertNotIn(b"GAINSECONDS", out)
+        data.effect_snapshot(
+            document, rows, data.CourseDetails(meter=None))
+
+    def test_criteria_summary_and_no_rewrites(self):
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+               b"#GAINSECONDS:30;\n"
+               b"#MODS:TIME=10:LEN=5:MODS=wave;\n"
+               b"#SONGSELECT:METER=10;\n"
+               b"#SONG:Pack/Beta:Medium:;\n")
+        document, rows = _open(raw)
+        self.assertEqual(
+            data.entry_settings_summary(rows[1]),
+            "gain 30s for later songs · 1 timed attack · "
+            "preserved")
+        self.assertNotIn("_entry_settings", rows[1])
+        # Even a stray settings value derives no rewrites.
+        rows[1]["_entry_settings"] = data.EntrySettings()
+        self.assertEqual(
+            data.serialize_course_document(
+                document, rows, document.title), raw)
+        raw = (b"#COURSE:T;\n#MODS:reverse;\n"
+               b"#SONGSELECT:METER=10;\n")
+        _doc, rows = _open(raw)
+        self.assertEqual(
+            data.entry_settings_summary(rows[0]),
+            "preserved #MODS · preserved")
+        raw = b"#COURSE:T;\n#SONGSELECT:METER=10;\n"
+        _doc, rows = _open(raw)
+        self.assertEqual(data.entry_settings_summary(rows[0]), "")
+
+    def test_pack_foo_star_classification_and_bound(self):
+        for path, classification in [
+                ("Pack/foo*", "random-pick"),
+                ("Pack/*", "random-pick"),
+                ("foo*", "unresolved"), ("/foo*", "unresolved"),
+                ("a/b/c*", "unresolved"), ("BEST", "unresolved"),
+                ("BESTfoo", "unresolved"),
+                ("Pack//foo*", "unresolved")]:
+            with self.subTest(path=path):
+                _doc, rows = _open(
+                    f"#COURSE:T;\n#SONG:{path}:Hard:;\n".encode())
+                self.assertEqual(
+                    rows[0]["_course_entry"].classification,
+                    classification)
+
+    def test_unchanged_and_edited_back_byte_identical(self):
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:"
+               b"showcourse, award2, reverse;\n"
+               b"#GAINSECONDS:30;\n#SONG:Pack/Beta:Medium:;\n")
+        document, rows = _open(raw)
+        self.assertEqual(
+            data.serialize_course_document(
+                document, rows, document.title), raw)
+        rows[1]["_entry_settings"] = data.EntrySettings(gain=45.0)
+        self.assertNotEqual(
+            data.serialize_course_document(
+                document, rows, document.title), raw)
+        rows[1]["_entry_settings"] = data.EntrySettings(gain=30.0)
+        self.assertEqual(
+            data.serialize_course_document(
+                document, rows, document.title), raw)
+
+    def test_position_zero_gain_ownership_and_inherited(self):
+        # First file entry unresolved: anchored gain is details'.
+        raw = (b"#COURSE:T;\n#GAINSECONDS:30;\n"
+               b"#SONG:Pack/Missing:Hard:;\n"
+               b"#SONG:Pack/Alpha:Hard:;\n")
+        document, rows = _open(raw)
+        self.assertEqual(document.details.gain, 30.0)
+        self.assertIsNone(rows[0]["_entry_settings"].gain)
+        self.assertEqual(
+            data.entry_gain_inherited(
+                document, rows, document.details, 1), 30.0)
+        self.assertIsNone(data.first_entry_gain_shadow(rows))
+        rows[0]["_entry_settings"] = data.EntrySettings(gain=0.0)
+        self.assertIn(
+            "first entry", data.first_entry_gain_shadow(rows))
+        # Later unresolved entry's prefix gain is its own.
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+               b"#GAINSECONDS:30;\n#SONG:Pack/Missing:Hard:;\n"
+               b"#SONG:Pack/Beta:Medium:;\n")
+        document, rows = _open(raw)
+        self.assertEqual(rows[1]["_entry_settings"].gain, 30.0)
+        self.assertEqual(
+            data.entry_gain_inherited(
+                document, rows, document.details, 2), 30.0)
+        # Criteria prefix sticky; own GAINSECONDS= is not.
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+               b"#GAINSECONDS:30;\n"
+               b"#SONGSELECT:GAINSECONDS=99;\n"
+               b"#SONG:Pack/Beta:Medium:;\n")
+        document, rows = _open(raw)
+        self.assertEqual(
+            data.entry_gain_inherited(
+                document, rows, document.details, 2), 30.0)
+        # Pack/foo* counts as loaded in the snapshot.
+        raw = (b"#COURSE:T;\n#GAINSECONDS:30;\n"
+               b"#SONG:Pack/foo*:Hard:;\n")
+        document, rows = _open(raw)
+        _snapshot, course_type = data.effect_snapshot(
+            document, rows)
+        self.assertEqual(course_type, "Survival")
+
+    def test_replace_rule_rebaseline(self):
+        # Restore-original, different value, coincidental equality.
+        baseline = ({1: (30.0, ()), 2: (30.0, ()), 3: (30.0, ())},
+                    "Survival")
+        old = ({1: (30.0, ()), 2: (30.0, ()), 3: (30.0, ())},
+               "Survival")
+        new = ({1: (30.0, ()), 2: (30.0, ()), 3: (0.0, ())},
+               "Survival")
+        adjusted = data.adjust_entry_effect_baseline(
+            baseline, old, new)
+        self.assertEqual(adjusted[0][1][0], 30.0)
+        self.assertEqual(adjusted[0][2][0], 30.0)
+        self.assertEqual(adjusted[0][3][0], 0.0)
+        # Pre-existing warning survives: baseline != old.
+        baseline = ({1: (30.0, ())}, "Survival")
+        old = ({1: (0.0, ())}, "Nonstop")
+        new = ({1: (60.0, ())}, "Survival")
+        adjusted = data.adjust_entry_effect_baseline(
+            baseline, old, new)
+        self.assertEqual(adjusted[0][1][0], 30.0)
+        # Course-type arm: moves only when it changed and the
+        # baseline equalled the old type.
+        adjusted = data.adjust_entry_effect_baseline(
+            ({}, "Nonstop"), ({}, "Nonstop"), ({}, "Survival"))
+        self.assertEqual(adjusted[1], "Survival")
+        adjusted = data.adjust_entry_effect_baseline(
+            ({}, "Oni"), ({}, "Nonstop"), ({}, "Survival"))
+        self.assertEqual(adjusted[1], "Oni")
+        # Downstream inheritor genuinely changed: re-baselines.
+        baseline = ({1: (30.0, ()), 2: (30.0, ())}, "Survival")
+        old = ({1: (30.0, ()), 2: (30.0, ())}, "Survival")
+        new = ({1: (45.0, ()), 2: (45.0, ())}, "Survival")
+        adjusted = data.adjust_entry_effect_baseline(
+            baseline, old, new)
+        self.assertEqual(adjusted[0][2][0], 45.0)
+
+    def test_attacks_parsed_counted_preserved(self):
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+               b"#MODS:TIME=10:LEN=5:MODS=wave:"
+               b"TIME=20:LEN=3:MODS=reverse;\n"
+               b"#SONG:Pack/Beta:Medium:;\n")
+        _doc, rows = _open(raw)
+        self.assertEqual(len(rows[1]["_entry_settings"].attacks), 2)
+        self.assertIn(
+            "2 timed attacks", data.entry_settings_summary(rows[1]))
+        # Colon-form: zero attacks, preserved note, not editable
+        # settings, and serialization keeps it byte-identical.
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+               b"#MODS:reverse;\n#SONG:Pack/Beta:Medium:;\n")
+        document, rows = _open(raw)
+        node = rows[1]["_course_entry"]
+        self.assertEqual(rows[1]["_entry_settings"].attacks, ())
+        self.assertEqual(node.preserved_notes, ("#MODS:reverse;",))
+        self.assertEqual(
+            data.serialize_course_document(
+                document, rows, document.title), raw)
+        # END without TIME keeps the 10010-scale length.
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+               b"#MODS:END=10:MODS=wave;\n"
+               b"#SONG:Pack/Beta:Medium:;\n")
+        _doc, rows = _open(raw)
+        attack = rows[1]["_entry_settings"].attacks[0]
+        self.assertEqual(attack.start, 0.0)
+        self.assertEqual(attack.length, 10010.0)
+        # END converts into the persistent length; a later
+        # group with no LEN/END inherits it (PR #398 panel).
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+               b"#MODS:TIME=10:END=15:MODS=a:"
+               b"TIME=20:MODS=b;\n"
+               b"#SONG:Pack/Beta:Medium:;\n")
+        _doc, rows = _open(raw)
+        self.assertEqual(
+            [(a.start, a.length)
+             for a in rows[1]["_entry_settings"].attacks],
+            [(10.0, 5.0), (20.0, 5.0)])
+        # END=-9999 is the unset sentinel: LEN stands.
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+               b"#MODS:TIME=5:LEN=7:END=-9999:MODS=a;\n"
+               b"#SONG:Pack/Beta:Medium:;\n")
+        _doc, rows = _open(raw)
+        attack = rows[1]["_entry_settings"].attacks[0]
+        self.assertEqual((attack.start, attack.length), (5.0, 7.0))
+        # Stage 1 generates no canonical #MODS line for a
+        # generated row carrying attacks; that is stage 2.
+        row = {"Course path": "Pack/Alpha", "Difficulty": "Hard",
+               "_entry_settings": data.EntrySettings(
+                   attacks=(data.TimedAttack(10.0, 5.0, "wave"),))}
+        self.assertEqual(
+            data.course_song_lines([row]),
+            ["#SONG:Pack/Alpha:Hard:;"])
+        document, rows = _open(
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n")
+        fresh = {"Pack": "Pack", "Title": "Beta",
+                 "Course path": "Pack/Beta",
+                 "Difficulty": "Medium", "_queue_id": 98,
+                 "_entry_settings": data.EntrySettings(
+                     attacks=(data.TimedAttack(
+                         10.0, 5.0, "wave"),))}
+        out = data.serialize_course_document(
+            document, rows + [fresh], document.title)
+        self.assertNotIn(b"#MODS", out)
+
+    def test_validate_backstop_concrete_only(self):
+        row = {"Course path": "Pack/Alpha", "Difficulty": "Hard",
+               "_entry_settings": data.EntrySettings(mods="a;b")}
+        self.assertIn("semicolons", data.validate_course_fields([row]))
+        _doc, rows = _open(
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n")
+        opened = dict(rows[0])
+        opened["_entry_settings"] = data.EntrySettings(mods="a;b")
+        self.assertIsNone(data.validate_course_fields([opened]))
+
+
+class EntrySettingsPinTests(unittest.TestCase):
+    """Proposal 0038 pins: shadow, validate, award shadow."""
+
+    def test_criteria_at_position_zero_shadows_details(self):
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+               b"#GAINSECONDS:30;\n#SONGSELECT:METER=10;\n")
+        _doc, rows = _open(raw)
+        self.assertIsNone(data.first_entry_gain_shadow(rows))
+        moved = [rows[1], rows[0]]
+        self.assertIn(
+            "criteria", data.first_entry_gain_shadow(moved))
+        self.assertEqual(
+            data.entry_settings_summary(rows[1]),
+            "gain 30s for later songs · preserved")
+
+    def test_negative_award_shadow_removed_on_edit(self):
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:"
+               b"award-5, award2;\n")
+        document, rows = _open(raw)
+        self.assertIsNone(rows[0]["_entry_settings"].award)
+        rows[0]["_entry_settings"] = data.EntrySettings(award=3)
+        out = data.serialize_course_document(
+            document, rows, document.title)
+        self.assertIn(b"#SONG:Pack/Alpha:Hard:award3;", out)
+
+    def test_validate_queue_settings_backstop(self):
+        row = {"Pack": "Pack", "Title": "Alpha",
+               "Type": "dance-single", "Difficulty": "Hard",
+               "Meter": "9", "Time": 100,
+               "Course path": "Pack/Alpha", "Chart": "",
+               "_entry_settings": data.EntrySettings(mods="a;b")}
+        issues = data.validate_queue([row], _library())
+        self.assertTrue(any(
+            issue.severity == "blocking" for issue in issues))
+
+class EntryDeletionUnionTests(unittest.TestCase):
+    def test_piece_text_unions_overlapping_deletions(self):
+        # Cross-mechanism ranges overlapping in one piece delete
+        # once instead of asserting (Proposal 0038).
+        text = "0123456789"
+        out = data._piece_text(
+            text, 100, None, {}, [(102, 107), (105, 109)])
+        self.assertEqual(out, "019")

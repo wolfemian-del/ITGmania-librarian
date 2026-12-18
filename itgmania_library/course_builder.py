@@ -25,19 +25,28 @@ from itgmania_library import row_tints
 from itgmania_library import theme
 from itgmania_library.library_course import (
     CourseDetails,
+    EntrySettings,
     adjust_effect_baseline,
+    adjust_entry_effect_baseline,
     course_append_bytes,
     course_song_lines,
+    document_has_anchored_gain,
     effect_snapshot,
     effect_warning,
+    entry_gain_inherited,
+    entry_secret_default,
+    entry_settings_summary,
     expand_playlist,
     find_ambiguous_course_entries,
+    first_entry_gain_shadow,
     format_course_gain,
     format_new_course,
     mixed_chart_types,
+    normalize_entry_mods,
     parse_course_document,
     relative_course_path,
     resolve_course_entries,
+    row_entry_settings,
     serialize_course_document,
     validate_course_fields,
     validate_course_title,
@@ -153,6 +162,13 @@ class CourseBuilder:
         self._details_vars = {}
         self._details_browse_buttons = {}
         self._details_buttons = {}
+        self._details_gain_entry = None
+        # Entry settings state (Proposal 0038).
+        self._entry_dialog = None
+        self._entry_vars = {}
+        self._entry_widgets = {}
+        self._entry_buttons = {}
+        self._entry_index = None
         # The tint exists from construction so selection bookkeeping never meets
         # None (issue #92); open_dialog replaces it with one bound to the queue tree.
         self._tint = row_tints.SelectedRowTint(None)
@@ -313,7 +329,18 @@ class CourseBuilder:
             self._buttons.pop("Save new .CRS…", None)
             self._buttons[label] = button
 
+    def _refresh_course_menu_state(self):
+        # Entry settings enablement is evaluated at popup time
+        # against the current selection (Proposal 0038): no
+        # selection-change binding exists for menu state. Split
+        # from posting so tests can assert enablement without
+        # tk_popup, which blocks on Windows until dismissed.
+        selected = self._selected_indices() if self.tree else []
+        self._course_menu.entryconfigure(
+            3, state="normal" if len(selected) == 1 else "disabled")
+
     def _popup_course_menu(self):
+        self._refresh_course_menu_state()
         button = self._buttons["Course ▾"]
         self._course_menu.tk_popup(
             button.winfo_rootx(),
@@ -344,6 +371,7 @@ class CourseBuilder:
         self._baseline_identities = ()
         self._effect_baseline = None
         self._details = CourseDetails()
+        self._entry_dialog = None
 
         side_pad = scale_pixels(12, self._dpi_scale)
         self._heading_var = tk.StringVar(value="Build a new course")
@@ -380,13 +408,27 @@ class CourseBuilder:
         # preview, row 2, row 1, then the expanding queue last, so
         # row 1 ends up above row 2 and both above the preview.
         queue_frame = tk.Frame(window, bg=theme.BG_WINDOW)
-        columns = ("Pack", "Title", "Type", "Difficulty", "Meter", "Time")
+        columns = ("Pack", "Title", "Type", "Difficulty",
+                   "Settings", "Meter", "Time")
         self.tree = ttk.Treeview(queue_frame, columns=columns, show="headings", selectmode="extended")
-        widths = {"Pack": 180, "Title": 300, "Type": 130, "Difficulty": 120, "Meter": 80, "Time": 80}
+        # Seven columns wholly inside the 700px minimum viewport
+        # (Proposal 0038): 645px requested, Title stretches.
+        widths = {"Pack": 100, "Title": 150, "Type": 75,
+                  "Difficulty": 85, "Settings": 120,
+                  "Meter": 55, "Time": 60}
+        minwidths = {"Pack": 90, "Title": 120, "Type": 75,
+                     "Difficulty": 85, "Settings": 110,
+                     "Meter": 55, "Time": 60}
         for column in columns:
             self.tree.heading(column, text=column)
-            self.tree.column(column, width=scale_pixels(widths[column], self._dpi_scale), minwidth=scale_pixels(65, self._dpi_scale), stretch=column == "Title",
-                                    anchor="w" if column in ("Pack", "Title") else "center")
+            self.tree.column(
+                column,
+                width=scale_pixels(widths[column], self._dpi_scale),
+                minwidth=scale_pixels(
+                    minwidths[column], self._dpi_scale),
+                stretch=column == "Title",
+                anchor="w" if column in (
+                    "Pack", "Title", "Settings") else "center")
         queue_scroll = ttk.Scrollbar(queue_frame, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=queue_scroll.set)
         self.tree.grid(row=0, column=0, sticky="nsew")
@@ -404,6 +446,11 @@ class CourseBuilder:
         # so both are bound; without the second, Ctrl+Z does nothing while Caps Lock is on.
         self.tree.bind("<Control-z>", self._undo_on_key)
         self.tree.bind("<Control-Z>", self._undo_on_key)
+        # Entry settings routes (Proposal 0038).
+        self.tree.bind("<Double-Button-1>", self._entry_settings_on_click)
+        self.tree.bind("<Button-3>", self._entry_settings_on_click)
+        self.tree.bind("<Button-2>", self._entry_settings_on_click)
+        self.tree.bind("<Return>", self._entry_settings_on_return)
 
         gap = scale_pixels(6, self._dpi_scale)
         self._buttons = {}
@@ -440,6 +487,8 @@ class CourseBuilder:
             label="Open…", command=self.open_course)
         self._course_menu.add_command(
             label="Course details…", command=self.open_course_details)
+        self._course_menu.add_command(
+            label="Entry settings…", command=self.open_entry_settings)
         self._course_menu.add_separator()
         self._course_menu.add_command(
             label="Save", command=self.save_course)
@@ -617,6 +666,14 @@ class CourseBuilder:
                 selected = []
         nodes = [row["_course_entry"] for row in self.entries
                  if row.get("_course_entry") is not None]
+        # Settings survive re-resolution by entry id, so a
+        # classification change never resets an edit (0038).
+        saved_settings = {
+            row["_course_entry"].entry_id:
+                row_entry_settings(row)
+            for row in self.entries
+            if row.get("_course_entry") is not None
+            and row["_course_entry"].kind == "song"}
         before = {node.entry_id: node.classification for node in nodes}
         resolved = resolve_course_entries(nodes, self._library_rows())
         resolved_by_id = {
@@ -635,6 +692,11 @@ class CourseBuilder:
             resolved_by_id[row["_course_entry"].entry_id]
             if row.get("_course_entry") is not None else row
             for row in self.entries]
+        for row in self.entries:
+            node = row.get("_course_entry")
+            if node is not None and node.entry_id in saved_settings:
+                row["_entry_settings"] = saved_settings[
+                    node.entry_id]
         # Re-resolution can change which entries take pending mods
         # (a missing song appearing in the library); that is the
         # library changing, not an edit, so the effect baseline
@@ -943,7 +1005,8 @@ class CourseBuilder:
             for index, row in enumerate(self.entries):
                 self.tree.insert("", "end", iid=str(index), values=(
                     row.get("Pack", ""), row.get("Title", ""), row.get("Type", ""),
-                    row.get("Difficulty", ""), row.get("Meter", ""),
+                    row.get("Difficulty", ""),
+                    entry_settings_summary(row), row.get("Meter", ""),
                     format_duration(row.get("Time", 0)) if row.get("Time", "") != "" else "",
                 ), tags=row_tints.row_tags(
                     row, index in valid))  # a kept selection is born white-tagged
@@ -1476,15 +1539,18 @@ class CourseBuilder:
                 continue
             variable = tk.StringVar(value=seed[field])
             self._details_vars[field] = variable
-            tk.Entry(
+            entry = tk.Entry(
                 frame, textvariable=variable, width=42,
                 bg=theme.BG_INPUT, fg=theme.TEXT_PRIMARY,
                 insertbackground=theme.CURSOR, relief="flat",
                 font=theme.FONT_BODY,
                 highlightthickness=scale_pixels(1, self._dpi_scale),
                 highlightbackground=theme.BORDER,
-                highlightcolor=theme.ACCENT).grid(
-                    row=row, column=1, sticky="ew", pady=(0, gap))
+                highlightcolor=theme.ACCENT)
+            entry.grid(row=row, column=1, sticky="ew",
+                       pady=(0, gap))
+            if field == "gain":
+                self._details_gain_entry = entry
             if kind == "browse":
                 button = self._button(
                     frame, "Browse…",
@@ -1495,13 +1561,21 @@ class CourseBuilder:
                             padx=(gap, 0), pady=(0, gap))
                 self._details_browse_buttons[field] = button
         frame.grid_columnconfigure(1, weight=1)
+        # A position-0 override shadows the time bonus: disable
+        # the field with the reason named rather than accepting
+        # an edit that would do nothing (Proposal 0038).
+        shadow = first_entry_gain_shadow(self.entries)
+        if shadow is not None and self._details_gain_entry:
+            self._details_gain_entry.configure(state="disabled")
         hint = tk.Label(
             frame,
-            text="Empty banner means the same-basename image beside "
+            text=("Empty banner means the same-basename image beside "
                  "the course file. The time bonus makes the course "
                  "Survival unless the first entry is a #SONGSELECT "
                  "criteria entry, which does not receive it; it "
-                 "still applies to later fixed songs.",
+                 "still applies to later fixed songs."
+                 + (f" The time bonus is {shadow}."
+                    if shadow is not None else "")),
             fg=theme.TEXT_MUTED, bg=theme.BG_WINDOW,
             font=theme.FONT_SMALL, justify="left",
             wraplength=scale_pixels(520, self._dpi_scale))
@@ -1519,6 +1593,11 @@ class CourseBuilder:
                 messagebox.showerror(
                     "Course details", error, parent=dialog)
                 return "break"
+            if shadow is not None:
+                # Applying other fields preserves the shadowed
+                # details gain untouched (Proposal 0038).
+                new_details = dataclasses.replace(
+                    new_details, gain=details.gain)
             self._details_dialog = None
             dialog.destroy()
             self._apply_details(new_details)
@@ -1541,6 +1620,360 @@ class CourseBuilder:
         dialog.protocol("WM_DELETE_WINDOW", cancel)
         dialog.grab_set()
         dialog.focus_force()
+
+    # --- Entry settings (Proposal 0038, stage 1) ---------------------
+
+    def _entry_settings_on_click(self, event):
+        """Double/right-click: select that row alone, then open."""
+        if self.tree is None:
+            return None
+        if self.tree.identify_region(event.x, event.y) == "heading":
+            return None
+        item = self.tree.identify_row(event.y)
+        if not item:
+            return None
+        self.tree.selection_set(item)
+        self.tree.focus(item)
+        self.open_entry_settings(int(item))
+        return "break"
+
+    def _entry_settings_on_return(self, _event=None):
+        selected = self._selected_indices()
+        if len(selected) != 1:
+            return None
+        self.open_entry_settings(selected[0])
+        return "break"
+
+    def _entry_from_input(self, raw, current, gain_editable):
+        """Validate modal input into EntrySettings, or an error.
+
+        Validation runs per changed field only, as in details,
+        so an existing value the builder would refuse to write
+        round-trips untouched while another field is edited.
+        Attacks carry through untouched in stage 1.
+        """
+        secret = raw["secret"]
+        values = {
+            "secret": None if secret == "default" else secret,
+            "no_difficult": bool(raw["no_difficult"]),
+            "attacks": current.attacks,
+        }
+        award_text = str(raw["award"]).strip()
+        seed_award = "" if current.award is None else str(current.award)
+        if award_text == seed_award:
+            values["award"] = current.award
+        elif not award_text:
+            values["award"] = None
+        elif not re.fullmatch(r"[0-9]+", award_text):
+            return None, (
+                "Award lives must be a non-negative whole number, "
+                "or blank for the theme to decide.")
+        elif int(award_text) > 2147483647:
+            return None, (
+                "Award lives is larger than the game can read "
+                "back (at most 2,147,483,647).")
+        else:
+            values["award"] = int(award_text)
+        mods_text = str(raw["mods"])
+        if mods_text == current.mods:
+            values["mods"] = current.mods
+        else:
+            canonical, error = normalize_entry_mods(mods_text)
+            if error:
+                return None, error
+            values["mods"] = canonical
+        gain_text = str(raw["gain"]).strip()
+        seed_gain = ("" if current.gain is None
+                     else format_course_gain(current.gain))
+        if not gain_editable or gain_text == seed_gain:
+            values["gain"] = current.gain
+        elif not gain_text:
+            values["gain"] = None
+        elif not re.fullmatch(
+                r"[0-9]+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?"
+                r"|\.[0-9]+(?:[eE][+-]?[0-9]+)?", gain_text):
+            return None, (
+                "Time bonus must be a non-negative number of "
+                "seconds, or blank to inherit.")
+        else:
+            gain = float(gain_text)
+            if gain > 3.4028235e38:
+                return None, (
+                    "Time bonus is larger than the game can read "
+                    "back.")
+            values["gain"] = struct.unpack(
+                "f", struct.pack("f", gain))[0]
+        return EntrySettings(**values), None
+
+    def _apply_entry_settings(self, index, settings):
+        """Replace one row's settings, replace-rule re-baselining
+        the effect warning so a deliberate edit warns about
+        nothing and a pre-existing warning survives (0038)."""
+        document = getattr(self, "_document", None)
+        old_snapshot = None
+        if document is not None \
+                and getattr(self, "_effect_baseline", None) is not None:
+            old_snapshot = effect_snapshot(
+                document, self.entries,
+                getattr(self, "_details", None))
+        row = dict(self.entries[index])
+        row["_entry_settings"] = settings
+        if old_snapshot is not None:
+            # Snapshot the prospective queue before assigning, so
+            # a failure cannot leave a half-applied row behind
+            # (PR #398 panel).
+            prospective = list(self.entries)
+            prospective[index] = row
+            new_snapshot = effect_snapshot(
+                document, prospective,
+                getattr(self, "_details", None))
+            self._effect_baseline = adjust_entry_effect_baseline(
+                self._effect_baseline, old_snapshot, new_snapshot)
+        self.entries[index] = row
+        self.refresh_queue([index])
+        if self.tree is not None:
+            self.tree.focus_set()
+
+    def open_entry_settings(self, index=None):
+        """The Entry settings… modal for one entry (0038)."""
+        if getattr(self, "_entry_dialog", None) is not None:
+            try:
+                if self._entry_dialog.winfo_exists():
+                    self._entry_dialog.lift()
+                    self._entry_dialog.focus_force()
+                    return
+            except Exception:
+                pass
+        if index is None:
+            selected = self._selected_indices()
+            if len(selected) != 1:
+                return
+            index = selected[0]
+        if not 0 <= index < len(self.entries):
+            return
+        row = self.entries[index]
+        node = row.get("_course_entry")
+        criteria = node is not None and node.kind == "songselect"
+        current = row_entry_settings(row)
+        self._entry_index = index
+        dialog = tk.Toplevel(self.window)
+        self._entry_dialog = dialog
+        dialog.title("Entry settings")
+        dialog.configure(bg=theme.BG_WINDOW)
+        dialog.transient(self.window)
+        pad = scale_pixels(18, self._dpi_scale)
+        gap = scale_pixels(6, self._dpi_scale)
+        frame = tk.Frame(dialog, bg=theme.BG_WINDOW, padx=pad,
+                         pady=scale_pixels(14, self._dpi_scale))
+        frame.pack(fill="both", expand=True)
+        heading = str(row.get("Title", "") or "Entry")
+        if row.get("Difficulty"):
+            heading += f" — {row['Difficulty']}"
+        tk.Label(frame, text=heading, anchor="w",
+                 fg=theme.TEXT_TITLE, bg=theme.BG_WINDOW,
+                 font=theme.FONT_BODY).grid(
+                     row=0, column=0, columnspan=2, sticky="w",
+                     pady=(0, gap))
+        path = node.path if node is not None else row.get(
+            "Course path", "")
+        default_word = entry_secret_default(path)
+        if default_word == "hidden":
+            default_label = "Default (hidden for a random pick)"
+        else:
+            default_label = "Default (shown)"
+        self._entry_vars = {}
+        self._entry_widgets = {}
+        state = "disabled" if criteria else "normal"
+        # Contents-list secret: Default / Show / Hide.
+        tk.Label(frame, text="On the contents list", anchor="w",
+                 fg=theme.TEXT_FIELD_LABEL, bg=theme.BG_WINDOW,
+                 font=theme.FONT_BODY).grid(
+                     row=1, column=0, sticky="w", pady=(0, gap),
+                     padx=(0, gap))
+        secret_var = tk.StringVar(
+            value=current.secret or "default")
+        self._entry_vars["secret"] = secret_var
+        secret_row = tk.Frame(frame, bg=theme.BG_WINDOW)
+        secret_row.grid(row=1, column=1, sticky="w", pady=(0, gap))
+        first_control = None
+        for value, label in (("default", default_label),
+                             ("show", "Show"), ("hide", "Hide")):
+            button = tk.Radiobutton(
+                secret_row, text=label, value=value,
+                variable=secret_var, bg=theme.BG_WINDOW,
+                fg=theme.TEXT_PRIMARY, selectcolor=theme.BG_INPUT,
+                activebackground=theme.BG_WINDOW,
+                font=theme.FONT_BODY, state=state)
+            button.pack(side="left", padx=(0, gap))
+            self._entry_widgets[f"secret_{value}"] = button
+            if first_control is None:
+                first_control = button
+        # Locked difficulty.
+        nodiff_var = tk.BooleanVar(value=current.no_difficult)
+        self._entry_vars["no_difficult"] = nodiff_var
+        nodiff = tk.Checkbutton(
+            frame,
+            text="Use this difficulty at every course difficulty",
+            variable=nodiff_var, bg=theme.BG_WINDOW,
+            fg=theme.TEXT_PRIMARY, selectcolor=theme.BG_INPUT,
+            activebackground=theme.BG_WINDOW,
+            font=theme.FONT_BODY, state=state)
+        nodiff.grid(row=2, column=0, columnspan=2, sticky="w",
+                    pady=(0, gap))
+        self._entry_widgets["no_difficult"] = nodiff
+
+        def add_entry(row_index, field, label, seed, hint=None):
+            tk.Label(frame, text=label, anchor="w",
+                     fg=theme.TEXT_FIELD_LABEL, bg=theme.BG_WINDOW,
+                     font=theme.FONT_BODY).grid(
+                         row=row_index, column=0, sticky="w",
+                         pady=(0, gap), padx=(0, gap))
+            variable = tk.StringVar(value=seed)
+            self._entry_vars[field] = variable
+            entry = tk.Entry(
+                frame, textvariable=variable, width=42,
+                bg=theme.BG_INPUT, fg=theme.TEXT_PRIMARY,
+                insertbackground=theme.CURSOR, relief="flat",
+                font=theme.FONT_BODY,
+                highlightthickness=scale_pixels(1, self._dpi_scale),
+                highlightbackground=theme.BORDER,
+                highlightcolor=theme.ACCENT, state=state)
+            entry.grid(row=row_index, column=1, sticky="ew",
+                       pady=(0, gap))
+            self._entry_widgets[field] = entry
+            if hint:
+                tk.Label(frame, text=hint, anchor="w",
+                         fg=theme.TEXT_MUTED, bg=theme.BG_WINDOW,
+                         font=theme.FONT_SMALL, justify="left",
+                         wraplength=scale_pixels(
+                             520, self._dpi_scale)).grid(
+                                 row=row_index + 1, column=0,
+                                 columnspan=2, sticky="w",
+                                 pady=(0, gap))
+            return entry
+
+        add_entry(
+            3, "award", "Award lives",
+            "" if current.award is None else str(current.award),
+            "Blank lets the theme decide; 0 is a real value. "
+            "Only used in Oni (battery-lives) courses; granted "
+            "at the end of this song.")
+        add_entry(
+            5, "mods", "Whole-song mods", current.mods,
+            "Comma-separated, for example reverse, 2x, 50% wave.")
+        inherited = entry_gain_inherited(
+            getattr(self, "_document", None), self.entries,
+            getattr(self, "_details", None), index)
+        gain_editable = not criteria and not (
+            index == 0 and current.gain is None)
+        gain_entry = add_entry(
+            7, "gain", "Time bonus from this song onward",
+            "" if current.gain is None
+            else format_course_gain(current.gain),
+            "Blank inherits "
+            f"{format_course_gain(inherited)}s. It stays in "
+            "effect for later songs until changed again. Only "
+            "used in Survival (time-meter) courses; the theme's "
+            "minimum time still applies.")
+        if not gain_editable and not criteria:
+            gain_entry.configure(state="disabled")
+        notes = []
+        if index == 0 and current.gain is None and not criteria:
+            notes.append(
+                "The first entry's time bonus is the course "
+                "time bonus — set it in Course details.")
+        elif index == 0 and current.gain is not None:
+            notes.append(
+                "This overrides the course time bonus from the "
+                "first entry; clearing it returns to the "
+                "Course details value.")
+        if node is not None \
+                and node.classification == "unresolved":
+            notes.append(
+                "This entry does not match the library, so in "
+                "the game its time bonus and timed mods apply "
+                "to the next matching song.")
+        attacks = len(current.attacks) + len(
+            getattr(node, "preserved_attacks", ()) or ())
+        if attacks and not criteria:
+            notes.append(
+                f"{attacks} timed "
+                f"attack{'s' if attacks != 1 else ''} on this "
+                "entry (editing them comes in a later step).")
+        for note in getattr(node, "preserved_notes", ()) or ():
+            notes.append(f"Preserved as written: {note}")
+        if criteria:
+            summary = entry_settings_summary(row)
+            preserved = (
+                f"Preserved before this entry: {summary}. "
+                if summary else "")
+            notes.append(
+                preserved
+                + "Criteria entries are preserved as written "
+                "and are not editable yet.")
+        note_row = 9
+        for note in notes:
+            tk.Label(frame, text=note, anchor="w",
+                     fg=theme.TEXT_MUTED, bg=theme.BG_WINDOW,
+                     font=theme.FONT_SMALL, justify="left",
+                     wraplength=scale_pixels(
+                         520, self._dpi_scale)).grid(
+                             row=note_row, column=0, columnspan=2,
+                             sticky="w", pady=(0, gap))
+            note_row += 1
+        frame.grid_columnconfigure(1, weight=1)
+        buttons = tk.Frame(frame, bg=theme.BG_WINDOW)
+        buttons.grid(row=note_row, column=0, columnspan=2,
+                     sticky="e")
+
+        def apply(_event=None):
+            raw = {
+                "secret": self._entry_vars["secret"].get(),
+                "no_difficult": self._entry_vars[
+                    "no_difficult"].get(),
+                "award": self._entry_vars["award"].get(),
+                "mods": self._entry_vars["mods"].get(),
+                "gain": self._entry_vars["gain"].get(),
+            }
+            settings, error = self._entry_from_input(
+                raw, current, gain_editable)
+            if error is not None:
+                messagebox.showerror(
+                    "Entry settings", error, parent=dialog)
+                return "break"
+            self._entry_dialog = None
+            dialog.destroy()
+            self._apply_entry_settings(index, settings)
+            return "break"
+
+        def cancel(_event=None):
+            self._entry_dialog = None
+            self._entry_vars = {}
+            self._entry_widgets = {}
+            dialog.destroy()
+            return "break"
+
+        if criteria:
+            close_button = self._button(buttons, "Close", cancel,
+                                        primary=True)
+            close_button.pack(side="right")
+            self._entry_buttons = {"Close": close_button}
+            first_control = close_button
+        else:
+            cancel_button = self._button(buttons, "Cancel", cancel)
+            cancel_button.pack(side="right")
+            apply_button = self._button(
+                buttons, "Apply", apply, primary=True)
+            apply_button.pack(side="right", padx=(0, gap))
+            self._entry_buttons = {
+                "Apply": apply_button, "Cancel": cancel_button}
+        dialog.bind("<Escape>", cancel)
+        # No Return-to-apply binding in either stage (0038).
+        dialog.protocol("WM_DELETE_WINDOW", cancel)
+        dialog.grab_set()
+        dialog.focus_force()
+        if first_control is not None:
+            first_control.focus_set()
 
     def _browse_details_image(self, field):
         """Pick a banner/background image, relativized (Proposal 0037)."""
@@ -1641,6 +2074,38 @@ class CourseBuilder:
         else:
             self.save_new()
 
+    def _dropped_attack_count(self):
+        """Timed attacks a generated serialization would drop.
+
+        Generated lines cannot write them yet (stage 2), so
+        append and every save of a node-less row carrying
+        attacks would drop them silently without a
+        confirmation — including the ordinary Save after a
+        save-new, whose rows stay node-less behind the
+        document shell. An opened entry's attacks ride in
+        its preserved prefix text and are never dropped, so
+        node rows do not count (PR #398 panel).
+        """
+        return sum(
+            len(row_entry_settings(row).attacks)
+            for row in self.entries
+            if row.get("_course_entry") is None)
+
+    def _confirm_dropped_attacks(self):
+        """Ask before a save drops queued timed attacks."""
+        attacks = self._dropped_attack_count()
+        if not attacks:
+            return True
+        return messagebox.askyesno(
+            "Timed attacks will not be written",
+            f"This queue carries {attacks} timed "
+            f"attack{'s' if attacks != 1 else ''}, and "
+            "writing timed attacks from a queued entry "
+            "is not supported yet, so they will not be "
+            "written to that file. They stay in the "
+            "builder.\n\nSave anyway?",
+            parent=self.window)
+
     def _serialized_bytes(self, title):
         if getattr(self, "_document", None) is not None:
             return serialize_course_document(
@@ -1654,6 +2119,8 @@ class CourseBuilder:
     def _save_current(self):
         title = self.title_var.get().strip()
         if not self.validate(title):
+            return
+        if not self._confirm_dropped_attacks():
             return
         path = self._current_path
         if not os.path.exists(path):
@@ -1753,6 +2220,8 @@ class CourseBuilder:
                         "Save there anyway?",
                         parent=self.window):
                 return
+        if not self._confirm_dropped_attacks():
+            return
         data = self._serialized_bytes(title)
         try:
             write_course_bytes_atomically(data, path)
@@ -1760,14 +2229,35 @@ class CourseBuilder:
             messagebox.showerror(
                 "Could not save course", str(exc), parent=self.window)
             return
+        folded = False
         if getattr(self, "_document", None) is None:
             document, _nodes = parse_course_document(data)
             self._document = document
+            # Save-new position-0 fold (Proposal 0038): the
+            # shell's anchored gain is the override, so fold it
+            # into details and clear the row, exactly the state
+            # reopening produces; generating it again would
+            # duplicate it.
+            if self.entries:
+                first = row_entry_settings(self.entries[0])
+                if first.gain is not None:
+                    self._details = dataclasses.replace(
+                        getattr(self, "_details", CourseDetails()),
+                        gain=first.gain)
+                    row = dict(self.entries[0])
+                    row["_entry_settings"] = dataclasses.replace(
+                        first, gain=None)
+                    self.entries[0] = row
+                    folded = True
         self._assign_queue_ids()
         self._rebaseline(data, path)
         self.refresh_queue()
         self._status.set(
             f"Saved course with {len(self.entries)} charts to {path}")
+        if folded:
+            self._set_dialog_status(
+                "The first entry's time bonus is now the "
+                "course time bonus.")
         messagebox.showinfo(
             "Course saved",
             f"Saved {title} with {len(self.entries)} charts.\n\n{path}",
@@ -1813,17 +2303,41 @@ class CourseBuilder:
                 "charts to the queue and Save instead.",
                 parent=self.window)
             return
-        if getattr(self, "_details", CourseDetails()) \
-                != CourseDetails() \
-                and not messagebox.askyesno(
-                    "Details will not be appended",
-                    "Appending writes the queued charts only; the "
-                    "course details set in this dialog will not be "
-                    "written to that file. They stay in the builder, "
-                    "so they can still be saved as a new course.\n\n"
-                    "Append the charts anyway?",
+        details_lost = (
+            getattr(self, "_details", CourseDetails())
+            != CourseDetails()
+            or document_has_anchored_gain(
+                getattr(self, "_document", None)))
+        attacks = self._dropped_attack_count()
+        if details_lost or attacks:
+            reasons = []
+            if details_lost:
+                reasons.append(
+                    "the course details set in this dialog will "
+                    "not be written to that file")
+            if attacks:
+                reasons.append(
+                    f"the {attacks} timed "
+                    f"attack{'s' if attacks != 1 else ''} on this "
+                    "queue will not be written, because writing "
+                    "timed attacks from a queued entry is not "
+                    "supported yet")
+            title = (
+                "Some settings will not be appended"
+                if details_lost and attacks else
+                "Details will not be appended" if details_lost
+                else "Timed attacks will not be appended")
+            if not messagebox.askyesno(
+                    title,
+                    "Appending writes the queued charts only; "
+                    + "; ".join(reasons)
+                    + (". They stay in the builder, so they can "
+                       "still be saved as a new course.\n\n"
+                       if details_lost and not attacks else
+                       ". They stay in the builder.\n\n")
+                    + "Append the charts anyway?",
                     parent=self.window):
-            return
+                return
 
         try:
             with open(path, "rb") as handle:

@@ -93,6 +93,10 @@ them in a sortable, filterable table, and can build .CRS course files. Read READ
 - Tests: python -m unittest discover -s tests
 - Many sandboxes have no Tkinter or display. If you cannot open the window, say so and list checks
   the owner can run.
+- Never post a native menu in a test. `tk_popup` returns immediately on X11 but is modal on
+  Windows (and macOS): it returns only when the menu is dismissed, so a test that posts one
+  hangs windows-ui until the job limit (PR #398). Assert menu state through the refresh that
+  precedes posting, or `invoke` the entry, instead.
 
 ## Privacy
 - This repo is public. Never commit tokens, Stats.xml, real cache files or personal paths. Put small
