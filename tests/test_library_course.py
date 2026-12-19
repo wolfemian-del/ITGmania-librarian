@@ -2094,14 +2094,15 @@ class EntrySettingsTests(unittest.TestCase):
         _doc, rows = _open(raw)
         attack = rows[1]["_entry_settings"].attacks[0]
         self.assertEqual((attack.start, attack.length), (5.0, 7.0))
-        # Stage 1 generates no canonical #MODS line for a
-        # generated row carrying attacks; that is stage 2.
+        # Stage 2 generates the canonical #MODS line for a
+        # generated row carrying attacks.
         row = {"Course path": "Pack/Alpha", "Difficulty": "Hard",
                "_entry_settings": data.EntrySettings(
                    attacks=(data.TimedAttack(10.0, 5.0, "wave"),))}
         self.assertEqual(
             data.course_song_lines([row]),
-            ["#SONG:Pack/Alpha:Hard:;"])
+            ["#MODS:TIME=10:LEN=5:MODS=wave;",
+             "#SONG:Pack/Alpha:Hard:;"])
         document, rows = _open(
             b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n")
         fresh = {"Pack": "Pack", "Title": "Beta",
@@ -2112,7 +2113,93 @@ class EntrySettingsTests(unittest.TestCase):
                          10.0, 5.0, "wave"),))}
         out = data.serialize_course_document(
             document, rows + [fresh], document.title)
+        self.assertIn(
+            b"#MODS:TIME=10:LEN=5:MODS=wave;\n"
+            b"#SONG:Pack/Beta:Medium:;", out)
+
+    def test_timed_attack_editor_serialization(self):
+        # Clean multi-directive prefix: unchanged byte-identical;
+        # edited attacks regenerate one canonical directive in
+        # order; clearing deletes whole lines.
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+               b"#MODS:TIME=10:LEN=5:MODS=reverse, 2x;\n"
+               b"#MODS:TIME=20:MODS=wave;\n"
+               b"#SONG:Pack/Beta:Medium:;\n")
+        document, rows = _open(raw)
+        self.assertEqual(
+            data.serialize_course_document(
+                document, rows, document.title), raw)
+        settings = rows[1]["_entry_settings"]
+        rows[1]["_entry_settings"] = data.EntrySettings(
+            attacks=settings.attacks + (
+                data.TimedAttack(30.0, 2.0, "dizzy"),))
+        out = data.serialize_course_document(
+            document, rows, document.title)
+        self.assertIn(
+            b"#MODS:TIME=10:LEN=5:MODS=reverse, 2x"
+            b":TIME=20:LEN=0:MODS=wave"
+            b":TIME=30:LEN=2:MODS=dizzy;\n"
+            b"#SONG:Pack/Beta:Medium:;", out)
+        self.assertEqual(out.count(b"#MODS"), 1)
+        rows[1]["_entry_settings"] = data.EntrySettings()
+        out = data.serialize_course_document(
+            document, rows, document.title)
         self.assertNotIn(b"#MODS", out)
+        self.assertNotIn(b"\n\n", out)
+        # Duplicate copy cleared: twin keeps its attacks
+        # (per-position deletion union).
+        document, rows = _open(raw)
+        twin = dict(rows[1])
+        twin["_entry_settings"] = data.EntrySettings()
+        out = data.serialize_course_document(
+            document, rows + [twin], document.title)
+        self.assertEqual(out.count(b"#MODS:TIME=10"), 1)
+        # Preserved attacks are never regenerated; a
+        # zero-attack preserved directive does not block
+        # editing clean ones and stands.
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+               b"#MODS:reverse;\n"
+               b"#MODS:TIME=5:LEN=3:MODS=wave;\n"
+               b"#SONG:Pack/Beta:Medium:;\n")
+        document, rows = _open(raw)
+        rows[1]["_entry_settings"] = data.EntrySettings(
+            attacks=(data.TimedAttack(5.0, 3.0, "dizzy"),))
+        out = data.serialize_course_document(
+            document, rows, document.title)
+        self.assertIn(b"#MODS:reverse;\n", out)
+        self.assertIn(b"#MODS:TIME=5:LEN=3:MODS=dizzy;", out)
+        # Unclean with attacks: preserved, counted.
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+               b"#MODS:TIME=5:LEN=3:MODS=wave=foo;\n"
+               b"#SONG:Pack/Beta:Medium:;\n")
+        _doc, rows = _open(raw)
+        node = rows[1]["_course_entry"]
+        self.assertEqual(len(node.preserved_attacks), 1)
+        self.assertEqual(rows[1]["_entry_settings"].attacks, ())
+        # Validation: grammar, float32 cap, length, mods.
+        attack, error = data.timed_attack_from_input(
+            "10", "5", "reverse, 2x")
+        self.assertIsNone(error)
+        self.assertEqual(
+            attack, data.TimedAttack(10.0, 5.0, "reverse, 2x"))
+        for args, needle in [
+                (("-1", "5", "wave"), "start"),
+                (("1e999", "5", "wave"), "larger"),
+                (("nan", "5", "wave"), "start"),
+                (("0x10", "5", "wave"), "start"),
+                (("10", "0", "wave"), "greater than zero"),
+                (("10", "5", ""), "empty"),
+                (("10", "5", "wave=foo"), "'='")]:
+            with self.subTest(args=args):
+                _attack, error = data.timed_attack_from_input(*args)
+                self.assertIn(needle, error)
+        # Canonical example shape.
+        self.assertEqual(
+            data.canonical_mods_line((
+                data.TimedAttack(10.0, 5.0, "reverse, 2x"),
+                data.TimedAttack(20.0, 3.0, "wave"))),
+            "#MODS:TIME=10:LEN=5:MODS=reverse, 2x"
+            ":TIME=20:LEN=3:MODS=wave;")
 
     def test_validate_backstop_concrete_only(self):
         row = {"Course path": "Pack/Alpha", "Difficulty": "Hard",

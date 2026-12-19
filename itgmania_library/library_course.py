@@ -52,11 +52,9 @@ def course_song_line(course_path: str, difficulty: str,
 def course_song_lines(rows: list[dict]) -> list[str]:
     """Format generated lines from chart rows (Proposal 0038).
 
-    Per row: an optional #GAINSECONDS line and the #SONG line.
-    Timed attacks are parsed, counted, and carried through on
-    opened entries in stage 1; generating canonical #MODS lines
-    for generated rows is stage 2 (Proposal 0038), so attacks
-    on a generated row write nothing here. Rows read settings
+    Per row: an optional #GAINSECONDS line, an optional
+    canonical #MODS line (stage 2), and the #SONG line. Rows
+    read settings
     through row_entry_settings, so a
     row with no _entry_settings key generates today's single
     line byte-identical.
@@ -67,6 +65,8 @@ def course_song_lines(rows: list[dict]) -> list[str]:
         if settings.gain is not None:
             lines.append(
                 f"#GAINSECONDS:{format_course_gain(settings.gain)};")
+        if settings.attacks:
+            lines.append(canonical_mods_line(settings.attacks))
         lines.append(course_song_line(
             row["Course path"], row["Difficulty"], settings))
     return lines
@@ -148,8 +148,7 @@ def format_course_gain(gain: float) -> str:
 # --- Per-entry settings (Proposal 0038) ------------------------------
 # One frozen value rides on the queue row; parse records ride on
 # the opened node. Stage 1 edits the third field and mid-course
-# gain; attacks are parsed, counted, and carried through, with
-# their editor in stage 2.
+# gain and timed attacks (stage 2).
 
 _ENTRY_TRIM = " \t\r\n"
 
@@ -274,6 +273,61 @@ def normalize_entry_mods(text: str, timed: bool = False):
                 "not typed as a mod.")
         tokens.append(token)
     return ", ".join(tokens), None
+
+
+def canonical_mods_line(attacks) -> str:
+    """One canonical #MODS directive (Proposal 0038 stage 2).
+
+    Explicit TIME=/LEN= per group, in source order, numbers
+    in format_course_gain's shortest float32 form.
+    """
+    groups = "".join(
+        f":TIME={format_course_gain(attack.start)}"
+        f":LEN={format_course_gain(attack.length)}"
+        f":MODS={attack.mods}"
+        for attack in attacks)
+    return f"#MODS{groups};"
+
+
+_ATTACK_NUMBER = re.compile(
+    r"[0-9]+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?"
+    r"|\.[0-9]+(?:[eE][+-]?[0-9]+)?")
+
+
+def timed_attack_from_input(start_text, length_text, mods_text):
+    """Validate attack fields into a TimedAttack, or an error.
+
+    Returns (attack, None) or (None, message). Start/length
+    use the details number grammar (plain decimal, optional
+    exponent; no sign, inf/nan, or hex) and must fit a finite
+    float32, so an out-of-range value is rejected rather
+    than serialized as TIME=0. Length must be positive for
+    an added or edited attack; mods must be non-empty and
+    pass the timed format rules (Proposal 0038 stage 2).
+    """
+    values = []
+    for label, text in (("Start", start_text),
+                        ("Length", length_text)):
+        cleaned = str(text or "").strip()
+        if not _ATTACK_NUMBER.fullmatch(cleaned):
+            return None, (
+                f"Attack {label.lower()} must be a "
+                "non-negative number of seconds.")
+        value = float(cleaned)
+        if value > 3.4028235e38:
+            return None, (
+                f"Attack {label.lower()} is larger than the "
+                "game can read back.")
+        values.append(_float32(value))
+    start, length = values
+    if length <= 0:
+        return None, "Attack length must be greater than zero."
+    canonical, error = normalize_entry_mods(mods_text, timed=True)
+    if error:
+        return None, error
+    if not canonical:
+        return None, "Attack mods cannot be empty."
+    return TimedAttack(start, length, canonical), None
 
 
 def _third_field_text(settings) -> str:
@@ -2537,6 +2591,7 @@ def _ordered_pieces(document: CourseDocument, rows: list,
             else _DEFAULT_SETTINGS
         # This position's entry plan.
         gain_deletions = []
+        attack_deletions = []
         chunk_spans: dict = {}
         generated = []
         entry_raw = node.raw if node is not None else None
@@ -2566,13 +2621,35 @@ def _ordered_pieces(document: CourseDocument, rows: list,
                         f"#GAINSECONDS:"
                         f"{format_course_gain(gain)};"
                         + document.newline)
+            if settings.attacks != parsed.attacks:
+                # Delete every clean directive and insert one
+                # canonical directive before the entry, after
+                # any inserted gain line. Preserved directives
+                # (unclean, with attacks) are never rewritten;
+                # the modal makes that list read-only. A
+                # zero-attack preserved directive stands.
+                attack_deletions = [
+                    record.delete_range
+                    for record in node.attack_directives
+                    if record.clean
+                    and record.delete_range is not None]
+                if settings.attacks:
+                    generated.append(
+                        canonical_mods_line(settings.attacks)
+                        + document.newline)
         elif row is not None and node is None:
             if settings.gain is not None:
                 generated.append(
                     f"#GAINSECONDS:"
                     f"{format_course_gain(settings.gain)};"
                     + document.newline)
-        prefix_deletions = list(meter_deletions) + gain_deletions
+            if settings.attacks:
+                generated.append(
+                    canonical_mods_line(settings.attacks)
+                    + document.newline)
+        prefix_deletions = (
+            list(meter_deletions) + gain_deletions
+            + attack_deletions)
         items = []
         for segment in document.anchored:
             if segment.slot is None:
@@ -3081,6 +3158,7 @@ __all__ = [
     "TimedAttack",
     "adjust_effect_baseline",
     "adjust_entry_effect_baseline",
+    "canonical_mods_line",
     "course_append_bytes",
     "course_song_line",
     "course_song_lines",
@@ -3107,6 +3185,7 @@ __all__ = [
     "resolve_course_entries",
     "row_entry_settings",
     "serialize_course_document",
+    "timed_attack_from_input",
     "validate_course_fields",
     "validate_course_title",
     "validate_queue",
