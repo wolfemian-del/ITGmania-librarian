@@ -666,13 +666,16 @@ class CacheFileParse:
     """One cache file's rows plus the facts the load summary reports.
 
     `damaged` is structural evidence only (issues #401/#402): the file
-    is empty or whitespace, is not valid UTF-8, contains no complete
-    MSD tag, or ends in an unterminated tag. A file cut exactly at a
-    tag boundary is indistinguishable from a shorter valid cache and
-    is not claimed damaged. `no_music` means an explicit song-level
-    #HASMUSIC value read as zero the way the game reads it, so the
-    song is omitted; an absent tag is not treated as zero, preserving
-    older caches that predate the tag.
+    is empty or whitespace, contains no complete MSD tag, or ends in
+    an unterminated tag. A file cut exactly at a tag boundary is
+    indistinguishable from a shorter valid cache and is not claimed
+    damaged. Invalid UTF-8 is not evidence: the game copies legacy-
+    encoded title/artist bytes into the cache unchanged, so such a
+    file is healthy and its text reads with replacement characters.
+    `no_music` means an explicit song-level #HASMUSIC value read as
+    zero the way the game reads it, so the song is omitted. An absent
+    tag is a named bound, not zero: game-written caches always carry
+    the tag, and a file without one is kept rather than omitted.
     """
 
     rows: list[dict]
@@ -689,7 +692,9 @@ def _has_music_value(value: str) -> bool:
     first non-digit, and an invalid or out-of-int-range value reads
     as the exception value 0 (v1.3.0 NotesLoaderSSC.cpp, RageUtil.cpp).
     """
-    match = re.match(r"\s*([+-]?)(\d+)", value)
+    # ASCII only: std::stoi knows no Unicode digits or whitespace,
+    # so the caller passes the raw, unstripped value.
+    match = re.match(r"[ \t\n\v\f\r]*([+-]?)([0-9]+)", value)
     if match is None:
         return False
     digits = match.group(2).lstrip("0")
@@ -703,21 +708,58 @@ def _has_music_value(value: str) -> bool:
     return -(2 ** 31) <= parsed < 2 ** 31
 
 
-def _cache_text_is_damaged(text: str, invalid_utf8: bool) -> bool:
-    """Structural damage evidence in cache text; see CacheFileParse."""
-    if invalid_utf8 or not text.strip():
+# One complete MSD tag at a line start, the shape tag_map reads, on
+# newline-normalized text. Groups: (name, raw value).
+_TAG_RE = re.compile(
+    r"(?m)^#([^:;\n]+):((?:\\.|[^;\\\n]|\n(?!#))*);")
+
+
+def _cache_text_is_damaged(text: str) -> bool:
+    """Structural damage evidence in cache text; see CacheFileParse.
+
+    Only the last line-start '#' region is judged, so the check costs
+    a tail scan rather than a second whole-file tag pass: if that
+    region does not begin a complete tag, the file ends in an
+    unterminated tag (a cut inside the name counts, not only inside
+    the value), and a file with no line-start '#' has no tags at all.
+    """
+    if not text.strip():
         return True
-    # Complete MSD tags, with the same line-start shape tag_map reads.
-    tags = list(re.finditer(
-        r"(?m)^#([^:;\r\n]+):((?:\\.|[^;\\\r\n]|"
-        r"(?:\r\n(?!#)|\r(?!\n)(?!#)|\n(?!#)))*);", text))
-    if not tags:
+    start = text.rfind("\n#")
+    if start >= 0:
+        tail = text[start + 1:]
+    elif text.startswith("#"):
+        tail = text
+    else:
         return True
-    # Anything tag-shaped after the last complete tag is an
-    # unterminated final tag: a truncation inside a value, or a stray
-    # trailing backslash with no unescaped semicolon to end at.
-    tail = text[tags[-1].end():]
-    return re.search(r"(?m)^#[^:;\r\n]+:", tail) is not None
+    return _TAG_RE.match(tail) is None
+
+
+def _song_level_has_music(song_text: str, chart_chunks: list[str]):
+    """The raw value of the last song-level #HASMUSIC, or None.
+
+    Song-level is where the engine reads it (v1.3.0
+    NotesLoaderSSC.cpp): before the first #NOTEDATA, and again after
+    a chart's #STEPFILENAME returns the loader to song state. A copy
+    inside a chart, before its #STEPFILENAME, is chart data and does
+    not count. The value is raw and unstripped: _has_music_value
+    applies std::stoi's ASCII rules to exactly what the game read.
+    """
+    value = None
+    for match in _TAG_RE.finditer(song_text):
+        if match.group(1).upper() == "HASMUSIC":
+            value = match.group(2)
+    for chunk in chart_chunks:
+        if not re.search(r"(?mi)^#HASMUSIC:", chunk):
+            continue
+        in_song_state = False
+        for match in _TAG_RE.finditer(chunk):
+            name = match.group(1).upper()
+            if name == "STEPFILENAME":
+                in_song_state = True
+            elif name == "HASMUSIC" and in_song_state:
+                value = match.group(2)
+    return value
 
 
 def parse_cache_file_detailed(path: Path, scores: dict,
@@ -741,24 +783,19 @@ def parse_cache_file_detailed(path: Path, scores: dict,
         edit_index = edit_fallback_index(scores)
     if machine_scores is not None and machine_edit_index is None:
         machine_edit_index = edit_fallback_index(machine_scores)
-    # Cache files are UTF-8 Simfile text; split away the song metadata
-    # before chart parsing. Decode strictly first so invalid bytes are
-    # reported as damage, then fall back to replacement characters so
-    # the readable remainder still parses (issue #402).
-    raw = path.read_bytes()
-    try:
-        text = raw.decode("utf-8-sig")
-        invalid_utf8 = False
-    except UnicodeDecodeError:
-        text = raw.decode("utf-8-sig", errors="replace")
-        invalid_utf8 = True
-    # read_bytes bypasses text mode's universal-newline translation;
-    # restore it so multiline tag values read as they did before.
+    # Cache text is decoded with replacement characters: legacy-
+    # encoded title/artist bytes the game copied in unchanged are
+    # healthy, not damage (issue #402), and the readable remainder
+    # still parses. read_bytes bypasses text mode's universal-
+    # newline translation; restore it so multiline tag values read
+    # as they did before.
+    text = path.read_bytes().decode("utf-8-sig", errors="replace")
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    damaged = _cache_text_is_damaged(text, invalid_utf8)
+    damaged = _cache_text_is_damaged(text)
     chunks = re.split(r"(?m)^#NOTEDATA:;\s*\r?\n", text)
     song_tags = tag_map(chunks[0])
-    if "HASMUSIC" in song_tags and not _has_music_value(song_tags["HASMUSIC"]):
+    has_music = _song_level_has_music(chunks[0], chunks[1:])
+    if has_music is not None and not _has_music_value(has_music):
         # The game writes this cache before rejecting the song for
         # having no music, so the file exists for a song the wheel
         # never shows (issue #401). Omit it, but keep the damage fact:
@@ -923,8 +960,8 @@ def parse_cache_file_task(index, path):
     Takes the file's position in the scanned list and its path as a
     string (cheap and unambiguous across processes) and returns
     (index, rows, skipped_blocks, damaged, no_music). The index is
-    what the parent sorts
-    on, so results can arrive in any order (proposal 0020, D3). A
+    what the parent sorts on, so results can arrive in any order
+    (proposal 0020, D3). A
     malformed file raises PoolParseError, which the parent counts as
     a skipped file; any other failure is an infrastructure failure
     and must not be mistaken for one (Revision 1). Module-level

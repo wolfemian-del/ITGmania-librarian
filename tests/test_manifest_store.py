@@ -169,6 +169,27 @@ class ManifestStoreTests(unittest.TestCase):
         self.assertFalse(result.loaded)
         self.assertEqual(result.reason, "invalid")
 
+    def test_read_entry_with_bad_damage_flags_reports_invalid(self):
+        # The damaged / no-music flags are validated like every other
+        # entry field: missing, boolean, or outside {0, 1} is invalid.
+        for mutate in (lambda e: e.pop("damaged"),
+                       lambda e: e.update(damaged=True),
+                       lambda e: e.update(no_music=2)):
+            with tempfile.TemporaryDirectory() as directory:
+                store, path = self.make_store(directory)
+                entry = sample_entry()
+                mutate(entry)
+                payload = {"format_version": 2,
+                           "cache_dir": str(directory),
+                           "stats_file": str(Path(directory) / "Stats.xml"),
+                           "stats_mtime_ns": 1, "stats_size": 1,
+                           "files": [entry]}
+                path.write_text(json.dumps(payload), encoding="utf-8")
+                result = store.read(Path(directory),
+                                    Path(directory) / "Stats.xml")
+            self.assertFalse(result.loaded)
+            self.assertEqual(result.reason, "invalid")
+
     def test_read_duplicate_file_name_reports_invalid(self):
         with tempfile.TemporaryDirectory() as directory:
             store, path = self.make_store(directory)

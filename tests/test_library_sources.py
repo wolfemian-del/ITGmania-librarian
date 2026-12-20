@@ -111,8 +111,10 @@ class ParsingTests(unittest.TestCase):
         # Issue #401: the game writes the cache, records #HASMUSIC:0,
         # then drops the song. Values read through StringToInt, so an
         # invalid or out-of-range value is also zero; the last copy
-        # wins. An absent tag (an older cache) and a chart-level copy
-        # do not omit the song.
+        # wins. An absent tag (the named bound) and a chart-level copy
+        # before #STEPFILENAME do not omit the song; a copy after
+        # #STEPFILENAME is song-level again and does. Non-ASCII digits
+        # and whitespace are not std::stoi input, so they read as zero.
         base = ("#SONGFILENAME:Songs/Pack/Song/audio.ogg;\n"
                 "{has_music}"
                 "#NOTEDATA:;\n#STEPSTYPE:dance-single;\n"
@@ -128,6 +130,10 @@ class ParsingTests(unittest.TestCase):
             ("#HASMUSIC:1junk;\n", "", False),
             ("", "", False),
             ("#HASMUSIC:1;\n", "#HASMUSIC:0;\n", False),
+            ("#HASMUSIC:\u00a01;\n", "", True),
+            ("#HASMUSIC:\uff11;\n", "", True),
+            ("#HASMUSIC:1;\n",
+             "#STEPFILENAME:chart.sm;\n#HASMUSIC:0;\n", True),
         ]
         with tempfile.TemporaryDirectory() as directory:
             cache_file = Path(directory) / "song.cache"
@@ -144,10 +150,12 @@ class ParsingTests(unittest.TestCase):
                     self.assertFalse(result.damaged)
 
     def test_structurally_damaged_cache_files_are_reported(self):
-        # Issue #402: empty, non-UTF-8, tagless, and unterminated-tag
-        # files carry structural evidence of damage. A complete file
-        # does not, and neither does a song-metadata-only file: that
-        # shape is counted as no charts, not claimed damaged.
+        # Issue #402: empty, tagless, and unterminated-tag files carry
+        # structural evidence of damage, including a cut inside a tag
+        # name. A complete file does not, and neither does a
+        # song-metadata-only file (counted as no charts) or a file
+        # with legacy-encoded title bytes: the game copies those in
+        # unchanged, so invalid UTF-8 alone is not damage.
         valid = ("#SONGFILENAME:Songs/Pack/Song/audio.ogg;\n"
                  "#NOTEDATA:;\n#STEPSTYPE:dance-single;\n"
                  "#DIFFICULTY:Hard;\n")
@@ -156,7 +164,8 @@ class ParsingTests(unittest.TestCase):
             (b" \r\n\t", True, 0),
             (b"not a cache file\n", True, 0),
             (valid.encode() + b"#METER:10", True, 1),
-            (valid.encode() + b"#TITLE:bad \xff;\n", True, 1),
+            (valid.encode() + b"#HAS", True, 1),
+            (valid.encode() + b"#TITLE:caf\xe9;\n", False, 1),
             (valid.encode(), False, 1),
             (b"#SONGFILENAME:Songs/Pack/Song/audio.ogg;\n#TITLE:B;\n",
              False, 0),

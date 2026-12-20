@@ -228,6 +228,24 @@ class SnapshotStoreTests(unittest.TestCase):
         self.assertEqual(result.reason, "invalid")
         self.assertIsNone(result.detail)
 
+    def test_read_schema_version_8_reports_invalid(self):
+        # Issues #401/#402 bump the schema to 9; a literal schema-8
+        # payload (rows parsed before the temp-file / #HASMUSIC fix)
+        # is discarded, not migrated.
+        with tempfile.TemporaryDirectory() as directory:
+            store, path = self.make_store(directory)
+            cache_dir = Path(directory) / "Cache"
+            stats_file = Path(directory) / "Stats.xml"
+            store.write(cache_dir, stats_file, [self.sample_row()], 1, 0, 0, False)
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            payload["schema_version"] = 8
+            path.write_text(json.dumps(payload), encoding="utf-8")
+
+            result = store.read(cache_dir, stats_file)
+
+        self.assertFalse(result.loaded)
+        self.assertEqual(result.reason, "invalid")
+
     def test_read_schema_version_2_reports_invalid(self):
         with tempfile.TemporaryDirectory() as directory:
             store, path = self.make_store(directory)

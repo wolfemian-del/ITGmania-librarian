@@ -4076,6 +4076,33 @@ class SiblingReadTests(_SwitchFixture, unittest.TestCase):
         for row in saved.rows:
             self.assertIn(row["Favorite"], ("★", ""))
 
+    def test_sync_and_switch_rewrites_preserve_damage_counters(self):
+        # Issues #401/#402: the scores-only sync and the profile
+        # switch rewrite the snapshot; the damaged / no-music
+        # counters from the load must survive both rewrites, or the
+        # next startup restore under-reports them.
+        rows = self._rows_for(self.stats_a)
+        instance = self._make_loader(rows)
+        instance._snapshot_damaged_files = 1
+        instance._snapshot_no_music_files = 2
+        snapshot = stores.SnapshotStore(
+            self.snapshot_path, app.HEADERS,
+            stores.LIBRARY_CACHE_SCHEMA_VERSION)
+
+        self._run_sync(instance)
+        self._deliver(instance)
+        saved = snapshot.read(self.cache_dir, self.stats_a)
+        self.assertTrue(saved.loaded)
+        self.assertEqual(saved.damaged_files, 1)
+        self.assertEqual(saved.no_music_files, 2)
+
+        self._run_switch(instance)
+        self._deliver(instance)
+        saved = snapshot.read(self.cache_dir, self.stats_b)
+        self.assertTrue(saved.loaded)
+        self.assertEqual(saved.damaged_files, 1)
+        self.assertEqual(saved.no_music_files, 2)
+
 
 class SwitchRollbackTests(_SwitchFixture, unittest.TestCase):
     """The rollback contract (proposal 0027, §6): synchronous refusals

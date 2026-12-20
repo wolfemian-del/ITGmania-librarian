@@ -504,7 +504,9 @@ class LibraryLoader:
             with os.scandir(cache) as entries:
                 for entry in entries:
                     lowered = entry.name.casefold()
-                    if lowered.startswith("new.") and lowered.endswith(".new"):
+                    if (lowered.startswith("new.")
+                            and lowered.endswith(".new")
+                            and len(lowered) > len("new..new")):
                         continue
                     if not entry.is_file():
                         continue
@@ -785,9 +787,9 @@ class LibraryLoader:
 
         Returns (parsed, skipped): parsed maps each file's scan index
         to (rows, skipped_blocks, damaged, no_music); skipped counts
-        the files whose parse raised. Returns None when a newer Load superseded this scan
-        mid-parse — the caller returns without delivering, the way the
-        old loop returned mid-loop.
+        the files whose parse raised. Returns None when a newer Load
+        superseded this scan mid-parse — the caller returns without
+        delivering, the way the old loop returned mid-loop.
 
         The pool engages only when the list reaches POOL_MIN_FILES
         (proposal 0020, D5): below that the serial loop runs exactly

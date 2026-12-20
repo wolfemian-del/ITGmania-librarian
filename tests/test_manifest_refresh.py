@@ -283,6 +283,9 @@ class ManifestRefreshTests(unittest.TestCase):
         # refresh that re-parses nothing.
         self.write_cache("a.cache", song="Pack/A")
         self.write_cache("new.a.cache.new", song="Pack/A")
+        # "new.new" has no base name, so it is not a game temp name
+        # and is scanned like any other file.
+        self.write_cache("new.new", song="Pack/D")
         (self.cache_dir / "b.cache").write_text(
             "#SONGFILENAME:Songs/Pack/B/audio.ogg;\n#HASMUSIC:0;\n"
             "#NOTEDATA:;\n#STEPSTYPE:dance-single;\n#DIFFICULTY:Hard;\n",
@@ -291,9 +294,10 @@ class ManifestRefreshTests(unittest.TestCase):
         instance = self.make_instance()
         calls = []
         rows1, kwargs1 = self.run_worker(instance, calls)
-        self.assertEqual(sorted(calls), ["a.cache", "b.cache", "c.cache"])
-        self.assertEqual(rows1[1], 3)  # the temp file is not scanned
-        self.assertEqual(len(rows1[0]), 1)
+        self.assertEqual(sorted(calls),
+                         ["a.cache", "b.cache", "c.cache", "new.new"])
+        self.assertEqual(rows1[1], 4)  # the temp file is not scanned
+        self.assertEqual(len(rows1[0]), 2)
         self.assertEqual(kwargs1["no_music_files"], 1)
         self.assertEqual(kwargs1["damaged_files"], 1)
         self.assertEqual(kwargs1["files_without_charts"], 0)
