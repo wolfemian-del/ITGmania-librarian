@@ -1955,7 +1955,12 @@ class CourseBuilder:
                 attack_list.selection_set(select)
                 attack_list.see(select)
             attack_list.configure(state=attack_state)
-            refresh_attack_buttons()
+            # Programmatic selection does not fire
+            # <<ListboxSelect>>, so refill the fields here:
+            # after Remove they would otherwise still hold the
+            # removed attack's values, and Update would write
+            # them over the survivor (PR #399 panel).
+            fill_attack_fields()
 
         attack_fields = tk.Frame(frame, bg=theme.BG_WINDOW)
         attack_fields.grid(row=10, column=1, sticky="ew",
@@ -2014,6 +2019,10 @@ class CourseBuilder:
                 self._entry_vars["attack_length"].set(
                     format_course_gain(attack.length))
                 self._entry_vars["attack_mods"].set(attack.mods)
+            elif not attacks_readonly:
+                for field in ("attack_start", "attack_length",
+                              "attack_mods"):
+                    self._entry_vars[field].set("")
             refresh_attack_buttons()
 
         def read_attack_fields():
@@ -2120,6 +2129,54 @@ class CourseBuilder:
                      sticky="e")
 
         def apply(_event=None):
+            # Typed attack values that were never Added (or
+            # Updated into the selection) would otherwise be
+            # dropped silently (PR #399 panel). Ask, unless
+            # the fields already match the selected attack.
+            if not attacks_readonly:
+                typed = tuple(
+                    self._entry_vars[field].get()
+                    for field in ("attack_start",
+                                  "attack_length",
+                                  "attack_mods"))
+                if any(value.strip() for value in typed):
+                    selected = selected_attack()
+                    current_attack = (
+                        self._entry_attacks[selected]
+                        if selected is not None
+                        and selected < len(self._entry_attacks)
+                        else None)
+                    parsed, error = timed_attack_from_input(
+                        *typed)
+                    if current_attack is None or error is not None \
+                            or parsed != current_attack:
+                        if current_attack is not None:
+                            question = (
+                                "The Start/Length/Mods values "
+                                "have not been updated into the "
+                                "selected timed attack. Update "
+                                "the selected attack with them "
+                                "before applying?")
+                        else:
+                            question = (
+                                "The Start/Length/Mods values "
+                                "have not been added as a timed "
+                                "attack. Add them before "
+                                "applying?")
+                        answer = messagebox.askyesnocancel(
+                            "Entry settings", question,
+                            parent=dialog)
+                        if answer is None:
+                            return "break"
+                        if answer:
+                            attack = read_attack_fields()
+                            if attack is None:
+                                return "break"
+                            if current_attack is not None:
+                                self._entry_attacks[
+                                    selected] = attack
+                            else:
+                                self._entry_attacks.append(attack)
             raw = {
                 "secret": self._entry_vars["secret"].get(),
                 "no_difficult": self._entry_vars[

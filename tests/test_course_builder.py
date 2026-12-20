@@ -2953,17 +2953,41 @@ class CourseBuilderEntrySettingsTests(unittest.TestCase):
         root.update()
         self.assertEqual(
             builder._entry_widgets["attacks"].size(), 1)
-        builder._entry_buttons["Apply"].invoke()
+        # Remove refills the fields from the survivor, so
+        # Update cannot overwrite it with the removed
+        # attack's values (PR #399 panel).
+        self.assertEqual(
+            builder._entry_vars["attack_start"].get(), "10")
+        self.assertEqual(
+            builder._entry_vars["attack_mods"].get(),
+            "reverse, 2x")
+        builder._entry_attack_buttons[
+            "Update selected"].invoke()
+        self.assertEqual(
+            builder._entry_widgets["attacks"].get(0),
+            "10s for 3s: reverse, 2x")
+        # Typed-but-not-added values ask on Apply instead of
+        # dropping silently; Yes adds them.
+        builder._entry_widgets["attacks"].selection_clear(0, "end")
+        builder._entry_vars["attack_start"].set("30")
+        builder._entry_vars["attack_length"].set("2")
+        builder._entry_vars["attack_mods"].set("dizzy")
+        mock_mb = Mock()
+        mock_mb.askyesnocancel.return_value = True
+        with patch.object(course_builder, "messagebox", mock_mb):
+            builder._entry_buttons["Apply"].invoke()
         root.update()
+        mock_mb.askyesnocancel.assert_called_once()
         self.assertEqual(
             builder.entries[1]["_entry_settings"].secret, "hide")
         self.assertEqual(
             builder.entries[1]["_entry_settings"].attacks,
             (library_course.TimedAttack(
-                10.0, 3.0, "reverse, 2x"),))
+                10.0, 3.0, "reverse, 2x"),
+             library_course.TimedAttack(30.0, 2.0, "dizzy")))
         self.assertEqual(
             builder.tree.item("1", "values")[4],
-            "hidden · gain 30s from here · 1 timed attack")
+            "hidden · gain 30s from here · 2 timed attacks")
         # Double-click route selects the row alone and opens;
         # heading/empty space does nothing.
         bbox = builder.tree.bbox("2")

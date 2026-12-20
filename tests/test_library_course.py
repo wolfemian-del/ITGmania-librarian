@@ -1,4 +1,5 @@
 import copy
+import dataclasses
 import unittest
 from collections import namedtuple
 
@@ -2176,6 +2177,36 @@ class EntrySettingsTests(unittest.TestCase):
         node = rows[1]["_course_entry"]
         self.assertEqual(len(node.preserved_attacks), 1)
         self.assertEqual(rows[1]["_entry_settings"].attacks, ())
+        # Same-line preserved sibling stands when the clean
+        # directive beside it is replaced (PR #399 panel):
+        # only clean directives are deletion siblings.
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+               b"#MODS:TIME=30:LEN=0:MODS=mirror"
+               b":TIME=0:LEN=3:MODS=2x; #MODS:TIME=5;\n"
+               b"#SONG:Pack/Beta:Medium:;\n")
+        document, rows = _open(raw)
+        rows[1]["_entry_settings"] = data.EntrySettings(
+            attacks=(data.TimedAttack(1.0, 1.0, "wave"),))
+        out = data.serialize_course_document(
+            document, rows, document.title)
+        self.assertIn(b"#MODS:TIME=5;\n", out)
+        self.assertIn(b"#MODS:TIME=1:LEN=1:MODS=wave;\n", out)
+        self.assertNotIn(b"mirror", out)
+        # Meter clear sharing a line with a replaced #MODS
+        # leaves no stray space (PR #399 panel).
+        raw = (b"#COURSE:T;\n"
+               b"#METER:Regular:10; "
+               b"#MODS:TIME=5:LEN=3:MODS=wave;\n"
+               b"#SONG:Pack/Alpha:Hard:;\n")
+        document, rows = _open(raw)
+        rows[0]["_entry_settings"] = data.EntrySettings(
+            attacks=(data.TimedAttack(5.0, 3.0, "dizzy"),))
+        out = data.serialize_course_document(
+            document, rows, document.title,
+            dataclasses.replace(document.details, meter=None))
+        self.assertNotIn(b"#METER", out)
+        self.assertNotIn(b" \n", out)
+        self.assertIn(b"#MODS:TIME=5:LEN=3:MODS=dizzy;", out)
         # Validation: grammar, float32 cap, length, mods.
         attack, error = data.timed_attack_from_input(
             "10", "5", "reverse, 2x")

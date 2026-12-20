@@ -1780,15 +1780,23 @@ def _prefix_records(text, directives, chunks, kind):
     preserved = []
     notes = []
     clean_attacks = []
-    for directive in mods_directives:
+    parsed_directives = [
+        (directive, *_parse_attack_directive(text, directive))
+        for directive in mods_directives]
+    # Only clean directives are deletion siblings: an unclean
+    # directive sharing the line is preserved text, so its
+    # presence must keep the line (PR #399 panel).
+    clean_directives = [
+        directive for directive, clean, _attacks
+        in parsed_directives if clean]
+    for directive, clean, attacks in parsed_directives:
         order, _chunk = chunk_for(directive)
-        clean, attacks = _parse_attack_directive(text, directive)
         attack_records.append(AttackDirective(
             chunk_order=order,
             directive_span=(directive.start - order,
                             directive.end - order),
             delete_range=_alone_line_delete_range(
-                text, directive, mods_directives),
+                text, directive, clean_directives),
             clean=clean, attacks=attacks,
             raw=text[directive.start:directive.end]))
         if clean:
@@ -2143,6 +2151,33 @@ def _piece_text(text, source_start, segment_order, rewrites,
             merged[-1] = (merged[-1][0], max(merged[-1][1], end), "")
         else:
             merged.append((start, end, ""))
+    # Swallow spaces/tabs between two deletions, so
+    # directives deleted from a shared line (a meter clear
+    # beside a replaced #MODS) leave no stray space behind.
+    # Spaces beside surviving text stay byte-identical, and
+    # line breaks stay: the line structure is the file's.
+    # The neighbouring deletion may sit in the adjacent
+    # piece (meter in an anchored segment, #MODS in the
+    # prefix chunk), leaving the space at this piece's edge.
+    joined = []
+    for start, end, _repl in merged:
+        if joined and set(text[joined[-1][1]:start]) <= {" ", "\t"}:
+            joined[-1] = (joined[-1][0], end, "")
+        else:
+            joined.append((start, end, ""))
+    merged = joined
+    if merged and source_start is not None:
+        piece_end = source_start + len(text)
+        if any(delete_start == piece_end
+               for delete_start, _delete_end in deletions):
+            start, end, _repl = merged[-1]
+            if set(text[end:]) <= {" ", "\t"} and end < len(text):
+                merged[-1] = (start, len(text), "")
+        if any(delete_end == source_start
+               for _delete_start, delete_end in deletions):
+            start, end, _repl = merged[0]
+            if set(text[:start]) <= {" ", "\t"} and start > 0:
+                merged[0] = (0, end, "")
     # A value rewrite inside its own piece's deletion is
     # subsumed by it rather than applied.
     spans = [
@@ -2658,7 +2693,7 @@ def _ordered_pieces(document: CourseDocument, rows: list,
                     slot == len(rows) and segment.slot > slot):
                 text = _piece_text(
                     segment.text, segment.order, segment.order,
-                    rewrites, meter_deletions)
+                    rewrites, prefix_deletions)
                 items.append((segment.order, _Piece(
                     "text", text, source_start=segment.order)))
         if slot == 0:
