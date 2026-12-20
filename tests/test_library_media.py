@@ -43,7 +43,8 @@ class SongRootsTests(unittest.TestCase):
         self.save_dir.mkdir(parents=True)
 
     def _write_prefs(self, text, encoding="utf-8"):
-        (self.save_dir / "Preferences.ini").write_text(text, encoding=encoding)
+        (self.save_dir / "Preferences.ini").write_text(
+            "[Options]\n" + text, encoding=encoding)
 
     def test_roots_from_preferences_ini(self):
         extra1 = self.base / "extra1"
@@ -126,6 +127,125 @@ class SongRootsTests(unittest.TestCase):
         self.assertEqual(media.song_roots(None), [])
 
 
+class IniExactnessTests(unittest.TestCase):
+    """Issue #400: Preferences.ini read exactly as the game reads it."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.user_data = self.base / "userdata"
+        self.cache_dir = self.user_data / "Cache" / "Songs"
+        self.cache_dir.mkdir(parents=True)
+        self.save_dir = self.user_data / "Save"
+        self.save_dir.mkdir(parents=True)
+        self.install = self.base / "install"
+        (self.install / "Data").mkdir(parents=True)
+
+    def _write_raw_prefs(self, text):
+        (self.save_dir / "Preferences.ini").write_text(text)
+
+    def test_trailing_backslash_glues_the_next_line(self):
+        # A drive root ends in a backslash, which the engine reads
+        # as a line continuation: the next key never exists.
+        self._write_raw_prefs(
+            "[Options]\n"
+            "AdditionalSongFoldersWritable=D:\\\n"
+            "AdditionalSongFoldersReadOnly=E:\\C\n")
+        self.assertEqual(media.song_roots(self.cache_dir), [
+            Path("D:AdditionalSongFoldersReadOnly=E:\\C"),
+            self.user_data / "Songs",
+        ])
+
+    def test_continuation_open_at_eof_discards_the_line(self):
+        self._write_raw_prefs(
+            "[Options]\n"
+            "AdditionalSongFoldersWritable=D:\\\n")
+        self.assertEqual(media.song_roots(self.cache_dir),
+                         [self.user_data / "Songs"])
+
+    def test_values_and_list_entries_are_not_trimmed(self):
+        extra1 = self.base / "extra1"
+        extra2 = self.base / "extra2"
+        self._write_raw_prefs(
+            "[Options]\n"
+            f"AdditionalSongFoldersWritable= {extra1}, {extra2} \n")
+        self.assertEqual(media.song_roots(self.cache_dir), [
+            Path(f" {extra2} "), Path(f" {extra1}"),
+            self.user_data / "Songs",
+        ])
+
+    def test_only_the_options_section_counts(self):
+        before = self.base / "before"
+        game = self.base / "game"
+        options = self.base / "options"
+        other = self.base / "other"
+        again = self.base / "again"
+        self._write_raw_prefs(
+            f"AdditionalSongFoldersWritable={before}\n"
+            "[Game-dance]\n"
+            f"AdditionalSongFoldersWritable={game}\n"
+            "[Options]\n"
+            f"AdditionalSongFoldersWritable={options}\n"
+            "[Other]\n"
+            f"AdditionalSongFoldersWritable={other}\n"
+            "[Options]\n"
+            f"AdditionalSongFoldersReadOnly={again}\n")
+        self.assertEqual(media.song_roots(self.cache_dir), [
+            options, again, self.user_data / "Songs"])
+
+    def test_section_header_must_match_exactly(self):
+        extra = self.base / "extra"
+        for header in ("[Options] ", " [Options]", "[ Options ]"):
+            with self.subTest(header=header):
+                self._write_raw_prefs(
+                    f"{header}\n"
+                    f"AdditionalSongFoldersWritable={extra}\n")
+                self.assertEqual(media.song_roots(self.cache_dir),
+                                 [self.user_data / "Songs"])
+
+    def test_key_is_trimmed_and_comments_need_first_column(self):
+        extra = self.base / "extra"
+        commented = self.base / "commented"
+        self._write_raw_prefs(
+            "[Options]\n"
+            f";AdditionalSongFoldersWritable={commented}\n"
+            f"//AdditionalSongFoldersWritable={commented}\n"
+            f"--AdditionalSongFoldersWritable={commented}\n"
+            f" \tAdditionalSongFoldersWritable\t={extra}\n")
+        self.assertEqual(media.song_roots(self.cache_dir),
+                         [extra, self.user_data / "Songs"])
+
+    def test_nonempty_deprecated_value_wins_even_without_entries(self):
+        writable = self.base / "writable"
+        self._write_raw_prefs(
+            "[Options]\n"
+            "AdditionalSongFolders=,\n"
+            f"AdditionalSongFoldersWritable={writable}\n")
+        self.assertEqual(media.song_roots(self.cache_dir),
+                         [self.user_data / "Songs"])
+        self._write_raw_prefs(
+            "[Options]\n"
+            "AdditionalSongFolders= \n"
+            f"AdditionalSongFoldersWritable={writable}\n")
+        self.assertEqual(media.song_roots(self.cache_dir),
+                         [Path(" "), self.user_data / "Songs"])
+
+    def test_static_ini_uses_the_same_exact_rules(self):
+        prefs_extra = self.base / "prefs-extra"
+        self._write_raw_prefs(
+            "[Options]\n"
+            f"AdditionalSongFoldersWritable={prefs_extra}\n")
+        (self.install / "Data" / "Static.ini").write_text(
+            "[Options]\n"
+            "AdditionalSongFoldersWritable=D:\\\n"
+            "AdditionalSongFoldersReadOnly=E:\\C\n")
+        self.assertEqual(
+            media.song_roots(self.cache_dir, install_root=self.install),
+            [Path("D:AdditionalSongFoldersReadOnly=E:\\C"),
+             self.user_data / "Songs"])
+
+
 class RootMountDirsTests(unittest.TestCase):
     """The virtual-root mount dirs (issue #334, Revision 2)."""
 
@@ -140,7 +260,8 @@ class RootMountDirsTests(unittest.TestCase):
         self.save_dir.mkdir(parents=True)
 
     def _write_prefs(self, text, encoding="utf-8"):
-        (self.save_dir / "Preferences.ini").write_text(text, encoding=encoding)
+        (self.save_dir / "Preferences.ini").write_text(
+            "[Options]\n" + text, encoding=encoding)
 
     def test_mount_dirs_from_preferences_ini(self):
         extra1 = self.base / "extra1"
@@ -210,7 +331,7 @@ class PackagesDirsTests(unittest.TestCase):
         self.install = self.base / "install"
 
     def _write_prefs(self, text):
-        (self.save_dir / "Preferences.ini").write_text(text)
+        (self.save_dir / "Preferences.ini").write_text("[Options]\n" + text)
 
     def test_order_additional_user_data_install(self):
         folders1 = self.base / "folders1"
@@ -790,7 +911,7 @@ class StaticIniTests(unittest.TestCase):
         (self.install / "Data").mkdir(parents=True)
 
     def _write_prefs(self, text):
-        (self.save_dir / "Preferences.ini").write_text(text)
+        (self.save_dir / "Preferences.ini").write_text("[Options]\n" + text)
 
     def _write_static(self, text, where=None):
         (where or self.install / "Data" / "Static.ini").write_text(text)

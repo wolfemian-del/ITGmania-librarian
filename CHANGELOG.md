@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- The additional song folders from `Preferences.ini` (and the install folder's `Data/Static.ini` override) are now read exactly as the game reads them: only the `[Options]` section counts, a line ending in a backslash continues onto the next line (so a drive root such as `D:\` glues the following line into its value, as it does in game), and spaces in values and after commas are kept rather than trimmed. A folder list the game mounts differently from how it looks can therefore no longer make Librarian look in folders the game does not, or miss the ones it does. (Issue #400.)
 - At the smallest window size, some buttons were cut off or missing entirely: the search row asked for more width than the 900-pixel minimum window has, so **Export CSV**, **Build course…**, and the Distribution toggle could be unreachable. The filter controls now sit together on a second row under the search and action buttons, and a long pick name on a filter button is shortened sooner (hovering still shows the full picks), so every control stays reachable at the minimum size. (Issue #386.)
 
 ### Documentation
