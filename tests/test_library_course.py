@@ -1,4 +1,5 @@
 import copy
+import dataclasses
 import unittest
 from collections import namedtuple
 
@@ -2094,14 +2095,15 @@ class EntrySettingsTests(unittest.TestCase):
         _doc, rows = _open(raw)
         attack = rows[1]["_entry_settings"].attacks[0]
         self.assertEqual((attack.start, attack.length), (5.0, 7.0))
-        # Stage 1 generates no canonical #MODS line for a
-        # generated row carrying attacks; that is stage 2.
+        # Stage 2 generates the canonical #MODS line for a
+        # generated row carrying attacks.
         row = {"Course path": "Pack/Alpha", "Difficulty": "Hard",
                "_entry_settings": data.EntrySettings(
                    attacks=(data.TimedAttack(10.0, 5.0, "wave"),))}
         self.assertEqual(
             data.course_song_lines([row]),
-            ["#SONG:Pack/Alpha:Hard:;"])
+            ["#MODS:TIME=10:LEN=5:MODS=wave;",
+             "#SONG:Pack/Alpha:Hard:;"])
         document, rows = _open(
             b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n")
         fresh = {"Pack": "Pack", "Title": "Beta",
@@ -2112,7 +2114,195 @@ class EntrySettingsTests(unittest.TestCase):
                          10.0, 5.0, "wave"),))}
         out = data.serialize_course_document(
             document, rows + [fresh], document.title)
+        self.assertIn(
+            b"#MODS:TIME=10:LEN=5:MODS=wave;\n"
+            b"#SONG:Pack/Beta:Medium:;", out)
+
+    def test_timed_attack_editor_serialization(self):
+        # Clean multi-directive prefix: unchanged byte-identical;
+        # edited attacks regenerate one canonical directive in
+        # order; clearing deletes whole lines.
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+               b"#MODS:TIME=10:LEN=5:MODS=reverse, 2x;\n"
+               b"#MODS:TIME=20:MODS=wave;\n"
+               b"#SONG:Pack/Beta:Medium:;\n")
+        document, rows = _open(raw)
+        self.assertEqual(
+            data.serialize_course_document(
+                document, rows, document.title), raw)
+        settings = rows[1]["_entry_settings"]
+        rows[1]["_entry_settings"] = data.EntrySettings(
+            attacks=settings.attacks + (
+                data.TimedAttack(30.0, 2.0, "dizzy"),))
+        out = data.serialize_course_document(
+            document, rows, document.title)
+        self.assertIn(
+            b"#MODS:TIME=10:LEN=5:MODS=reverse, 2x"
+            b":TIME=20:LEN=0:MODS=wave"
+            b":TIME=30:LEN=2:MODS=dizzy;\n"
+            b"#SONG:Pack/Beta:Medium:;", out)
+        self.assertEqual(out.count(b"#MODS"), 1)
+        rows[1]["_entry_settings"] = data.EntrySettings()
+        out = data.serialize_course_document(
+            document, rows, document.title)
         self.assertNotIn(b"#MODS", out)
+        self.assertNotIn(b"\n\n", out)
+        # Duplicate copy cleared: twin keeps its attacks
+        # (per-position deletion union).
+        document, rows = _open(raw)
+        twin = dict(rows[1])
+        twin["_entry_settings"] = data.EntrySettings()
+        out = data.serialize_course_document(
+            document, rows + [twin], document.title)
+        self.assertEqual(out.count(b"#MODS:TIME=10"), 1)
+        # Preserved attacks are never regenerated; a
+        # zero-attack preserved directive does not block
+        # editing clean ones and stands.
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+               b"#MODS:reverse;\n"
+               b"#MODS:TIME=5:LEN=3:MODS=wave;\n"
+               b"#SONG:Pack/Beta:Medium:;\n")
+        document, rows = _open(raw)
+        rows[1]["_entry_settings"] = data.EntrySettings(
+            attacks=(data.TimedAttack(5.0, 3.0, "dizzy"),))
+        out = data.serialize_course_document(
+            document, rows, document.title)
+        self.assertIn(b"#MODS:reverse;\n", out)
+        self.assertIn(b"#MODS:TIME=5:LEN=3:MODS=dizzy;", out)
+        # Unclean with attacks: preserved, counted.
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+               b"#MODS:TIME=5:LEN=3:MODS=wave=foo;\n"
+               b"#SONG:Pack/Beta:Medium:;\n")
+        _doc, rows = _open(raw)
+        node = rows[1]["_course_entry"]
+        self.assertEqual(len(node.preserved_attacks), 1)
+        self.assertEqual(rows[1]["_entry_settings"].attacks, ())
+        # Same-line preserved sibling stands when the clean
+        # directive beside it is replaced (PR #399 panel):
+        # only clean directives are deletion siblings.
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+               b"#MODS:TIME=30:LEN=0:MODS=mirror"
+               b":TIME=0:LEN=3:MODS=2x; #MODS:TIME=5;\n"
+               b"#SONG:Pack/Beta:Medium:;\n")
+        document, rows = _open(raw)
+        rows[1]["_entry_settings"] = data.EntrySettings(
+            attacks=(data.TimedAttack(1.0, 1.0, "wave"),))
+        out = data.serialize_course_document(
+            document, rows, document.title)
+        self.assertIn(b"#MODS:TIME=5;\n", out)
+        self.assertIn(b"#MODS:TIME=1:LEN=1:MODS=wave;\n", out)
+        self.assertNotIn(b"mirror", out)
+        # Meter clear sharing a line with a replaced #MODS
+        # leaves no stray space (PR #399 panel).
+        raw = (b"#COURSE:T;\n"
+               b"#METER:Regular:10; "
+               b"#MODS:TIME=5:LEN=3:MODS=wave;\n"
+               b"#SONG:Pack/Alpha:Hard:;\n")
+        document, rows = _open(raw)
+        rows[0]["_entry_settings"] = data.EntrySettings(
+            attacks=(data.TimedAttack(5.0, 3.0, "dizzy"),))
+        out = data.serialize_course_document(
+            document, rows, document.title,
+            dataclasses.replace(document.details, meter=None))
+        self.assertNotIn(b"#METER", out)
+        self.assertNotIn(b" \n", out)
+        self.assertIn(b"#MODS:TIME=5:LEN=3:MODS=dizzy;", out)
+        # Whitespace nits (PR #399 panel, Revision 1
+        # re-review): indentation after a wholly deleted line
+        # is the next line's and stays, in one piece and
+        # across the anchored/chunk boundary alike.
+        for raw, clear in [
+                (b"#COURSE:T;\n#METER:Regular:7;\n"
+                 b"  #METER:Regular:7; #DESCRIPTION:d;\n"
+                 b"#SONG:Pack/Alpha:Hard:;\n", False),
+                (b"#COURSE:T;\n#METER:Regular:7;\n"
+                 b"  #MODS:TIME=5:LEN=3:MODS=wave;"
+                 b" #DESCRIPTION:d;\n"
+                 b"#SONG:Pack/Alpha:Hard:;\n", True)]:
+            document, rows = _open(raw)
+            if clear:
+                rows[0]["_entry_settings"] = data.EntrySettings()
+            out = data.serialize_course_document(
+                document, rows, document.title,
+                dataclasses.replace(
+                    document.details, meter=None))
+            self.assertEqual(
+                out,
+                b"#COURSE:T;\n   #DESCRIPTION:d;\n"
+                b"#SONG:Pack/Alpha:Hard:;\n")
+        # A shared line whose directives are all deleted goes
+        # whole, indentation and break included, instead of
+        # leaving an empty line: header, indented CRLF, after
+        # an entry, and gain beside attacks mid-course.
+        for raw, index, meter in [
+                (b"#COURSE:T;\n#METER:Regular:7;"
+                 b" #MODS:TIME=5:LEN=3:MODS=wave;\n"
+                 b"#SONG:Pack/Alpha:Hard:;\n", 0, True),
+                (b"#COURSE:T;\n  #METER:Regular:7;"
+                 b"  #MODS:TIME=5:LEN=3:MODS=wave;  \r\n"
+                 b"#SONG:Pack/Alpha:Hard:;\n", 0, True),
+                (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+                 b"#METER:Regular:7;"
+                 b" #MODS:TIME=5:LEN=3:MODS=wave;\n"
+                 b"#SONG:Pack/Beta:Medium:;\n", 1, True),
+                (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+                 b"#GAINSECONDS:30;"
+                 b" #MODS:TIME=5:LEN=3:MODS=wave;\n"
+                 b"#SONG:Pack/Beta:Medium:;\n", 1, False)]:
+            document, rows = _open(raw)
+            rows[index]["_entry_settings"] = data.EntrySettings()
+            details = dataclasses.replace(
+                document.details, meter=None) if meter else None
+            out = data.serialize_course_document(
+                document, rows, document.title, details)
+            self.assertNotIn(b"\n\n", out)
+            self.assertNotIn(b"\r", out)
+            self.assertNotIn(b"  #SONG", out)
+        # A meter sharing an entry's line is not a whole line:
+        # its break stays, so the next directive keeps its
+        # line. A shared trailer line at EOF goes whole.
+        document, rows = _open(
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;"
+            b" #METER:Regular:7;\n#DESCRIPTION:d;\n")
+        out = data.serialize_course_document(
+            document, rows, document.title,
+            dataclasses.replace(document.details, meter=None))
+        self.assertEqual(
+            out,
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:; \n"
+            b"#DESCRIPTION:d;\n")
+        document, rows = _open(
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+            b"  #METER:Regular:7; #METER:Regular:8;")
+        out = data.serialize_course_document(
+            document, rows, document.title,
+            dataclasses.replace(document.details, meter=None))
+        self.assertEqual(
+            out, b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n")
+        # Validation: grammar, float32 cap, length, mods.
+        attack, error = data.timed_attack_from_input(
+            "10", "5", "reverse, 2x")
+        self.assertIsNone(error)
+        self.assertEqual(
+            attack, data.TimedAttack(10.0, 5.0, "reverse, 2x"))
+        for args, needle in [
+                (("-1", "5", "wave"), "start"),
+                (("1e999", "5", "wave"), "larger"),
+                (("nan", "5", "wave"), "start"),
+                (("0x10", "5", "wave"), "start"),
+                (("10", "0", "wave"), "greater than zero"),
+                (("10", "5", ""), "empty"),
+                (("10", "5", "wave=foo"), "'='")]:
+            with self.subTest(args=args):
+                _attack, error = data.timed_attack_from_input(*args)
+                self.assertIn(needle, error)
+        # Canonical example shape.
+        self.assertEqual(
+            data.canonical_mods_line((
+                data.TimedAttack(10.0, 5.0, "reverse, 2x"),
+                data.TimedAttack(20.0, 3.0, "wave"))),
+            "#MODS:TIME=10:LEN=5:MODS=reverse, 2x"
+            ":TIME=20:LEN=3:MODS=wave;")
 
     def test_validate_backstop_concrete_only(self):
         row = {"Course path": "Pack/Alpha", "Difficulty": "Hard",
@@ -2161,6 +2351,15 @@ class EntrySettingsPinTests(unittest.TestCase):
             issue.severity == "blocking" for issue in issues))
 
 class EntryDeletionUnionTests(unittest.TestCase):
+    def test_piece_text_unknown_line_start_not_whole(self):
+        # With no line break in the known neighbours, a
+        # deleted directive's line may extend past them, so
+        # it is not treated as a whole line (PR #399 panel).
+        out = data._piece_text(
+            "#METER:Regular:7;\n#DESCRIPTION:d;\n", 50, None,
+            {}, [(50, 67)], before=(("  ", None),))
+        self.assertEqual(out, "\n#DESCRIPTION:d;\n")
+
     def test_piece_text_unions_overlapping_deletions(self):
         # Cross-mechanism ranges overlapping in one piece delete
         # once instead of asserting (Proposal 0038).

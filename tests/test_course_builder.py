@@ -2643,7 +2643,7 @@ class CourseBuilderDetailsPinTests(unittest.TestCase):
 
 
 class CourseBuilderEntrySettingsTests(unittest.TestCase):
-    """Proposal 0038 stage 1: modal input, apply, fold, append."""
+    """Proposal 0038: modal input, apply, fold, append, attacks."""
 
     def _builder(self, entries=()):
         builder = make_builder(entries, _open_library())
@@ -2797,10 +2797,10 @@ class CourseBuilderEntrySettingsTests(unittest.TestCase):
             self.assertIn(b"noshowcourse", data)
             self.assertNotIn(b"#GAINSECONDS:45;", data)
 
-    def test_dropped_attacks_warn_on_append_and_save_new(self):
-        # Generated lines cannot write timed attacks yet, so
-        # append and save-new from a fresh queue confirm first
-        # instead of dropping them silently (PR #398 panel).
+    def test_attacks_written_on_append_and_save_new(self):
+        # Stage 2: generated lines write the canonical #MODS
+        # directive, so append/save-new/Save need no dropped-
+        # attack confirmation.
         with tempfile.TemporaryDirectory() as directory:
             target = Path(directory) / "target.crs"
             target.write_bytes(
@@ -2816,61 +2816,19 @@ class CourseBuilderEntrySettingsTests(unittest.TestCase):
                 askopenfilename=Mock(return_value=str(target)),
                 asksaveasfilename=Mock(return_value=str(path)))
             mock_mb = Mock()
-            mock_mb.askyesno.return_value = False
             with patch.object(course_builder, "filedialog", mock_fd), \
                     patch.object(course_builder, "messagebox", mock_mb):
                 builder.append_to_existing()
-                self.assertNotIn(b"Pack/Beta", target.read_bytes())
                 builder.save_new()
-                self.assertFalse(path.exists())
-                titles = [call[0][0] for call in
-                          mock_mb.askyesno.call_args_list]
-                self.assertEqual(titles, [
-                    "Timed attacks will not be appended",
-                    "Timed attacks will not be written"])
-                # Accepting writes the charts, attacks omitted.
-                mock_mb.askyesno.return_value = True
-                builder.append_to_existing()
-                builder.save_new()
-            self.assertIn(b"Pack/Beta", target.read_bytes())
-            self.assertNotIn(b"#MODS", target.read_bytes())
-            self.assertIn(b"Pack/Beta", path.read_bytes())
-            self.assertNotIn(b"#MODS", path.read_bytes())
-            # The rows stay node-less behind the document
-            # shell, so the next ordinary Save warns again
-            # instead of dropping the attacks silently
-            # (PR #398 panel).
-            written = path.read_bytes()
-            mock_mb.askyesno.reset_mock()
-            mock_mb.askyesno.return_value = False
-            with patch.object(course_builder, "messagebox", mock_mb):
+                written = path.read_bytes()
                 builder.save_course()
-                self.assertEqual(path.read_bytes(), written)
-                mock_mb.askyesno.return_value = True
-                builder.save_course()
-            titles = [call[0][0] for call in
-                      mock_mb.askyesno.call_args_list]
-            self.assertEqual(titles, [
-                "Timed attacks will not be written",
-                "Timed attacks will not be written"])
-            # Saving an opened document preserves attacks in
-            # its original text, so no warning there.
-            opened = Path(directory) / "opened.crs"
-            opened.write_bytes(
-                b"#COURSE:Opened;\n"
-                b"#MODS:TIME=5:LEN=3:MODS=wave;\n"
-                b"#SONG:Pack/Alpha:Hard:;\n")
-            builder = self._builder()
-            self._open(builder, opened)
-            copy = Path(directory) / "copy.crs"
-            mock_fd = Mock(
-                asksaveasfilename=Mock(return_value=str(copy)))
-            mock_mb = Mock()
-            with patch.object(course_builder, "filedialog", mock_fd), \
-                    patch.object(course_builder, "messagebox", mock_mb):
-                builder.save_as()
             mock_mb.askyesno.assert_not_called()
-            self.assertIn(b"#MODS:TIME=5", copy.read_bytes())
+            self.assertIn(
+                b"#MODS:TIME=5:LEN=3:MODS=wave;\n"
+                b"#SONG:Pack/Beta:Medium:;", target.read_bytes())
+            self.assertIn(b"#MODS:TIME=5", written)
+            # Second Save byte-identical with attacks present.
+            self.assertEqual(path.read_bytes(), written)
 
     def test_reload_preserves_settings_across_classification(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2978,13 +2936,58 @@ class CourseBuilderEntrySettingsTests(unittest.TestCase):
             "disabled")
         builder._entry_vars["secret"].set("hide")
         builder._entry_vars["gain"].set("30")
-        builder._entry_buttons["Apply"].invoke()
+        # Timed-attack list: add, update selected, add+remove.
+        builder._entry_vars["attack_start"].set("10")
+        builder._entry_vars["attack_length"].set("5")
+        builder._entry_vars["attack_mods"].set("reverse, 2x")
+        builder._entry_attack_buttons["Add"].invoke()
         root.update()
+        self.assertEqual(
+            builder._entry_widgets["attacks"].size(), 1)
+        builder._entry_vars["attack_length"].set("3")
+        builder._entry_attack_buttons["Update selected"].invoke()
+        builder._entry_vars["attack_start"].set("20")
+        builder._entry_vars["attack_mods"].set("wave")
+        builder._entry_attack_buttons["Add"].invoke()
+        builder._entry_attack_buttons["Remove selected"].invoke()
+        root.update()
+        self.assertEqual(
+            builder._entry_widgets["attacks"].size(), 1)
+        # Remove refills the fields from the survivor, so
+        # Update cannot overwrite it with the removed
+        # attack's values (PR #399 panel).
+        self.assertEqual(
+            builder._entry_vars["attack_start"].get(), "10")
+        self.assertEqual(
+            builder._entry_vars["attack_mods"].get(),
+            "reverse, 2x")
+        builder._entry_attack_buttons[
+            "Update selected"].invoke()
+        self.assertEqual(
+            builder._entry_widgets["attacks"].get(0),
+            "10s for 3s: reverse, 2x")
+        # Typed-but-not-added values ask on Apply instead of
+        # dropping silently; Yes adds them.
+        builder._entry_widgets["attacks"].selection_clear(0, "end")
+        builder._entry_vars["attack_start"].set("30")
+        builder._entry_vars["attack_length"].set("2")
+        builder._entry_vars["attack_mods"].set("dizzy")
+        mock_mb = Mock()
+        mock_mb.askyesnocancel.return_value = True
+        with patch.object(course_builder, "messagebox", mock_mb):
+            builder._entry_buttons["Apply"].invoke()
+        root.update()
+        mock_mb.askyesnocancel.assert_called_once()
         self.assertEqual(
             builder.entries[1]["_entry_settings"].secret, "hide")
         self.assertEqual(
+            builder.entries[1]["_entry_settings"].attacks,
+            (library_course.TimedAttack(
+                10.0, 3.0, "reverse, 2x"),
+             library_course.TimedAttack(30.0, 2.0, "dizzy")))
+        self.assertEqual(
             builder.tree.item("1", "values")[4],
-            "hidden · gain 30s from here")
+            "hidden · gain 30s from here · 2 timed attacks")
         # Double-click route selects the row alone and opens;
         # heading/empty space does nothing.
         bbox = builder.tree.bbox("2")

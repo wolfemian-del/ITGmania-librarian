@@ -48,6 +48,7 @@ from itgmania_library.library_course import (
     resolve_course_entries,
     row_entry_settings,
     serialize_course_document,
+    timed_attack_from_input,
     validate_course_fields,
     validate_course_title,
     validate_queue,
@@ -1621,7 +1622,7 @@ class CourseBuilder:
         dialog.grab_set()
         dialog.focus_force()
 
-    # --- Entry settings (Proposal 0038, stage 1) ---------------------
+    # --- Entry settings (Proposal 0038) ---------------------
 
     def _entry_settings_on_click(self, event):
         """Double/right-click: select that row alone, then open."""
@@ -1644,19 +1645,23 @@ class CourseBuilder:
         self.open_entry_settings(selected[0])
         return "break"
 
-    def _entry_from_input(self, raw, current, gain_editable):
+    def _entry_from_input(self, raw, current, gain_editable,
+                          attacks=None):
         """Validate modal input into EntrySettings, or an error.
 
         Validation runs per changed field only, as in details,
         so an existing value the builder would refuse to write
         round-trips untouched while another field is edited.
-        Attacks carry through untouched in stage 1.
+        Attacks arrive already validated by the list editor;
+        None carries the current tuple through (preserved
+        read-only list, criteria).
         """
         secret = raw["secret"]
         values = {
             "secret": None if secret == "default" else secret,
             "no_difficult": bool(raw["no_difficult"]),
-            "attacks": current.attacks,
+            "attacks": (current.attacks if attacks is None
+                        else tuple(attacks)),
         }
         award_text = str(raw["award"]).strip()
         seed_award = "" if current.award is None else str(current.award)
@@ -1877,6 +1882,204 @@ class CourseBuilder:
             "minimum time still applies.")
         if not gain_editable and not criteria:
             gain_entry.configure(state="disabled")
+
+        # Timed attacks (stage 2): list over Start/Length/Mods
+        # fields with Add/Update/Remove. Preserved attacks
+        # (unclean directives) make the whole list read-only:
+        # regenerating around one could reorder overlapping
+        # attacks. A zero-attack preserved directive is a
+        # note and does not block editing.
+        preserved_attacks = tuple(
+            getattr(node, "preserved_attacks", ()) or ())
+        attacks_readonly = criteria or bool(preserved_attacks)
+        self._entry_attacks = list(current.attacks)
+        self._entry_attacks_readonly = attacks_readonly
+        attack_state = "disabled" if attacks_readonly else "normal"
+        tk.Label(frame, text="Timed attacks", anchor="w",
+                 fg=theme.TEXT_FIELD_LABEL, bg=theme.BG_WINDOW,
+                 font=theme.FONT_BODY).grid(
+                     row=9, column=0, sticky="nw", pady=(0, gap),
+                     padx=(0, gap))
+        attack_box = tk.Frame(frame, bg=theme.BG_WINDOW)
+        attack_box.grid(row=9, column=1, sticky="ew",
+                        pady=(0, gap))
+        attack_list = tk.Listbox(
+            attack_box, height=4, exportselection=False,
+            bg=theme.BG_INPUT, fg=theme.TEXT_PRIMARY,
+            selectbackground=theme.ACCENT,
+            selectforeground=theme.TEXT_ON_ACCENT,
+            relief="flat", font=theme.FONT_BODY,
+            highlightthickness=scale_pixels(1, self._dpi_scale),
+            highlightbackground=theme.BORDER,
+            highlightcolor=theme.ACCENT, state=attack_state)
+        attack_scroll = tk.Scrollbar(
+            attack_box, orient="vertical",
+            command=attack_list.yview)
+        attack_list.configure(yscrollcommand=attack_scroll.set)
+        attack_list.pack(side="left", fill="both", expand=True)
+        attack_scroll.pack(side="right", fill="y")
+        self._entry_widgets["attacks"] = attack_list
+        # Display in source order for opened entries.
+        display_attacks = []
+        if node is not None and node.attack_directives:
+            for record in node.attack_directives:
+                for attack in record.attacks:
+                    display_attacks.append(
+                        (attack, not record.clean))
+        else:
+            display_attacks = [
+                (attack, False) for attack in current.attacks]
+            display_attacks += [
+                (attack, True) for attack in preserved_attacks]
+
+        def attack_label(attack, preserved=False):
+            label = (
+                f"{format_course_gain(attack.start)}s for "
+                f"{format_course_gain(attack.length)}s: "
+                f"{attack.mods}")
+            return f"Preserved: {label}" if preserved else label
+
+        def refresh_attack_list(select=None):
+            attack_list.configure(state="normal")
+            attack_list.delete(0, "end")
+            if attacks_readonly and display_attacks:
+                rows = display_attacks
+            else:
+                rows = [(attack, False)
+                        for attack in self._entry_attacks]
+            for attack, preserved in rows:
+                attack_list.insert(
+                    "end", attack_label(attack, preserved))
+            if select is not None and rows:
+                select = max(0, min(select, len(rows) - 1))
+                attack_list.selection_set(select)
+                attack_list.see(select)
+            attack_list.configure(state=attack_state)
+            # Programmatic selection does not fire
+            # <<ListboxSelect>>, so refill the fields here:
+            # after Remove they would otherwise still hold the
+            # removed attack's values, and Update would write
+            # them over the survivor (PR #399 panel).
+            fill_attack_fields()
+
+        attack_fields = tk.Frame(frame, bg=theme.BG_WINDOW)
+        attack_fields.grid(row=10, column=1, sticky="ew",
+                           pady=(0, gap))
+        for column, (field, label, width) in enumerate((
+                ("attack_start", "Start", 8),
+                ("attack_length", "Length", 8),
+                ("attack_mods", "Mods", 24))):
+            tk.Label(attack_fields, text=label, anchor="w",
+                     fg=theme.TEXT_FIELD_LABEL,
+                     bg=theme.BG_WINDOW,
+                     font=theme.FONT_SMALL).grid(
+                         row=0, column=column * 2, sticky="w",
+                         padx=(0, gap))
+            variable = tk.StringVar(value="")
+            self._entry_vars[field] = variable
+            entry = tk.Entry(
+                attack_fields, textvariable=variable,
+                width=width, bg=theme.BG_INPUT,
+                fg=theme.TEXT_PRIMARY,
+                insertbackground=theme.CURSOR, relief="flat",
+                font=theme.FONT_BODY,
+                highlightthickness=scale_pixels(
+                    1, self._dpi_scale),
+                highlightbackground=theme.BORDER,
+                highlightcolor=theme.ACCENT, state=attack_state)
+            entry.grid(row=0, column=column * 2 + 1, sticky="ew",
+                       padx=(0, gap))
+            self._entry_widgets[field] = entry
+        attack_fields.grid_columnconfigure(5, weight=1)
+        attack_buttons = tk.Frame(frame, bg=theme.BG_WINDOW)
+        attack_buttons.grid(row=11, column=1, sticky="w",
+                            pady=(0, gap))
+
+        def selected_attack():
+            selection = attack_list.curselection()
+            return selection[0] if selection else None
+
+        def refresh_attack_buttons():
+            selected = selected_attack()
+            editable = not attacks_readonly
+            self._entry_attack_buttons["Add"].configure(
+                state="normal" if editable else "disabled")
+            for name in ("Update selected", "Remove selected"):
+                self._entry_attack_buttons[name].configure(
+                    state="normal" if editable
+                    and selected is not None else "disabled")
+
+        def fill_attack_fields(_event=None):
+            selected = selected_attack()
+            if selected is not None and not attacks_readonly \
+                    and selected < len(self._entry_attacks):
+                attack = self._entry_attacks[selected]
+                self._entry_vars["attack_start"].set(
+                    format_course_gain(attack.start))
+                self._entry_vars["attack_length"].set(
+                    format_course_gain(attack.length))
+                self._entry_vars["attack_mods"].set(attack.mods)
+            elif not attacks_readonly:
+                for field in ("attack_start", "attack_length",
+                              "attack_mods"):
+                    self._entry_vars[field].set("")
+            refresh_attack_buttons()
+
+        def read_attack_fields():
+            attack, error = timed_attack_from_input(
+                self._entry_vars["attack_start"].get(),
+                self._entry_vars["attack_length"].get(),
+                self._entry_vars["attack_mods"].get())
+            if error is not None:
+                messagebox.showerror(
+                    "Entry settings", error, parent=dialog)
+            return attack
+
+        def add_attack():
+            attack = read_attack_fields()
+            if attack is None:
+                return
+            self._entry_attacks.append(attack)
+            refresh_attack_list(len(self._entry_attacks) - 1)
+
+        def update_attack():
+            selected = selected_attack()
+            if selected is None:
+                return
+            attack = read_attack_fields()
+            if attack is None:
+                return
+            self._entry_attacks[selected] = attack
+            refresh_attack_list(selected)
+
+        def remove_attack():
+            selected = selected_attack()
+            if selected is None:
+                return
+            del self._entry_attacks[selected]
+            refresh_attack_list(
+                min(selected, len(self._entry_attacks) - 1)
+                if self._entry_attacks else None)
+
+        self._entry_attack_buttons = {}
+        for name, command in (("Add", add_attack),
+                              ("Update selected", update_attack),
+                              ("Remove selected", remove_attack)):
+            button = self._button(attack_buttons, name, command)
+            button.pack(side="left", padx=(0, gap))
+            self._entry_attack_buttons[name] = button
+            self._entry_widgets[f"attack_{name}"] = button
+        attack_list.bind("<<ListboxSelect>>", fill_attack_fields)
+        refresh_attack_list()
+        tk.Label(
+            frame,
+            text="Start and length are seconds into this song; "
+                 "for example 10, 5, reverse, 2x.",
+            anchor="w", fg=theme.TEXT_MUTED, bg=theme.BG_WINDOW,
+            font=theme.FONT_SMALL, justify="left",
+            wraplength=scale_pixels(520, self._dpi_scale)).grid(
+                row=12, column=0, columnspan=2, sticky="w",
+                pady=(0, gap))
         notes = []
         if index == 0 and current.gain is None and not criteria:
             notes.append(
@@ -1893,13 +2096,12 @@ class CourseBuilder:
                 "This entry does not match the library, so in "
                 "the game its time bonus and timed mods apply "
                 "to the next matching song.")
-        attacks = len(current.attacks) + len(
-            getattr(node, "preserved_attacks", ()) or ())
-        if attacks and not criteria:
+        if preserved_attacks and not criteria:
             notes.append(
-                f"{attacks} timed "
-                f"attack{'s' if attacks != 1 else ''} on this "
-                "entry (editing them comes in a later step).")
+                "Some timed attacks on this entry are preserved "
+                "as written and cannot be edited here, so the "
+                "whole timed-attack list is read-only; hand-edit "
+                "the course file to change them.")
         for note in getattr(node, "preserved_notes", ()) or ():
             notes.append(f"Preserved as written: {note}")
         if criteria:
@@ -1911,7 +2113,7 @@ class CourseBuilder:
                 preserved
                 + "Criteria entries are preserved as written "
                 "and are not editable yet.")
-        note_row = 9
+        note_row = 13
         for note in notes:
             tk.Label(frame, text=note, anchor="w",
                      fg=theme.TEXT_MUTED, bg=theme.BG_WINDOW,
@@ -1927,6 +2129,54 @@ class CourseBuilder:
                      sticky="e")
 
         def apply(_event=None):
+            # Typed attack values that were never Added (or
+            # Updated into the selection) would otherwise be
+            # dropped silently (PR #399 panel). Ask, unless
+            # the fields already match the selected attack.
+            if not attacks_readonly:
+                typed = tuple(
+                    self._entry_vars[field].get()
+                    for field in ("attack_start",
+                                  "attack_length",
+                                  "attack_mods"))
+                if any(value.strip() for value in typed):
+                    selected = selected_attack()
+                    current_attack = (
+                        self._entry_attacks[selected]
+                        if selected is not None
+                        and selected < len(self._entry_attacks)
+                        else None)
+                    parsed, error = timed_attack_from_input(
+                        *typed)
+                    if current_attack is None or error is not None \
+                            or parsed != current_attack:
+                        if current_attack is not None:
+                            question = (
+                                "The Start/Length/Mods values "
+                                "have not been updated into the "
+                                "selected timed attack. Update "
+                                "the selected attack with them "
+                                "before applying?")
+                        else:
+                            question = (
+                                "The Start/Length/Mods values "
+                                "have not been added as a timed "
+                                "attack. Add them before "
+                                "applying?")
+                        answer = messagebox.askyesnocancel(
+                            "Entry settings", question,
+                            parent=dialog)
+                        if answer is None:
+                            return "break"
+                        if answer:
+                            attack = read_attack_fields()
+                            if attack is None:
+                                return "break"
+                            if current_attack is not None:
+                                self._entry_attacks[
+                                    selected] = attack
+                            else:
+                                self._entry_attacks.append(attack)
             raw = {
                 "secret": self._entry_vars["secret"].get(),
                 "no_difficult": self._entry_vars[
@@ -1936,7 +2186,9 @@ class CourseBuilder:
                 "gain": self._entry_vars["gain"].get(),
             }
             settings, error = self._entry_from_input(
-                raw, current, gain_editable)
+                raw, current, gain_editable,
+                attacks=None if attacks_readonly
+                else self._entry_attacks)
             if error is not None:
                 messagebox.showerror(
                     "Entry settings", error, parent=dialog)
@@ -2074,38 +2326,6 @@ class CourseBuilder:
         else:
             self.save_new()
 
-    def _dropped_attack_count(self):
-        """Timed attacks a generated serialization would drop.
-
-        Generated lines cannot write them yet (stage 2), so
-        append and every save of a node-less row carrying
-        attacks would drop them silently without a
-        confirmation — including the ordinary Save after a
-        save-new, whose rows stay node-less behind the
-        document shell. An opened entry's attacks ride in
-        its preserved prefix text and are never dropped, so
-        node rows do not count (PR #398 panel).
-        """
-        return sum(
-            len(row_entry_settings(row).attacks)
-            for row in self.entries
-            if row.get("_course_entry") is None)
-
-    def _confirm_dropped_attacks(self):
-        """Ask before a save drops queued timed attacks."""
-        attacks = self._dropped_attack_count()
-        if not attacks:
-            return True
-        return messagebox.askyesno(
-            "Timed attacks will not be written",
-            f"This queue carries {attacks} timed "
-            f"attack{'s' if attacks != 1 else ''}, and "
-            "writing timed attacks from a queued entry "
-            "is not supported yet, so they will not be "
-            "written to that file. They stay in the "
-            "builder.\n\nSave anyway?",
-            parent=self.window)
-
     def _serialized_bytes(self, title):
         if getattr(self, "_document", None) is not None:
             return serialize_course_document(
@@ -2119,8 +2339,6 @@ class CourseBuilder:
     def _save_current(self):
         title = self.title_var.get().strip()
         if not self.validate(title):
-            return
-        if not self._confirm_dropped_attacks():
             return
         path = self._current_path
         if not os.path.exists(path):
@@ -2220,8 +2438,6 @@ class CourseBuilder:
                         "Save there anyway?",
                         parent=self.window):
                 return
-        if not self._confirm_dropped_attacks():
-            return
         data = self._serialized_bytes(title)
         try:
             write_course_bytes_atomically(data, path)
@@ -2308,34 +2524,15 @@ class CourseBuilder:
             != CourseDetails()
             or document_has_anchored_gain(
                 getattr(self, "_document", None)))
-        attacks = self._dropped_attack_count()
-        if details_lost or attacks:
-            reasons = []
-            if details_lost:
-                reasons.append(
-                    "the course details set in this dialog will "
-                    "not be written to that file")
-            if attacks:
-                reasons.append(
-                    f"the {attacks} timed "
-                    f"attack{'s' if attacks != 1 else ''} on this "
-                    "queue will not be written, because writing "
-                    "timed attacks from a queued entry is not "
-                    "supported yet")
-            title = (
-                "Some settings will not be appended"
-                if details_lost and attacks else
-                "Details will not be appended" if details_lost
-                else "Timed attacks will not be appended")
+        if details_lost:
             if not messagebox.askyesno(
-                    title,
+                    "Details will not be appended",
                     "Appending writes the queued charts only; "
-                    + "; ".join(reasons)
-                    + (". They stay in the builder, so they can "
-                       "still be saved as a new course.\n\n"
-                       if details_lost and not attacks else
-                       ". They stay in the builder.\n\n")
-                    + "Append the charts anyway?",
+                    "the course details set in this dialog will "
+                    "not be written to that file. They stay in "
+                    "the builder, so they can still be saved as "
+                    "a new course.\n\n"
+                    "Append the charts anyway?",
                     parent=self.window):
                 return
 
