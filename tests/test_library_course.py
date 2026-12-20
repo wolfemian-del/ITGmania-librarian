@@ -2207,6 +2207,78 @@ class EntrySettingsTests(unittest.TestCase):
         self.assertNotIn(b"#METER", out)
         self.assertNotIn(b" \n", out)
         self.assertIn(b"#MODS:TIME=5:LEN=3:MODS=dizzy;", out)
+        # Whitespace nits (PR #399 panel, Revision 1
+        # re-review): indentation after a wholly deleted line
+        # is the next line's and stays, in one piece and
+        # across the anchored/chunk boundary alike.
+        for raw, clear in [
+                (b"#COURSE:T;\n#METER:Regular:7;\n"
+                 b"  #METER:Regular:7; #DESCRIPTION:d;\n"
+                 b"#SONG:Pack/Alpha:Hard:;\n", False),
+                (b"#COURSE:T;\n#METER:Regular:7;\n"
+                 b"  #MODS:TIME=5:LEN=3:MODS=wave;"
+                 b" #DESCRIPTION:d;\n"
+                 b"#SONG:Pack/Alpha:Hard:;\n", True)]:
+            document, rows = _open(raw)
+            if clear:
+                rows[0]["_entry_settings"] = data.EntrySettings()
+            out = data.serialize_course_document(
+                document, rows, document.title,
+                dataclasses.replace(
+                    document.details, meter=None))
+            self.assertEqual(
+                out,
+                b"#COURSE:T;\n   #DESCRIPTION:d;\n"
+                b"#SONG:Pack/Alpha:Hard:;\n")
+        # A shared line whose directives are all deleted goes
+        # whole, indentation and break included, instead of
+        # leaving an empty line: header, indented CRLF, after
+        # an entry, and gain beside attacks mid-course.
+        for raw, index, meter in [
+                (b"#COURSE:T;\n#METER:Regular:7;"
+                 b" #MODS:TIME=5:LEN=3:MODS=wave;\n"
+                 b"#SONG:Pack/Alpha:Hard:;\n", 0, True),
+                (b"#COURSE:T;\n  #METER:Regular:7;"
+                 b"  #MODS:TIME=5:LEN=3:MODS=wave;  \r\n"
+                 b"#SONG:Pack/Alpha:Hard:;\n", 0, True),
+                (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+                 b"#METER:Regular:7;"
+                 b" #MODS:TIME=5:LEN=3:MODS=wave;\n"
+                 b"#SONG:Pack/Beta:Medium:;\n", 1, True),
+                (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+                 b"#GAINSECONDS:30;"
+                 b" #MODS:TIME=5:LEN=3:MODS=wave;\n"
+                 b"#SONG:Pack/Beta:Medium:;\n", 1, False)]:
+            document, rows = _open(raw)
+            rows[index]["_entry_settings"] = data.EntrySettings()
+            details = dataclasses.replace(
+                document.details, meter=None) if meter else None
+            out = data.serialize_course_document(
+                document, rows, document.title, details)
+            self.assertNotIn(b"\n\n", out)
+            self.assertNotIn(b"\r", out)
+            self.assertNotIn(b"  #SONG", out)
+        # A meter sharing an entry's line is not a whole line:
+        # its break stays, so the next directive keeps its
+        # line. A shared trailer line at EOF goes whole.
+        document, rows = _open(
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;"
+            b" #METER:Regular:7;\n#DESCRIPTION:d;\n")
+        out = data.serialize_course_document(
+            document, rows, document.title,
+            dataclasses.replace(document.details, meter=None))
+        self.assertEqual(
+            out,
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:; \n"
+            b"#DESCRIPTION:d;\n")
+        document, rows = _open(
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+            b"  #METER:Regular:7; #METER:Regular:8;")
+        out = data.serialize_course_document(
+            document, rows, document.title,
+            dataclasses.replace(document.details, meter=None))
+        self.assertEqual(
+            out, b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n")
         # Validation: grammar, float32 cap, length, mods.
         attack, error = data.timed_attack_from_input(
             "10", "5", "reverse, 2x")
@@ -2279,6 +2351,15 @@ class EntrySettingsPinTests(unittest.TestCase):
             issue.severity == "blocking" for issue in issues))
 
 class EntryDeletionUnionTests(unittest.TestCase):
+    def test_piece_text_unknown_line_start_not_whole(self):
+        # With no line break in the known neighbours, a
+        # deleted directive's line may extend past them, so
+        # it is not treated as a whole line (PR #399 panel).
+        out = data._piece_text(
+            "#METER:Regular:7;\n#DESCRIPTION:d;\n", 50, None,
+            {}, [(50, 67)], before=(("  ", None),))
+        self.assertEqual(out, "\n#DESCRIPTION:d;\n")
+
     def test_piece_text_unions_overlapping_deletions(self):
         # Cross-mechanism ranges overlapping in one piece delete
         # once instead of asserting (Proposal 0038).

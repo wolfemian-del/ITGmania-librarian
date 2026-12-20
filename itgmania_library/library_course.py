@@ -2131,53 +2131,99 @@ def _apply_rewrites(text, spans):
 
 
 def _piece_text(text, source_start, segment_order, rewrites,
-                deletions, extra_spans=()):
+                deletions, extra_spans=(), before=(), after=(),
+                at_eof=False):
+    """One emitted piece with its rewrites and deletions applied.
+
+    before/after are the emitted neighbours as (text,
+    source_start) pairs, source_start None for generated or
+    entry text, so deletion whitespace is judged on the
+    emitted line a directive sits on, across piece boundaries
+    (a meter in an anchored segment beside a #MODS in the
+    prefix chunk). Spaces/tabs between two deletions on one
+    line are swallowed with them; indentation after a
+    deletion that consumed its line break is the next line's
+    and stays. When deletions and spaces are all a line
+    holds, the line goes whole — indentation and break
+    included — instead of leaving an empty line behind
+    (PR #399 panel). Spaces beside surviving text stay
+    byte-identical.
+    """
     spans = list(rewrites.get(segment_order, ()))
     spans.extend(extra_spans)
-    deletion_spans = []
-    if source_start is not None:
-        for delete_start, delete_end in deletions:
-            start = max(delete_start, source_start)
-            end = min(delete_end, source_start + len(text))
-            if start < end:
-                deletion_spans.append(
-                    (start - source_start, end - source_start, ""))
+    segments = list(before) + [(text, source_start)] + list(after)
+    context = "".join(segment_text
+                      for segment_text, _start in segments)
+    piece_at = sum(len(segment_text)
+                   for segment_text, _start in before)
+    deleted = [False] * len(context)
+    cursor = 0
+    for segment_text, segment_start in segments:
+        if segment_start is not None:
+            for index in range(len(segment_text)):
+                offset = segment_start + index
+                if any(start <= offset < end
+                       for start, end in deletions):
+                    deleted[cursor + index] = True
+        cursor += len(segment_text)
     # Union overlapping/touching deletions (cross-mechanism,
     # Proposal 0038): a gain clear overlapping a meter clear
-    # through a line-crossing comment deletes once.
+    # through a line-crossing comment deletes once. Clusters
+    # then join across same-line spaces/tabs, but not across
+    # indentation following a deleted line break.
+    clusters = []
+    index = 0
+    while index < len(context):
+        if not deleted[index]:
+            index += 1
+            continue
+        end = index
+        while end < len(context) and deleted[end]:
+            end += 1
+        if clusters and context[clusters[-1][1] - 1] \
+                not in "\r\n" and set(
+                    context[clusters[-1][1]:index]) <= {" ", "\t"}:
+            clusters[-1] = (clusters[-1][0], end)
+        else:
+            clusters.append((index, end))
+        index = end
     merged = []
-    for start, end, _repl in sorted(deletion_spans):
-        if merged and start <= merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], end), "")
+    for start, end in clusters:
+        if end <= piece_at or start >= piece_at + len(text):
+            continue
+        line_start = max(context.rfind("\n", 0, start),
+                         context.rfind("\r", 0, start)) + 1
+        if line_start == 0 and not (
+                before == () and source_start == 0):
+            # The line may extend past the known neighbours;
+            # only the file's first line is certainly whole.
+            line_start = None
+        breaks = [at for at in (context.find("\n", end),
+                                context.find("\r", end))
+                  if at >= 0]
+        if end > start and deleted[end - 1] \
+                and context[end - 1] in "\r\n":
+            # The cluster already consumed its line break; a
+            # following blank line is the file's and stays.
+            line_end = break_end = end
+        elif breaks:
+            line_end = min(breaks)
+            break_end = line_end + 1
+            if context[line_end] == "\r" \
+                    and context[break_end:break_end + 1] == "\n":
+                break_end += 1
+        elif at_eof:
+            line_end = break_end = len(context)
         else:
+            line_end = break_end = None
+        if line_start is not None and line_end is not None \
+                and all(deleted[at] or context[at] in " \t"
+                        for at in range(line_start, line_end)):
+            start, end = line_start, break_end
+        start = max(start, piece_at) - piece_at
+        end = min(end, piece_at + len(text)) - piece_at
+        if start < end:
             merged.append((start, end, ""))
-    # Swallow spaces/tabs between two deletions, so
-    # directives deleted from a shared line (a meter clear
-    # beside a replaced #MODS) leave no stray space behind.
-    # Spaces beside surviving text stay byte-identical, and
-    # line breaks stay: the line structure is the file's.
-    # The neighbouring deletion may sit in the adjacent
-    # piece (meter in an anchored segment, #MODS in the
-    # prefix chunk), leaving the space at this piece's edge.
-    joined = []
-    for start, end, _repl in merged:
-        if joined and set(text[joined[-1][1]:start]) <= {" ", "\t"}:
-            joined[-1] = (joined[-1][0], end, "")
-        else:
-            joined.append((start, end, ""))
-    merged = joined
-    if merged and source_start is not None:
-        piece_end = source_start + len(text)
-        if any(delete_start == piece_end
-               for delete_start, _delete_end in deletions):
-            start, end, _repl = merged[-1]
-            if set(text[end:]) <= {" ", "\t"} and end < len(text):
-                merged[-1] = (start, len(text), "")
-        if any(delete_end == source_start
-               for _delete_start, delete_end in deletions):
-            start, end, _repl = merged[0]
-            if set(text[:start]) <= {" ", "\t"} and start > 0:
-                merged[0] = (0, end, "")
     # A value rewrite inside its own piece's deletion is
     # subsumed by it rather than applied.
     spans = [
@@ -2619,6 +2665,12 @@ def _ordered_pieces(document: CourseDocument, rows: list,
     rewrites, meter_deletions, insertions = _details_rewrites(
         document, title_value, details)
     pieces = []
+    # Emitted neighbours for _piece_text's line judgement: the
+    # previous entry (with its generated lines), then this
+    # slot's items, generated lines, and entry.
+    prev_emitted = ()
+    trailer = [segment for segment in document.anchored
+               if segment.slot is None]
     for slot in range(len(rows) + 1):
         row = rows[slot] if slot < len(rows) else None
         node = _row_node(row) if row is not None else None
@@ -2685,31 +2737,68 @@ def _ordered_pieces(document: CourseDocument, rows: list,
         prefix_deletions = (
             list(meter_deletions) + gain_deletions
             + attack_deletions)
+        # Raw slot items first, so each piece's deletion
+        # whitespace can be judged against its emitted
+        # neighbours. Insertions are generated text (no
+        # source); anchored segments and prefix chunks carry
+        # their source offsets.
         items = []
         for segment in document.anchored:
             if segment.slot is None:
                 continue
             if segment.slot == slot or (
                     slot == len(rows) and segment.slot > slot):
-                text = _piece_text(
-                    segment.text, segment.order, segment.order,
-                    rewrites, prefix_deletions)
-                items.append((segment.order, _Piece(
-                    "text", text, source_start=segment.order)))
+                items.append((segment.order, segment.text,
+                              segment.order, segment.order, ()))
         if slot == 0:
             for order, text in insertions:
-                items.append((order, _Piece(
-                    "text", text, join_before=True)))
+                items.append((order, text, None, None, ()))
         if node is not None:
             for order, chunk in node.prefix:
-                text = _piece_text(
-                    chunk, order, None, rewrites,
-                    prefix_deletions,
-                    chunk_spans.get(order, ()))
-                items.append((order, _Piece(
-                    "text", text, source_start=order)))
+                items.append((order, chunk, order, None,
+                              chunk_spans.get(order, ())))
         items.sort(key=lambda item: item[0])
-        slot_pieces = [piece for _order, piece in items]
+        if slot < len(rows):
+            if node is not None:
+                entry_text = entry_raw + node.suffix
+            else:
+                entry_text = course_song_line(
+                    str(row.get("Course path", "")),
+                    str(row.get("Difficulty", "")),
+                    settings) + document.newline
+            following = [(text, None) for text in generated]
+            following.append((entry_text, None))
+            at_eof = False
+        elif trailer:
+            following = [(segment.text, segment.order)
+                         for segment in trailer]
+            at_eof = False
+        else:
+            following = []
+            at_eof = True
+        slot_pieces = []
+        for index, (order, text, source_start,
+                    segment_order, extra) in enumerate(items):
+            if source_start is None:
+                slot_pieces.append(_Piece(
+                    "text", text, join_before=True))
+                continue
+            before = prev_emitted + tuple(
+                (item_text, item_start)
+                for _order, item_text, item_start,
+                _segment, _extra in items[:index])
+            after = tuple(
+                (item_text, item_start)
+                for _order, item_text, item_start,
+                _segment, _extra in items[index + 1:]) \
+                + tuple(following)
+            slot_pieces.append(_Piece(
+                "text",
+                _piece_text(text, source_start, segment_order,
+                            rewrites, prefix_deletions, extra,
+                            before=before, after=after,
+                            at_eof=at_eof),
+                source_start=source_start))
         if node is not None and node.generated and slot_pieces:
             first = slot_pieces[0]
             if first.text and not first.text.startswith(("\n", "\r")):
@@ -2723,21 +2812,27 @@ def _ordered_pieces(document: CourseDocument, rows: list,
                         and not generated
                         and not node.raw.startswith(("\n", "\r")))
                 pieces.append(_Piece(
-                    "entry", entry_raw + node.suffix, node, join,
+                    "entry", entry_text, node, join,
                     entry_raw=entry_raw))
             else:
-                line = course_song_line(
-                    str(row.get("Course path", "")),
-                    str(row.get("Difficulty", "")), settings)
                 pieces.append(_Piece(
-                    "entry", line + document.newline, None, True))
-    for segment in document.anchored:
-        if segment.slot is None:
-            text = _piece_text(
-                segment.text, segment.order, segment.order,
-                rewrites, meter_deletions)
-            pieces.append(_Piece(
-                "text", text, source_start=segment.order))
+                    "entry", entry_text, None, True))
+            prev_emitted = tuple(
+                [(text, None) for text in generated]
+                + [(entry_text, None)])
+        elif items:
+            prev_emitted = tuple(
+                (item_text, item_start)
+                for _order, item_text, item_start,
+                _segment, _extra in items)
+    for segment in trailer:
+        text = _piece_text(
+            segment.text, segment.order, segment.order,
+            rewrites, meter_deletions,
+            before=prev_emitted, at_eof=True)
+        pieces.append(_Piece(
+            "text", text, source_start=segment.order))
+        prev_emitted = ((segment.text, segment.order),)
     return pieces
 
 
