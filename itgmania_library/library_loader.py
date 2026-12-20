@@ -44,7 +44,7 @@ from itgmania_library.library_sources import (
     machine_stats_index,
     merge_machine_scores,
     merge_scores,
-    parse_cache_file,
+    parse_cache_file_detailed,
     parse_cache_file_task,
     parse_playlist_text,
     profile_display_for,
@@ -212,6 +212,8 @@ class LibraryLoader:
         self._snapshot_files_without_charts = 0
         self._snapshot_nested_song_tree = False
         self._snapshot_skipped_blocks = 0
+        self._snapshot_damaged_files = 0
+        self._snapshot_no_music_files = 0
 
     def start(self):
         """Begin the loader's startup, once, after the shell has built it.
@@ -266,6 +268,8 @@ class LibraryLoader:
                 result.rows, result.files, result.skipped_files,
                 result.files_without_charts, result.skipped_blocks,
                 result.nested_song_tree,
+                damaged_files=result.damaged_files,
+                no_music_files=result.no_music_files,
                 refreshed_at=result.refreshed_at,
                 from_cache=True,
                 source_paths=result.source_paths,
@@ -491,10 +495,17 @@ class LibraryLoader:
             # One scandir walk (proposal 0018, §4.2): the entry stat
             # results are the manifest comparison, so no second stat call.
             # A file whose stat fails is skipped, the way is_file() used
-            # to skip it — it is not in the scan at all.
+            # to skip it — it is not in the scan at all. The game's own
+            # write-temp names (new.<cache name>.new, MakeTempFilename in
+            # v1.3.0 RageFileDriverDirect.cpp) are not cache files: one
+            # left by a crash, or seen mid-write, would otherwise parse
+            # as a duplicate song (issue #402).
             scanned = []
             with os.scandir(cache) as entries:
                 for entry in entries:
+                    lowered = entry.name.casefold()
+                    if lowered.startswith("new.") and lowered.endswith(".new"):
+                        continue
                     if not entry.is_file():
                         continue
                     try:
@@ -561,6 +572,8 @@ class LibraryLoader:
             skipped_files = 0
             files_without_charts = 0
             skipped_blocks = 0
+            damaged_files = 0
+            no_music_files = 0
             reparsed_files = 0
             reused_files = 0
             new_entries = {}
@@ -604,7 +617,10 @@ class LibraryLoader:
                     # would duplicate.
                     if entry["rows"] > 0:
                         reused_rows[index] = groups.get(entry["song_dir"], [])
-                    if entry["rows"] == 0:
+                    damaged_files += entry["damaged"]
+                    no_music_files += entry["no_music"]
+                    if (entry["rows"] == 0 and not entry["damaged"]
+                            and not entry["no_music"]):
                         files_without_charts += 1
                     skipped_blocks += entry["skipped_blocks"]
                     reused_files += 1
@@ -637,9 +653,11 @@ class LibraryLoader:
                 if index in reused_rows:
                     rows.extend(reused_rows[index])
                 elif index in parsed_rows:
-                    chart_rows, blocks = parsed_rows[index]
+                    chart_rows, blocks, damaged, no_music = parsed_rows[index]
                     skipped_blocks += blocks
-                    if not chart_rows:
+                    damaged_files += damaged
+                    no_music_files += no_music
+                    if not chart_rows and not damaged and not no_music:
                         files_without_charts += 1
                     rows.extend(chart_rows)
                     # The song directory the file's rows carry, or ""
@@ -650,6 +668,7 @@ class LibraryLoader:
                         "name": name, "mtime_ns": stat.st_mtime_ns,
                         "size": stat.st_size, "song_dir": song_dir,
                         "rows": len(chart_rows), "skipped_blocks": blocks,
+                        "damaged": int(damaged), "no_music": int(no_music),
                     }
 
             # The player scores are re-derived over all rows on every
@@ -692,7 +711,9 @@ class LibraryLoader:
                 try:
                     refreshed_at = self.snapshot_store.write(
                         cache, stats_file, rows, len(scanned), skipped_files,
-                        files_without_charts, nested_song_tree, skipped_blocks)
+                        files_without_charts, nested_song_tree, skipped_blocks,
+                        damaged_files=damaged_files,
+                        no_music_files=no_music_files)
                 except (OSError, TypeError, ValueError) as exc:
                     refreshed_at = ""
                     cache_error = str(exc)
@@ -719,6 +740,8 @@ class LibraryLoader:
                 "skipped_files": skipped_files,
                 "files_without_charts": files_without_charts,
                 "skipped_blocks": skipped_blocks,
+                "damaged_files": damaged_files,
+                "no_music_files": no_music_files,
                 "nested_song_tree": nested_song_tree,
                 "refreshed_at": refreshed_at,
                 "cache_error": cache_error,
@@ -761,8 +784,8 @@ class LibraryLoader:
         """Parse the files the decision loop marked for parsing.
 
         Returns (parsed, skipped): parsed maps each file's scan index
-        to (rows, skipped_blocks); skipped counts the files whose parse
-        raised. Returns None when a newer Load superseded this scan
+        to (rows, skipped_blocks, damaged, no_music); skipped counts
+        the files whose parse raised. Returns None when a newer Load superseded this scan
         mid-parse — the caller returns without delivering, the way the
         old loop returned mid-loop.
 
@@ -798,8 +821,9 @@ class LibraryLoader:
         scores index, and no single file's failure mode should sink
         the scan. A failed file is not recorded in the manifest, so it
         is re-parsed on every refresh until it succeeds (proposal
-        0018, §4.2). Calls the module-level parse_cache_file, so the
-        counting wrappers in the manifest tests still see every parse.
+        0018, §4.2). Calls the module-level parse_cache_file_detailed,
+        so the counting wrappers in the manifest tests still see
+        every parse.
         """
         parsed = {}
         skipped = 0
@@ -807,8 +831,11 @@ class LibraryLoader:
             if self._load_is_stale(generation):
                 return None
             try:
-                parsed[index] = parse_cache_file(cache / name, scores, edit_index,
-                                                 machine_scores, machine_edit_index)
+                result = parse_cache_file_detailed(
+                    cache / name, scores, edit_index,
+                    machine_scores, machine_edit_index)
+                parsed[index] = (result.rows, result.skipped_blocks,
+                                 result.damaged, result.no_music)
             except Exception:
                 skipped += 1
             self._report_parse_progress(done_base + done, total, generation)
@@ -867,7 +894,7 @@ class LibraryLoader:
                 item = futures[future]
                 index, _name, _stat = item
                 try:
-                    _index, rows, blocks = future.result()
+                    _index, rows, blocks, damaged, no_music = future.result()
                 except BrokenProcessPool:
                     # A worker died: stop collecting, shut the pool
                     # down, and re-parse the files still outstanding
@@ -887,7 +914,7 @@ class LibraryLoader:
                     pool_failed = True
                     break
                 else:
-                    parsed[index] = (rows, blocks)
+                    parsed[index] = (rows, blocks, damaged, no_music)
                 remaining.remove(item)
                 done += 1
                 self._report_parse_progress(done_base + done, total, generation)
@@ -1227,7 +1254,11 @@ class LibraryLoader:
                             getattr(self, "_snapshot_skipped_files", 0),
                             getattr(self, "_snapshot_files_without_charts", 0),
                             getattr(self, "_snapshot_nested_song_tree", False),
-                            getattr(self, "_snapshot_skipped_blocks", 0))
+                            getattr(self, "_snapshot_skipped_blocks", 0),
+                            damaged_files=getattr(
+                                self, "_snapshot_damaged_files", 0),
+                            no_music_files=getattr(
+                                self, "_snapshot_no_music_files", 0))
                     except (OSError, TypeError, ValueError) as exc:
                         refreshed_at = ""
                         cache_error = str(exc)
@@ -1735,7 +1766,8 @@ class LibraryLoader:
     def _loaded(self, rows, files, skipped_files=0, files_without_charts=0, skipped_blocks=0,
                 nested_song_tree=False, refreshed_at="", cache_error="",
                 from_cache=False, source_paths=None, generation=None,
-                reparsed_files=None, manifest_error=""):
+                reparsed_files=None, manifest_error="",
+                damaged_files=0, no_music_files=0):
         if generation is not None and self._load_is_stale(generation):
             return
         settings_error = self._take_load_settings_error(generation)
@@ -1754,6 +1786,8 @@ class LibraryLoader:
         self._snapshot_files_without_charts = files_without_charts
         self._snapshot_nested_song_tree = nested_song_tree
         self._snapshot_skipped_blocks = skipped_blocks
+        self._snapshot_damaged_files = damaged_files
+        self._snapshot_no_music_files = no_music_files
         if source_paths:
             self.loaded_source_paths = source_paths
         self.last_refreshed_at = refreshed_at
@@ -1795,6 +1829,11 @@ class LibraryLoader:
                 summary += f" · skipped {skipped_files:,} unreadable"
             if files_without_charts:
                 summary += f" · {files_without_charts:,} with no charts"
+            if no_music_files:
+                summary += f" · {no_music_files:,} with no music omitted"
+            if damaged_files:
+                noun = "file" if damaged_files == 1 else "files"
+                summary += f" · {damaged_files:,} damaged cache {noun}"
             if skipped_blocks:
                 summary += f" · {skipped_blocks:,} chart blocks skipped (missing metadata)"
             self.status.set(summary + ".")

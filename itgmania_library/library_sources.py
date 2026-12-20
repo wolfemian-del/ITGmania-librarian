@@ -661,31 +661,109 @@ def merge_machine_scores(rows: list[dict], machine_scores: dict,
     return changed, changed_keys
 
 
-def parse_cache_file(path: Path, scores: dict,
-                     edit_index: dict | None = None,
-                     machine_scores: dict | None = None,
-                     machine_edit_index: dict | None = None
-                     ) -> tuple[list[dict], int]:
-    """Parse a cache file into chart rows, and count skipped chart blocks.
+@dataclasses.dataclass
+class CacheFileParse:
+    """One cache file's rows plus the facts the load summary reports.
 
-    Returns (rows, skipped_blocks): skipped_blocks counts chart blocks
-    dropped for missing #STEPSTYPE/#DIFFICULTY metadata (issue #18).
-    `edit_index` is the once-per-run index edit_fallback_index built
-    from `scores`; a caller without one gets a fresh index for this
-    file (issue #203). `machine_scores` is the machine Stats.xml index
-    (issue #262): when given, each row also carries its machine Best %
-    and Grade; when None, the machine fields are blank. A caller that
-    passes it should also pass `machine_edit_index`, built the same
-    way from `machine_scores`.
+    `damaged` is structural evidence only (issues #401/#402): the file
+    is empty or whitespace, is not valid UTF-8, contains no complete
+    MSD tag, or ends in an unterminated tag. A file cut exactly at a
+    tag boundary is indistinguishable from a shorter valid cache and
+    is not claimed damaged. `no_music` means an explicit song-level
+    #HASMUSIC value read as zero the way the game reads it, so the
+    song is omitted; an absent tag is not treated as zero, preserving
+    older caches that predate the tag.
+    """
+
+    rows: list[dict]
+    skipped_blocks: int = 0
+    damaged: bool = False
+    no_music: bool = False
+
+
+def _has_music_value(value: str) -> bool:
+    """Whether a #HASMUSIC value is nonzero as ITGmania reads it.
+
+    The engine's SetHasMusic uses StringToInt, a std::stoi wrapper:
+    leading whitespace and a sign are accepted, parsing stops at the
+    first non-digit, and an invalid or out-of-int-range value reads
+    as the exception value 0 (v1.3.0 NotesLoaderSSC.cpp, RageUtil.cpp).
+    """
+    match = re.match(r"\s*([+-]?)(\d+)", value)
+    if match is None:
+        return False
+    digits = match.group(2).lstrip("0")
+    if not digits:
+        return False
+    if len(digits) > 10:
+        return False  # out of int range; stoi reads it as 0
+    parsed = int(digits)
+    if match.group(1) == "-":
+        parsed = -parsed
+    return -(2 ** 31) <= parsed < 2 ** 31
+
+
+def _cache_text_is_damaged(text: str, invalid_utf8: bool) -> bool:
+    """Structural damage evidence in cache text; see CacheFileParse."""
+    if invalid_utf8 or not text.strip():
+        return True
+    # Complete MSD tags, with the same line-start shape tag_map reads.
+    tags = list(re.finditer(
+        r"(?m)^#([^:;\r\n]+):((?:\\.|[^;\\\r\n]|"
+        r"(?:\r\n(?!#)|\r(?!\n)(?!#)|\n(?!#)))*);", text))
+    if not tags:
+        return True
+    # Anything tag-shaped after the last complete tag is an
+    # unterminated final tag: a truncation inside a value, or a stray
+    # trailing backslash with no unescaped semicolon to end at.
+    tail = text[tags[-1].end():]
+    return re.search(r"(?m)^#[^:;\r\n]+:", tail) is not None
+
+
+def parse_cache_file_detailed(path: Path, scores: dict,
+                              edit_index: dict | None = None,
+                              machine_scores: dict | None = None,
+                              machine_edit_index: dict | None = None
+                              ) -> CacheFileParse:
+    """Parse a cache file into rows and load-summary facts.
+
+    skipped_blocks counts chart blocks dropped for missing
+    #STEPSTYPE/#DIFFICULTY metadata (issue #18). `edit_index` is the
+    once-per-run index edit_fallback_index built from `scores`; a
+    caller without one gets a fresh index for this file (issue #203).
+    `machine_scores` is the machine Stats.xml index (issue #262):
+    when given, each row also carries its machine Best % and Grade;
+    when None, the machine fields are blank. A caller that passes it
+    should also pass `machine_edit_index`, built the same way from
+    `machine_scores`.
     """
     if edit_index is None:
         edit_index = edit_fallback_index(scores)
     if machine_scores is not None and machine_edit_index is None:
         machine_edit_index = edit_fallback_index(machine_scores)
-    # Cache files are UTF-8 Simfile text; split away the song metadata before chart parsing.
-    text = path.read_text(encoding="utf-8-sig", errors="replace")
+    # Cache files are UTF-8 Simfile text; split away the song metadata
+    # before chart parsing. Decode strictly first so invalid bytes are
+    # reported as damage, then fall back to replacement characters so
+    # the readable remainder still parses (issue #402).
+    raw = path.read_bytes()
+    try:
+        text = raw.decode("utf-8-sig")
+        invalid_utf8 = False
+    except UnicodeDecodeError:
+        text = raw.decode("utf-8-sig", errors="replace")
+        invalid_utf8 = True
+    # read_bytes bypasses text mode's universal-newline translation;
+    # restore it so multiline tag values read as they did before.
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    damaged = _cache_text_is_damaged(text, invalid_utf8)
     chunks = re.split(r"(?m)^#NOTEDATA:;\s*\r?\n", text)
     song_tags = tag_map(chunks[0])
+    if "HASMUSIC" in song_tags and not _has_music_value(song_tags["HASMUSIC"]):
+        # The game writes this cache before rejecting the song for
+        # having no music, so the file exists for a song the wheel
+        # never shows (issue #401). Omit it, but keep the damage fact:
+        # a truncated no-music file is both.
+        return CacheFileParse([], 0, damaged, no_music=True)
     song_file = song_tags.get("SONGFILENAME", "")
     song_dir = split_path(song_file)
     song_dir = song_dir.rsplit("/", 1)[0] if "/" in song_dir else ""
@@ -778,7 +856,23 @@ def parse_cache_file(path: Path, scores: dict,
         _apply_score_fields(row, score)
         _apply_machine_score_fields(row, machine_score)
         rows.append(row)
-    return rows, skipped_blocks
+    return CacheFileParse(rows, skipped_blocks, damaged)
+
+
+def parse_cache_file(path: Path, scores: dict,
+                     edit_index: dict | None = None,
+                     machine_scores: dict | None = None,
+                     machine_edit_index: dict | None = None
+                     ) -> tuple[list[dict], int]:
+    """Parse a cache file into (rows, skipped_blocks).
+
+    The long-standing two-value form for callers that do not report
+    the load summary; parse_cache_file_detailed carries the damaged
+    and no-music facts as well.
+    """
+    result = parse_cache_file_detailed(
+        path, scores, edit_index, machine_scores, machine_edit_index)
+    return result.rows, result.skipped_blocks
 
 
 # The process-pool parse (proposal 0020, §4.1): the scores travel once
@@ -828,7 +922,8 @@ def parse_cache_file_task(index, path):
 
     Takes the file's position in the scanned list and its path as a
     string (cheap and unambiguous across processes) and returns
-    (index, rows, skipped_blocks). The index is what the parent sorts
+    (index, rows, skipped_blocks, damaged, no_music). The index is
+    what the parent sorts
     on, so results can arrive in any order (proposal 0020, D3). A
     malformed file raises PoolParseError, which the parent counts as
     a skipped file; any other failure is an infrastructure failure
@@ -838,16 +933,16 @@ def parse_cache_file_task(index, path):
     if _worker_scores is None:
         raise RuntimeError("pool worker was not initialised with scores")
     try:
-        rows, blocks = parse_cache_file(Path(path), _worker_scores,
-                                        _worker_edit_index,
-                                        _worker_machine_scores,
-                                        _worker_machine_edit_index)
+        result = parse_cache_file_detailed(
+            Path(path), _worker_scores, _worker_edit_index,
+            _worker_machine_scores, _worker_machine_edit_index)
     except Exception as exc:
         # A parse failure is a fact about this file; wrap it so the
         # parent can tell it apart from a future that failed for an
         # infrastructure reason (proposal 0020, D6, Revision 1).
         raise PoolParseError(str(path)) from exc
-    return index, rows, blocks
+    return (index, result.rows, result.skipped_blocks,
+            result.damaged, result.no_music)
 
 
 # The media fields whose image extensions stage 1 counts (Proposal
@@ -939,6 +1034,7 @@ def _normalized_source_path(path):
 
 
 __all__ = [
+    "CacheFileParse",
     "PlaylistRecord",
     "PoolParseError",
     "any_scores_match",
@@ -953,6 +1049,7 @@ __all__ = [
     "merge_machine_scores",
     "merge_scores",
     "parse_cache_file",
+    "parse_cache_file_detailed",
     "parse_cache_file_task",
     "parse_playlist_text",
     "profile_display_for",

@@ -3,7 +3,8 @@
 The store lives in library_stores.py and takes no Tk: these tests run
 against tmp paths with no app husk. The manifest is the per-file record
 of the last scan — name, mtime in nanoseconds, size, song directory,
-row count, skipped-blocks count — plus the Stats.xml mtime and size the
+row count, skipped-blocks count,
+damaged / no-music flags — plus the Stats.xml mtime and size the
 scan recorded. The loader reads it back to decide which files a refresh
 can skip; every reason it cannot be used falls back to a full parse.
 """
@@ -18,10 +19,12 @@ from itgmania_library.library_stores import ManifestStore
 
 
 def sample_entry(name="a.cache", mtime_ns=1000, size=50,
-                 song_dir="Pack/Song", rows=2, skipped_blocks=0):
+                 song_dir="Pack/Song", rows=2, skipped_blocks=0,
+                 damaged=0, no_music=0):
     return {"name": name, "mtime_ns": mtime_ns, "size": size,
             "song_dir": song_dir, "rows": rows,
-            "skipped_blocks": skipped_blocks}
+            "skipped_blocks": skipped_blocks,
+            "damaged": damaged, "no_music": no_music}
 
 
 class ManifestStoreTests(unittest.TestCase):
@@ -101,7 +104,7 @@ class ManifestStoreTests(unittest.TestCase):
     def test_read_wrong_format_version_reports_invalid(self):
         with tempfile.TemporaryDirectory() as directory:
             store, path = self.make_store(directory)
-            payload = {"format_version": 2, "cache_dir": str(directory),
+            payload = {"format_version": 1, "cache_dir": str(directory),
                        "stats_file": str(Path(directory) / "Stats.xml"),
                        "stats_mtime_ns": 1, "stats_size": 1, "files": []}
             path.write_text(json.dumps(payload), encoding="utf-8")
@@ -111,9 +114,9 @@ class ManifestStoreTests(unittest.TestCase):
         self.assertEqual(result.reason, "invalid")
 
     def test_read_bool_or_float_format_version_reports_invalid(self):
-        # JSON true and 1.0 both compare equal to 1, so a plain != check
-        # would accept them as version 1.
-        for version in (True, 1.0):
+        # JSON true and 2.0 both compare equal to 2, so a plain != check
+        # would accept them as version 2.
+        for version in (True, 2.0):
             with tempfile.TemporaryDirectory() as directory:
                 store, path = self.make_store(directory)
                 payload = {"format_version": version, "cache_dir": str(directory),
@@ -130,7 +133,7 @@ class ManifestStoreTests(unittest.TestCase):
             store, path = self.make_store(directory)
             entry = sample_entry()
             del entry["rows"]
-            payload = {"format_version": 1, "cache_dir": str(directory),
+            payload = {"format_version": 2, "cache_dir": str(directory),
                        "stats_file": str(Path(directory) / "Stats.xml"),
                        "stats_mtime_ns": 1, "stats_size": 1, "files": [entry]}
             path.write_text(json.dumps(payload), encoding="utf-8")
@@ -144,7 +147,7 @@ class ManifestStoreTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             store, path = self.make_store(directory)
             entry = sample_entry(mtime_ns=True)
-            payload = {"format_version": 1, "cache_dir": str(directory),
+            payload = {"format_version": 2, "cache_dir": str(directory),
                        "stats_file": str(Path(directory) / "Stats.xml"),
                        "stats_mtime_ns": 1, "stats_size": 1, "files": [entry]}
             path.write_text(json.dumps(payload), encoding="utf-8")
@@ -157,7 +160,7 @@ class ManifestStoreTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             store, path = self.make_store(directory)
             entry = sample_entry(rows=-1)
-            payload = {"format_version": 1, "cache_dir": str(directory),
+            payload = {"format_version": 2, "cache_dir": str(directory),
                        "stats_file": str(Path(directory) / "Stats.xml"),
                        "stats_mtime_ns": 1, "stats_size": 1, "files": [entry]}
             path.write_text(json.dumps(payload), encoding="utf-8")
@@ -169,7 +172,7 @@ class ManifestStoreTests(unittest.TestCase):
     def test_read_duplicate_file_name_reports_invalid(self):
         with tempfile.TemporaryDirectory() as directory:
             store, path = self.make_store(directory)
-            payload = {"format_version": 1, "cache_dir": str(directory),
+            payload = {"format_version": 2, "cache_dir": str(directory),
                        "stats_file": str(Path(directory) / "Stats.xml"),
                        "stats_mtime_ns": 1, "stats_size": 1,
                        "files": [sample_entry("a.cache"),

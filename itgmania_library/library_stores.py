@@ -19,11 +19,15 @@ from itgmania_library.library_sources import _normalized_source_path
 
 
 # The library snapshot (proposal 0008): SnapshotStore owns library_cache.json.
-LIBRARY_CACHE_SCHEMA_VERSION = 8
+# Version 9 (issues #401/#402): rows parsed before temp-file skipping and
+# #HASMUSIC filtering must not restore, and the summary gains damaged /
+# no-music counters.
+LIBRARY_CACHE_SCHEMA_VERSION = 9
 
 # The refresh manifest (proposal 0018): ManifestStore owns
-# library_cache_manifest.json.
-LIBRARY_CACHE_MANIFEST_FORMAT_VERSION = 1
+# library_cache_manifest.json. Version 2 records each file's damaged and
+# no-music facts so an incremental refresh reports them without re-parsing.
+LIBRARY_CACHE_MANIFEST_FORMAT_VERSION = 2
 
 
 def _is_valid_manifest_entry(item):
@@ -32,7 +36,8 @@ def _is_valid_manifest_entry(item):
     A record is a plain dict (the snapshot's rows are plain dicts too):
     the file name, its mtime in nanoseconds and size in bytes, the song
     directory its rows carry ("" when the file produced no rows), the row
-    count, and the skipped-blocks count. A mistyped or missing field means
+    count, the skipped-blocks count, and the damaged / no-music flags
+    (0 or 1). A mistyped or missing field means
     a hand-edited or damaged file, and the whole manifest is discarded.
     """
     if not isinstance(item, dict):
@@ -45,6 +50,10 @@ def _is_valid_manifest_entry(item):
         value = item.get(key)
         if not isinstance(value, int) or isinstance(value, bool) or value < 0:
             return False
+    for key in ("damaged", "no_music"):
+        value = item.get(key)
+        if not isinstance(value, int) or isinstance(value, bool) or value not in (0, 1):
+            return False
     return True
 
 
@@ -52,7 +61,7 @@ def _is_valid_manifest_payload(payload):
     """Whether a manifest payload has the right version, paths, and records."""
     if not isinstance(payload, dict):
         return False
-    # JSON true and 1.0 both compare equal to 1, so the version needs
+    # JSON true and 2.0 both compare equal to 2, so the version needs
     # the same integer-but-not-boolean check the other fields get.
     version = payload.get("format_version")
     if (not isinstance(version, int) or isinstance(version, bool)
@@ -139,6 +148,8 @@ class SnapshotResult:
     skipped_files: int = 0
     files_without_charts: int = 0
     skipped_blocks: int = 0
+    damaged_files: int = 0
+    no_music_files: int = 0
     nested_song_tree: bool = False
     refreshed_at: str = ""
     source_paths: tuple = ("", "")
@@ -160,7 +171,8 @@ class SnapshotStore:
         self.schema_version = schema_version
 
     def write(self, cache_dir, stats_file, rows, files, skipped_files,
-              files_without_charts, nested_song_tree, skipped_blocks=0):
+              files_without_charts, nested_song_tree, skipped_blocks=0,
+              damaged_files=0, no_music_files=0):
         """Write a scan's rows to the snapshot; returns refreshed_at.
 
         Raises OSError/TypeError/ValueError exactly as today: the worker
@@ -177,6 +189,8 @@ class SnapshotStore:
             "skipped_files": skipped_files,
             "files_without_charts": files_without_charts,
             "skipped_blocks": skipped_blocks,
+            "damaged_files": damaged_files,
+            "no_music_files": no_music_files,
             "nested_song_tree": nested_song_tree,
             "rows": rows,
         }
@@ -220,6 +234,8 @@ class SnapshotStore:
             skipped_files=_nonnegative_int(payload.get("skipped_files")),
             files_without_charts=_nonnegative_int(payload.get("files_without_charts")),
             skipped_blocks=_nonnegative_int(payload.get("skipped_blocks")),
+            damaged_files=_nonnegative_int(payload.get("damaged_files")),
+            no_music_files=_nonnegative_int(payload.get("no_music_files")),
             nested_song_tree=payload.get("nested_song_tree") is True,
             refreshed_at=refreshed_at if isinstance(refreshed_at, str) else "",
             source_paths=(payload["cache_dir"], payload["stats_file"]),

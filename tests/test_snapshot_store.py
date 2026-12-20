@@ -42,7 +42,8 @@ class SnapshotStoreTests(unittest.TestCase):
             rows = [self.sample_row()]
 
             refreshed_at = store.write(
-                cache_dir, stats_file, rows, 2, 1, 0, True, skipped_blocks=3)
+                cache_dir, stats_file, rows, 2, 1, 0, True, skipped_blocks=3,
+                damaged_files=4, no_music_files=5)
             result = store.read(cache_dir, stats_file)
 
         self.assertTrue(result.loaded)
@@ -51,6 +52,8 @@ class SnapshotStoreTests(unittest.TestCase):
         self.assertEqual(result.skipped_files, 1)
         self.assertEqual(result.files_without_charts, 0)
         self.assertEqual(result.skipped_blocks, 3)
+        self.assertEqual(result.damaged_files, 4)
+        self.assertEqual(result.no_music_files, 5)
         self.assertIs(result.nested_song_tree, True)
         self.assertEqual(result.refreshed_at, refreshed_at)
         self.assertIsInstance(result.refreshed_at, str)
@@ -403,6 +406,7 @@ class SnapshotStoreTests(unittest.TestCase):
             payload = json.loads(path.read_text(encoding="utf-8"))
             payload.update({"files": 2.5, "skipped_files": -1,
                             "files_without_charts": True, "skipped_blocks": "3",
+                            "damaged_files": -2, "no_music_files": 1.5,
                             "nested_song_tree": 1, "refreshed_at": 123})
             path.write_text(json.dumps(payload), encoding="utf-8")
 
@@ -413,6 +417,8 @@ class SnapshotStoreTests(unittest.TestCase):
         self.assertEqual(result.skipped_files, 0)
         self.assertEqual(result.files_without_charts, 0)
         self.assertEqual(result.skipped_blocks, 0)
+        self.assertEqual(result.damaged_files, 0)
+        self.assertEqual(result.no_music_files, 0)
         self.assertIs(result.nested_song_tree, False)
         self.assertEqual(result.refreshed_at, "")
 
