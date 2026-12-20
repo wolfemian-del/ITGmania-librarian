@@ -5397,6 +5397,7 @@ class LiveSongPageOpenTests(unittest.TestCase):
             (fixtures / "song_banner_corrupt.png").read_bytes())
         (base / "Save").mkdir()
         (base / "Save" / "Preferences.ini").write_text(
+            "[Options]\n"
             f"AdditionalSongFoldersWritable={songs_dir}\n", encoding="utf-8")
         stats_file = base / "Stats.xml"
         stats_file.write_text("<Stats/>")

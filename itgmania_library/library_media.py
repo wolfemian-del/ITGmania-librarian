@@ -85,30 +85,80 @@ _DRIVE_PART = re.compile(r"^[A-Za-z]:$")
 
 
 def _split_list(value):
-    """A comma-split preference value as stripped, non-empty entries."""
+    """A comma-split preference value as its non-empty entries.
+
+    The engine's MountFolders split drops empty pieces and trims
+    nothing (StepMania.cpp:715-725, RageUtil.cpp split), so a space
+    after a comma stays part of the folder name.
+    """
     if not isinstance(value, str):
         return []
-    return [entry.strip() for entry in value.split(",") if entry.strip()]
+    return [entry for entry in value.split(",") if entry]
+
+
+def _read_ini_options(path):
+    """The [Options] section of an engine INI file, or {}.
+
+    Mirrors IniFile::ReadFile (ITGmania v1.3.0) for the values this
+    module reads: a physical line ending in a backslash continues
+    onto the next line with the backslash removed (a drive root
+    such as ``D:\\`` therefore glues the following line into its
+    value, and a continuation left open at end of file discards the
+    whole logical line); comment lines start with ``;``, ``#``,
+    ``//`` or ``--`` in the first column; a section header must
+    start with ``[`` and end with ``]`` exactly, its name untrimmed,
+    so ``[ Options ]`` and ``[Options] `` are not ``[Options]``;
+    keys before any section and keys in other sections are ignored;
+    the key is trimmed of spaces, tabs and line breaks, the value
+    is not trimmed at all. A BOM at the start of a physical line is
+    removed, as the engine does. The file is decoded as UTF-8; a
+    missing or undecodable file means no values, never a crash.
+    """
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return {}
+    physical = text.split("\n")
+    if text.endswith("\n"):
+        physical.pop()
+    options = {}
+    section = None
+    line = ""
+    for index, raw in enumerate(physical):
+        if index < len(physical) - 1 or text.endswith("\n"):
+            # GetLine strips the \n and a \r before it; a final line
+            # with no \n keeps a trailing \r.
+            if raw.endswith("\r"):
+                raw = raw[:-1]
+        if raw.startswith("\ufeff"):
+            raw = raw[1:]
+        line += raw
+        if line.endswith("\\"):
+            line = line[:-1]
+            continue
+        if line:
+            if line[0] in ";#":
+                pass
+            elif line[:2] in ("//", "--"):
+                pass
+            elif line[0] == "[" and line[-1] == "]":
+                section = line[1:-1]
+            elif section == "Options" and "=" in line:
+                key, value = line.split("=", 1)
+                key = key.strip("\r\n\t ")
+                if key:
+                    options[key] = value
+        line = ""
+    return options
 
 
 def _read_preferences(path):
-    """Preferences.ini as a key/value dict, or {} when it cannot be read.
+    """Preferences.ini [Options] values, or {} when it cannot be read.
 
-    Read as utf-8-sig, on the settings store's idiom: a BOM is
-    tolerated, and a missing or unreadable file means no additional
-    folders, never a crash.
+    Only [Options] is read (PrefsManager::ReadPrefsFromDisk), with
+    the engine's exact line rules; see _read_ini_options.
     """
-    try:
-        text = path.read_text(encoding="utf-8-sig")
-    except (OSError, UnicodeError):
-        return {}
-    prefs = {}
-    for line in text.splitlines():
-        if "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        prefs[key.strip()] = value.strip()
-    return prefs
+    return _read_ini_options(path)
 
 
 def _read_static_ini(install_root):
@@ -117,34 +167,14 @@ def _read_static_ini(install_root):
     Static.ini overrides Preferences.ini, but only from the install
     folder — the install is always mounted read-only at /, so it is
     always visible there — and only from the [Options] section (the
-    section Type.txt / -Type names is not read). A missing or
+    section Type.txt / -Type names is not read). It is parsed with
+    the same engine line rules as Preferences.ini. A missing or
     unreadable file means no override, never a crash. Reading
     <user-data>/Data/Static.ini would be wrong (Proposal 0025, D7).
     """
     if install_root is None:
         return {}
-    try:
-        text = (Path(install_root) / "Data" / "Static.ini").read_text(
-            encoding="utf-8-sig")
-    except (OSError, UnicodeError):
-        return {}
-    options = {}
-    in_options = False
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith((";", "#", "//", "--")):
-            continue
-        if stripped.startswith("[") and stripped.endswith("]"):
-            # The engine reads the section name untrimmed (IniFile.cpp,
-            # case '[': line.substr(1, size-2)), so "[ Options ]" is a
-            # different section from "[Options]" and is not read here.
-            in_options = stripped[1:-1] == "Options"
-            continue
-        if not in_options or "=" not in stripped:
-            continue
-        key, value = stripped.split("=", 1)
-        options[key.strip()] = value.strip()
-    return options
+    return _read_ini_options(Path(install_root) / "Data" / "Static.ini")
 
 
 def _registry_value(hive, key_path, value_name):
@@ -387,9 +417,9 @@ def _effective_list(prefs, deprecated_key, writable_key):
     The deprecated value wins over its Writable one whenever it is
     nonempty (PrefsManager.cpp:548-556).
     """
-    deprecated = _split_list(prefs.get(deprecated_key, ""))
+    deprecated = prefs.get(deprecated_key, "")
     if deprecated:
-        return deprecated
+        return _split_list(deprecated)
     return _split_list(prefs.get(writable_key, ""))
 
 
