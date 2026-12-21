@@ -676,6 +676,15 @@ class CourseBuilder:
             if row.get("_course_entry") is not None
             and row["_course_entry"].kind == "song"}
         before = {node.entry_id: node.classification for node in nodes}
+        # Snapshot the queue as the user's edits left it, under
+        # the same details object the after snapshot uses, so
+        # the baseline can move by the reload delta only (#395).
+        details = getattr(self, "_details", None)
+        baseline = getattr(self, "_effect_baseline", None)
+        before_snapshot = None
+        if self._document is not None and baseline is not None:
+            before_snapshot = effect_snapshot(
+                self._document, self.entries, details)
         resolved = resolve_course_entries(nodes, self._library_rows())
         resolved_by_id = {
             row["_course_entry"].entry_id: row for row in resolved}
@@ -701,13 +710,23 @@ class CourseBuilder:
         # Re-resolution can change which entries take pending mods
         # (a missing song appearing in the library); that is the
         # library changing, not an edit, so the effect baseline
-        # follows the silent re-resolution and only later edits
-        # warn (PR #392 panel). Done before the node-less prompt,
-        # so removing those rows still compares as an edit.
+        # follows the silent re-resolution — but only by that
+        # delta (#395): replacing it with the current snapshot
+        # wholesale also forgave divergence the user's earlier
+        # queue edits had earned. The replace rule moves each
+        # baseline field only where re-resolution changed it and
+        # the baseline still equalled the pre-reload value.
+        # Done before the node-less prompt, so removing those
+        # rows still compares as an edit.
         if self._document is not None:
-            self._effect_baseline = effect_snapshot(
-                self._document, self.entries,
-                getattr(self, "_details", None))
+            after_snapshot = effect_snapshot(
+                self._document, self.entries, details)
+            if baseline is None or before_snapshot is None:
+                self._effect_baseline = after_snapshot
+            else:
+                self._effect_baseline = \
+                    adjust_entry_effect_baseline(
+                        baseline, before_snapshot, after_snapshot)
         node_less = [row for row in self.entries
                      if row.get("_course_entry") is None]
         has_opened = any(row.get("_course_entry") is not None
