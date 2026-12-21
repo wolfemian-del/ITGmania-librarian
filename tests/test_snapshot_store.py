@@ -42,7 +42,8 @@ class SnapshotStoreTests(unittest.TestCase):
             rows = [self.sample_row()]
 
             refreshed_at = store.write(
-                cache_dir, stats_file, rows, 2, 1, 0, True, skipped_blocks=3)
+                cache_dir, stats_file, rows, 2, 1, 0, True, skipped_blocks=3,
+                damaged_files=4, no_music_files=5)
             result = store.read(cache_dir, stats_file)
 
         self.assertTrue(result.loaded)
@@ -51,6 +52,8 @@ class SnapshotStoreTests(unittest.TestCase):
         self.assertEqual(result.skipped_files, 1)
         self.assertEqual(result.files_without_charts, 0)
         self.assertEqual(result.skipped_blocks, 3)
+        self.assertEqual(result.damaged_files, 4)
+        self.assertEqual(result.no_music_files, 5)
         self.assertIs(result.nested_song_tree, True)
         self.assertEqual(result.refreshed_at, refreshed_at)
         self.assertIsInstance(result.refreshed_at, str)
@@ -224,6 +227,24 @@ class SnapshotStoreTests(unittest.TestCase):
         self.assertFalse(result.loaded)
         self.assertEqual(result.reason, "invalid")
         self.assertIsNone(result.detail)
+
+    def test_read_schema_version_8_reports_invalid(self):
+        # Issues #401/#402 bump the schema to 9; a literal schema-8
+        # payload (rows parsed before the temp-file / #HASMUSIC fix)
+        # is discarded, not migrated.
+        with tempfile.TemporaryDirectory() as directory:
+            store, path = self.make_store(directory)
+            cache_dir = Path(directory) / "Cache"
+            stats_file = Path(directory) / "Stats.xml"
+            store.write(cache_dir, stats_file, [self.sample_row()], 1, 0, 0, False)
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            payload["schema_version"] = 8
+            path.write_text(json.dumps(payload), encoding="utf-8")
+
+            result = store.read(cache_dir, stats_file)
+
+        self.assertFalse(result.loaded)
+        self.assertEqual(result.reason, "invalid")
 
     def test_read_schema_version_2_reports_invalid(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -403,6 +424,7 @@ class SnapshotStoreTests(unittest.TestCase):
             payload = json.loads(path.read_text(encoding="utf-8"))
             payload.update({"files": 2.5, "skipped_files": -1,
                             "files_without_charts": True, "skipped_blocks": "3",
+                            "damaged_files": -2, "no_music_files": 1.5,
                             "nested_song_tree": 1, "refreshed_at": 123})
             path.write_text(json.dumps(payload), encoding="utf-8")
 
@@ -413,6 +435,8 @@ class SnapshotStoreTests(unittest.TestCase):
         self.assertEqual(result.skipped_files, 0)
         self.assertEqual(result.files_without_charts, 0)
         self.assertEqual(result.skipped_blocks, 0)
+        self.assertEqual(result.damaged_files, 0)
+        self.assertEqual(result.no_music_files, 0)
         self.assertIs(result.nested_song_tree, False)
         self.assertEqual(result.refreshed_at, "")
 

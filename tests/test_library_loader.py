@@ -707,9 +707,10 @@ class RefreshGenerationTests(unittest.TestCase):
                                                    machine_scores=None,
                                                    machine_edit_index=None):
                 instance._load_generation = 2  # the only file is parsed, so the scan loop will not notice
-                return [], 0
+                return sources.CacheFileParse([])
 
-            with patch.object(loader, "parse_cache_file", newer_refresh_starts_while_parsing):
+            with patch.object(loader, "parse_cache_file_detailed",
+                              newer_refresh_starts_while_parsing):
                 instance._load_worker(cache_dir, stats_file, generation=1)
 
             instance.snapshot_store.write.assert_not_called()
@@ -750,11 +751,11 @@ class RefreshGenerationTests(unittest.TestCase):
             real_write = store.write
             old_is_saving, new_has_saved = threading.Event(), threading.Event()
 
-            def slow_write_for_old_folder(cache_dir, *args):
+            def slow_write_for_old_folder(cache_dir, *args, **kwargs):
                 if Path(cache_dir) == old_folder:
                     old_is_saving.set()
                     new_has_saved.wait(0.3)  # long enough for an unlocked newer scan to finish first
-                refreshed_at = real_write(cache_dir, *args)
+                refreshed_at = real_write(cache_dir, *args, **kwargs)
                 if Path(cache_dir) == new_folder:
                     new_has_saved.set()
                 return refreshed_at
@@ -883,7 +884,8 @@ class RefreshGenerationTests(unittest.TestCase):
             row = {"Title": "a", "Course path": "P/S",
                    "Type": "dance-single", "Difficulty": "Hard",
                    "Chart": "a"}
-            with patch.object(loader, "parse_cache_file", return_value=([row], 3)):
+            with patch.object(loader, "parse_cache_file_detailed",
+                                  return_value=sources.CacheFileParse([row], 3)):
                 instance._load_worker(cache_dir, stats_file, generation=1)
 
             args = instance.snapshot_store.write.call_args.args
@@ -925,9 +927,10 @@ class RefreshGenerationTests(unittest.TestCase):
                                   machine_edit_index=None):
                 if path.name == "bad.cache":
                     raise ValueError("boom")
-                return [row], 0
+                return sources.CacheFileParse([row])
 
-            with patch.object(loader, "parse_cache_file", side_effect=parse_side_effect):
+            with patch.object(loader, "parse_cache_file_detailed",
+                              side_effect=parse_side_effect):
                 instance._load_worker(cache_dir, stats_file, generation=1)
 
             queued = []
@@ -2078,6 +2081,18 @@ class LoaderFilterPersistenceTests(unittest.TestCase):
         self.assertTrue(status.startswith("Scanned 2 files · parsed 2 charts"))
         self.assertIn(" · 2 chart blocks skipped (missing metadata)", status)
 
+    def test_loaded_reports_no_music_and_damaged_files(self):
+        instance = self.make_loaded_instance()
+        rows = self.rows(("Pack1", "dance-single", "Hard"))
+        loaded = make_loader(app=instance)
+
+        loaded._loaded(rows, 3, damaged_files=1, no_music_files=2)
+
+        status = instance.status.set.call_args.args[0]
+        self.assertIn(" · 2 with no music omitted", status)
+        self.assertIn(" · 1 damaged cache file", status)
+        self.assertNotIn("damaged cache files", status)
+
     def test_loaded_omits_the_skipped_blocks_fragment_when_zero(self):
         instance = self.make_loaded_instance()
         rows = self.rows(("Pack1", "dance-single", "Hard"))
@@ -2461,7 +2476,8 @@ class PoolParsingTests(unittest.TestCase):
         result = store.read(lib.cache_dir, lib.stats_file)
         assert result.loaded, result.reason
         return {name: (entry["song_dir"], entry["rows"],
-                       entry["skipped_blocks"])
+                       entry["skipped_blocks"], entry["damaged"],
+                       entry["no_music"])
                 for name, entry in result.entries.items()}
 
     def _assert_same_delivery(self, pool, serial):
@@ -2469,7 +2485,7 @@ class PoolParsingTests(unittest.TestCase):
         serial_args, serial_kwargs = serial
         self.assertEqual(pool_args, serial_args)
         for key in ("skipped_files", "files_without_charts",
-                    "skipped_blocks"):
+                    "skipped_blocks", "damaged_files", "no_music_files"):
             self.assertEqual(pool_kwargs[key], serial_kwargs[key], key)
 
     def _save_worker_globals(self):
@@ -2907,7 +2923,7 @@ class PoolParsingTests(unittest.TestCase):
         self._write_library(lib)
         instance = self._make_instance(lib)
         self._save_worker_globals()
-        real_parse = sources.parse_cache_file
+        real_parse = sources.parse_cache_file_detailed
 
         def failing_parse(path, scores, edit_index=None, machine_scores=None,
                           machine_edit_index=None):
@@ -2920,7 +2936,7 @@ class PoolParsingTests(unittest.TestCase):
                 patch.object(loader, "ProcessPoolExecutor", _FakeExecutor), \
                 patch.object(loader, "as_completed",
                              lambda fs: iter(list(fs))), \
-                patch.object(sources, "parse_cache_file", failing_parse):
+                patch.object(sources, "parse_cache_file_detailed", failing_parse):
             instance._load_worker(lib.cache_dir, lib.stats_file, generation=1)
         args, kwargs = self._drain(instance)
         rows = args[0]
@@ -2934,11 +2950,11 @@ class PoolParsingTests(unittest.TestCase):
         def counting_parse(path, scores, edit_index=None, machine_scores=None,
                            machine_edit_index=None):
             calls.append(path.name)
-            return sources.parse_cache_file(path, scores, edit_index,
-                                            machine_scores, machine_edit_index)
+            return sources.parse_cache_file_detailed(
+                path, scores, edit_index, machine_scores, machine_edit_index)
 
         instance2 = self._make_instance(lib)
-        with patch.object(loader, "parse_cache_file", counting_parse):
+        with patch.object(loader, "parse_cache_file_detailed", counting_parse):
             instance2._load_worker(lib.cache_dir, lib.stats_file, generation=1)
         # b.cache (failed, no manifest entry) plus the duplicate pair
         # c/d.cache, which the duplicate rule re-parses on every refresh.
@@ -3114,10 +3130,10 @@ class _SwitchFixture:
         def counting_parse(path, scores, edit_index=None, machine_scores=None,
                            machine_edit_index=None):
             parse_calls.append(path.name)
-            return sources.parse_cache_file(path, scores, edit_index,
-                                            machine_scores, machine_edit_index)
+            return sources.parse_cache_file_detailed(
+                path, scores, edit_index, machine_scores, machine_edit_index)
 
-        with patch.object(loader, "parse_cache_file", counting_parse):
+        with patch.object(loader, "parse_cache_file_detailed", counting_parse):
             instance._load_worker(self.cache_dir, stats_file, generation=1)
         items = []
         while not instance._load_results.empty():
@@ -3406,7 +3422,7 @@ class SwitchManifestTests(_SwitchFixture, unittest.TestCase):
             "unreadable": b"not json at all",
             "invalid": json.dumps({"format_version": 99, "files": []}).encode(),
             "mismatched": json.dumps({
-                "format_version": 1, "cache_dir": "/elsewhere",
+                "format_version": 2, "cache_dir": "/elsewhere",
                 "stats_file": str(self.stats_a), "stats_mtime_ns": 0,
                 "stats_size": 0, "files": []}).encode(),
         }
@@ -4040,12 +4056,14 @@ class SiblingReadTests(_SwitchFixture, unittest.TestCase):
         self.assertEqual(len(instance.rows), 1)
         self.assertEqual(instance.rows[0]["Favorite"], "")
 
-    def test_snapshot_schema_is_8_and_rows_carry_the_favorite_key(self):
-        # Proposal 0030: the stored flag bumps the schema 7 -> 8, so a
-        # schema-7 snapshot is discarded once and rebuilt. The saved
-        # value is only a placeholder — restore re-derives it — but
-        # the key must be present for snapshot validation.
-        self.assertEqual(stores.LIBRARY_CACHE_SCHEMA_VERSION, 8)
+    def test_snapshot_schema_is_9_and_rows_carry_the_favorite_key(self):
+        # Proposal 0030: the stored flag bumped the schema 7 -> 8, and
+        # issues #401/#402 bumped it 8 -> 9 so rows parsed before
+        # temp-file skipping and #HASMUSIC filtering are discarded
+        # once and rebuilt. The saved Favorite value is only a
+        # placeholder — restore re-derives it — but the key must be
+        # present for snapshot validation.
+        self.assertEqual(stores.LIBRARY_CACHE_SCHEMA_VERSION, 9)
         rows = self._rows_for(self.stats_a)
         instance = self._make_loader(rows)
         self._run_switch(instance)
@@ -4057,6 +4075,33 @@ class SiblingReadTests(_SwitchFixture, unittest.TestCase):
         self.assertTrue(saved.loaded)
         for row in saved.rows:
             self.assertIn(row["Favorite"], ("★", ""))
+
+    def test_sync_and_switch_rewrites_preserve_damage_counters(self):
+        # Issues #401/#402: the scores-only sync and the profile
+        # switch rewrite the snapshot; the damaged / no-music
+        # counters from the load must survive both rewrites, or the
+        # next startup restore under-reports them.
+        rows = self._rows_for(self.stats_a)
+        instance = self._make_loader(rows)
+        instance._snapshot_damaged_files = 1
+        instance._snapshot_no_music_files = 2
+        snapshot = stores.SnapshotStore(
+            self.snapshot_path, app.HEADERS,
+            stores.LIBRARY_CACHE_SCHEMA_VERSION)
+
+        self._run_sync(instance)
+        self._deliver(instance)
+        saved = snapshot.read(self.cache_dir, self.stats_a)
+        self.assertTrue(saved.loaded)
+        self.assertEqual(saved.damaged_files, 1)
+        self.assertEqual(saved.no_music_files, 2)
+
+        self._run_switch(instance)
+        self._deliver(instance)
+        saved = snapshot.read(self.cache_dir, self.stats_b)
+        self.assertTrue(saved.loaded)
+        self.assertEqual(saved.damaged_files, 1)
+        self.assertEqual(saved.no_music_files, 2)
 
 
 class SwitchRollbackTests(_SwitchFixture, unittest.TestCase):

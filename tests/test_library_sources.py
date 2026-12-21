@@ -107,6 +107,96 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(rows, [])
         self.assertEqual(skipped_blocks, 0)
 
+    def test_explicit_no_music_cache_is_omitted(self):
+        # Issue #401: the game writes the cache, records #HASMUSIC:0,
+        # then drops the song. Values read through StringToInt, so an
+        # invalid or out-of-range value is also zero; the last copy
+        # wins. An absent tag (the named bound) and a chart-level copy
+        # before #STEPFILENAME do not omit the song; a copy after
+        # #STEPFILENAME is song-level again and does. Non-ASCII digits
+        # and whitespace are not std::stoi input, so they read as zero.
+        # Backslash escapes are removed before the conversion, as the
+        # MSD reader does, so an escaped digit still counts.
+        base = ("#SONGFILENAME:Songs/Pack/Song/audio.ogg;\n"
+                "{has_music}"
+                "#NOTEDATA:;\n#STEPSTYPE:dance-single;\n"
+                "#DIFFICULTY:Hard;\n{chart_has_music}")
+        cases = [
+            ("#HASMUSIC:0;\n", "", True),
+            ("#HASMUSIC: 0junk;\n", "", True),
+            ("#HASMUSIC:nope;\n", "", True),
+            ("#HASMUSIC:2147483648;\n", "", True),
+            ("#HASMUSIC:" + "9" * 5000 + ";\n", "", True),
+            ("#HASMUSIC:1;\n#HASMUSIC:0;\n", "", True),
+            ("#HASMUSIC:0;\n#HASMUSIC:-2;\n", "", False),
+            ("#HASMUSIC:1junk;\n", "", False),
+            ("", "", False),
+            ("#HASMUSIC:1;\n", "#HASMUSIC:0;\n", False),
+            ("#HASMUSIC:\u00a01;\n", "", True),
+            ("#HASMUSIC:\uff11;\n", "", True),
+            ("#HASMUSIC:1;\n",
+             "#STEPFILENAME:chart.sm;\n#HASMUSIC:0;\n", True),
+            ("#hasmusic:0;\n", "", True),
+            ("#HASMUSIC:\\1;\n", "", False),
+            ("#HASMUSIC:0\\1;\n", "", False),
+            ("#HASMUSIC: \\1;\n", "", False),
+            ("#HASMUSIC:\\ 1;\n", "", False),
+            ("#HASMUSIC:\\0;\n", "", True),
+            ("#HASMUSIC:\\\\1;\n", "", True),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            cache_file = Path(directory) / "song.cache"
+            for has_music, chart_has_music, omitted in cases:
+                with self.subTest(has_music=has_music,
+                                  chart_has_music=chart_has_music):
+                    cache_file.write_text(
+                        base.format(has_music=has_music,
+                                    chart_has_music=chart_has_music),
+                        encoding="utf-8")
+                    result = data.parse_cache_file_detailed(cache_file, {})
+                    self.assertEqual(result.no_music, omitted)
+                    self.assertEqual(len(result.rows), 0 if omitted else 1)
+                    self.assertFalse(result.damaged)
+            # A truncated no-music file is both facts at once.
+            cache_file.write_text(
+                base.format(has_music="#HASMUSIC:0;\n",
+                            chart_has_music="") + "#METER:10",
+                encoding="utf-8")
+            result = data.parse_cache_file_detailed(cache_file, {})
+            self.assertTrue(result.no_music)
+            self.assertTrue(result.damaged)
+            self.assertEqual(result.rows, [])
+
+    def test_structurally_damaged_cache_files_are_reported(self):
+        # Issue #402: empty, tagless, and unterminated-tag files carry
+        # structural evidence of damage, including a cut inside a tag
+        # name. A complete file does not, and neither does a
+        # song-metadata-only file (counted as no charts) or a file
+        # with legacy-encoded title bytes: the game copies those in
+        # unchanged, so invalid UTF-8 alone is not damage.
+        valid = ("#SONGFILENAME:Songs/Pack/Song/audio.ogg;\n"
+                 "#NOTEDATA:;\n#STEPSTYPE:dance-single;\n"
+                 "#DIFFICULTY:Hard;\n")
+        cases = [
+            (b"", True, 0),
+            (b" \r\n\t", True, 0),
+            (b"not a cache file\n", True, 0),
+            (valid.encode() + b"#METER:10", True, 1),
+            (valid.encode() + b"#HAS", True, 1),
+            (valid.encode() + b"#TITLE:caf\xe9;\n", False, 1),
+            (valid.encode(), False, 1),
+            (b"#SONGFILENAME:Songs/Pack/Song/audio.ogg;\n#TITLE:B;\n",
+             False, 0),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            cache_file = Path(directory) / "song.cache"
+            for content, damaged, row_count in cases:
+                with self.subTest(content=content[:30]):
+                    cache_file.write_bytes(content)
+                    result = data.parse_cache_file_detailed(cache_file, {})
+                    self.assertEqual(result.damaged, damaged)
+                    self.assertEqual(len(result.rows), row_count)
+
     def test_cache_radar_and_tech_counts_use_their_named_positions(self):
         with tempfile.TemporaryDirectory() as directory:
             cache_file = Path(directory) / "song.cache"
@@ -2114,7 +2204,7 @@ class MachineScoresTests(unittest.TestCase):
             }
         }
         data._init_pool_worker(scores, machine_scores)
-        _index, rows, _blocks = data.parse_cache_file_task(3, str(fixture))
+        _index, rows, _blocks, _damaged, _no_music = data.parse_cache_file_task(3, str(fixture))
         expected_rows, _ = data.parse_cache_file(fixture, scores,
                                                  machine_scores=machine_scores)
         self.assertEqual(rows, expected_rows)
@@ -2706,7 +2796,7 @@ class PoolTaskTests(unittest.TestCase):
             }
         }
         data._init_pool_worker(scores)
-        index, rows, blocks = data.parse_cache_file_task(3, str(fixture))
+        index, rows, blocks, damaged, no_music = data.parse_cache_file_task(3, str(fixture))
         expected_rows, expected_blocks = data.parse_cache_file(fixture, scores)
         self.assertEqual(index, 3)
         self.assertEqual(rows, expected_rows)

@@ -2,7 +2,7 @@
 
 These tests run the real _load_worker against small fixture folders with
 real SnapshotStore and ManifestStore instances, and count the real
-parse_cache_file calls — so they pin the per-file decisions (reuse,
+parse_cache_file_detailed calls — so they pin the per-file decisions (reuse,
 re-parse, retry, duplicate) rather than the store alone. The status-line
 tests drive _loaded directly with the delivery kwargs the worker sends.
 """
@@ -89,10 +89,10 @@ class ManifestRefreshTests(unittest.TestCase):
             parse_calls.append(path.name)
             if path.name in fail_names:
                 raise ValueError("boom")
-            return sources.parse_cache_file(path, scores, edit_index,
-                                            machine_scores, machine_edit_index)
+            return sources.parse_cache_file_detailed(
+                path, scores, edit_index, machine_scores, machine_edit_index)
 
-        with patch.object(loader, "parse_cache_file", counting_parse):
+        with patch.object(loader, "parse_cache_file_detailed", counting_parse):
             instance._load_worker(self.cache_dir, self.stats_file, generation=1)
         items = []
         while not instance._load_results.empty():
@@ -253,7 +253,8 @@ class ManifestRefreshTests(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertEqual(rows2[0], rows1[0])
         self.assertEqual(rows2[1], rows1[1])
-        for key in ("skipped_files", "files_without_charts", "skipped_blocks"):
+        for key in ("skipped_files", "files_without_charts", "skipped_blocks",
+                    "damaged_files", "no_music_files"):
             self.assertEqual(kwargs2[key], kwargs1[key], key)
 
         # One file gains a chart: the incremental result must equal a
@@ -269,9 +270,45 @@ class ManifestRefreshTests(unittest.TestCase):
         self.assertEqual(sorted(calls), ["a.cache", "b.cache", "c.cache"])
         self.assertEqual(rows4[0], rows3[0])
         self.assertEqual(rows4[1], rows3[1])
-        for key in ("skipped_files", "files_without_charts", "skipped_blocks"):
+        for key in ("skipped_files", "files_without_charts", "skipped_blocks",
+                    "damaged_files", "no_music_files"):
             self.assertEqual(kwargs4[key], kwargs3[key], key)
         self.assertNotIn("reparsed_files", kwargs4)
+
+    def test_temp_no_music_and_damaged_files_are_counted_once(self):
+        # Issues #401/#402: a game write-temp file is not scanned at
+        # all; a #HASMUSIC:0 song and an empty cache file are counted
+        # in their own fragments, not as generic no-chart files, and
+        # the manifest carries both facts across an incremental
+        # refresh that re-parses nothing.
+        self.write_cache("a.cache", song="Pack/A")
+        self.write_cache("new.a.cache.new", song="Pack/A")
+        # "new.new" has no base name, so it is not a game temp name
+        # and is scanned like any other file.
+        self.write_cache("new.new", song="Pack/D")
+        (self.cache_dir / "b.cache").write_text(
+            "#SONGFILENAME:Songs/Pack/B/audio.ogg;\n#HASMUSIC:0;\n"
+            "#NOTEDATA:;\n#STEPSTYPE:dance-single;\n#DIFFICULTY:Hard;\n",
+            encoding="utf-8")
+        (self.cache_dir / "c.cache").write_bytes(b"")
+        instance = self.make_instance()
+        calls = []
+        rows1, kwargs1 = self.run_worker(instance, calls)
+        self.assertEqual(sorted(calls),
+                         ["a.cache", "b.cache", "c.cache", "new.new"])
+        self.assertEqual(rows1[1], 4)  # the temp file is not scanned
+        self.assertEqual(len(rows1[0]), 2)
+        self.assertEqual(kwargs1["no_music_files"], 1)
+        self.assertEqual(kwargs1["damaged_files"], 1)
+        self.assertEqual(kwargs1["files_without_charts"], 0)
+
+        calls.clear()
+        rows2, kwargs2 = self.run_worker(instance, calls)
+        self.assertEqual(calls, [])
+        self.assertEqual(rows2, rows1)
+        for key in ("no_music_files", "damaged_files",
+                    "files_without_charts"):
+            self.assertEqual(kwargs2[key], kwargs1[key], key)
 
     def test_stale_manifest_is_reused_after_a_failed_write(self):
         # Proposal 0018, Revision 1: a failed manifest write leaves the
@@ -285,7 +322,7 @@ class ManifestRefreshTests(unittest.TestCase):
 
         real_write = instance.manifest_store.write
 
-        def failing_write(*args):
+        def failing_write(*args, **kwargs):
             raise OSError("disk full")
 
         instance.manifest_store.write = failing_write
@@ -367,7 +404,7 @@ class ManifestRefreshTests(unittest.TestCase):
         self.write_cache("a.cache", song="Pack/A", charts=2)
         real_write = instance.snapshot_store.write
 
-        def failing_write(*args):
+        def failing_write(*args, **kwargs):
             raise OSError("disk full")
 
         instance.snapshot_store.write = failing_write
