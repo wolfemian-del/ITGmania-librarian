@@ -3080,10 +3080,11 @@ def _criteria_gain(raw: str) -> float:
 
     Derived from the raw directive at snapshot time, so no
     stored field can drift from the preserved text. The game
-    splits each field on unescaped '=' and requires exactly
-    two parts (a field with any other count makes the whole
-    entry invalid there; here it simply contributes no gain,
-    and the row is still shown — the named bound), compares
+    splits each field on unescaped '=', drops empty pieces,
+    and requires exactly two parts (any malformed field makes
+    the whole entry invalid there, so it contributes no gain
+    here; the row is still shown and still counts as loaded,
+    which the game would not do — the named bound), compares
     the name case-insensitively but untrimmed, and reads the
     value with StringToInt, so 30.9 is 30 and 0.5 is 0. The
     last well-formed copy wins; absent reads 0.
@@ -3102,8 +3103,9 @@ def _criteria_gain(raw: str) -> float:
                 parts.append(field[start:index])
                 start = index + 1
         parts.append(field[start:])
+        parts = [piece for piece in parts if piece]
         if len(parts) != 2:
-            continue
+            return 0.0
         name, value = parts
         if re.fullmatch(r"GAINSECONDS", name,
                         re.IGNORECASE | re.ASCII):

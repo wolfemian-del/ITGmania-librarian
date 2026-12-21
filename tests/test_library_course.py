@@ -996,10 +996,20 @@ class CourseEffectWarningTests(unittest.TestCase):
             # Last well-formed copy wins.
             ("GAINSECONDS=30:GAINSECONDS=0", 0.0, "Nonstop"),
             ("GAINSECONDS=0:GAINSECONDS=30", 30.0, "Survival"),
-            # Name compared untrimmed; a field whose '=' count
-            # is not exactly one contributes no gain.
+            # Name compared untrimmed. Empty pieces vanish
+            # before the game's two-part count, so doubled or
+            # edge '=' spellings still read the gain.
             (" GAINSECONDS=30", 0.0, "Nonstop"),
+            ("GAINSECONDS==30", 30.0, "Survival"),
+            ("GAINSECONDS=30=", 30.0, "Survival"),
+            ("=GAINSECONDS=30", 30.0, "Survival"),
+            # Any malformed field makes the whole entry
+            # invalid in the game, so no gain counts, in
+            # either field order.
             ("GAINSECONDS=30=foo", 0.0, "Nonstop"),
+            ("METER=10=bad:GAINSECONDS=30", 0.0, "Nonstop"),
+            ("GAINSECONDS=30:METER=10=bad", 0.0, "Nonstop"),
+            ("GAINSECONDS=30:METER", 0.0, "Nonstop"),
         ]
         for field, gain, course_type in cases:
             with self.subTest(field=field):
