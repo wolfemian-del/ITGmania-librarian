@@ -115,6 +115,8 @@ class ParsingTests(unittest.TestCase):
         # before #STEPFILENAME do not omit the song; a copy after
         # #STEPFILENAME is song-level again and does. Non-ASCII digits
         # and whitespace are not std::stoi input, so they read as zero.
+        # Backslash escapes are removed before the conversion, as the
+        # MSD reader does, so an escaped digit still counts.
         base = ("#SONGFILENAME:Songs/Pack/Song/audio.ogg;\n"
                 "{has_music}"
                 "#NOTEDATA:;\n#STEPSTYPE:dance-single;\n"
@@ -134,6 +136,13 @@ class ParsingTests(unittest.TestCase):
             ("#HASMUSIC:\uff11;\n", "", True),
             ("#HASMUSIC:1;\n",
              "#STEPFILENAME:chart.sm;\n#HASMUSIC:0;\n", True),
+            ("#hasmusic:0;\n", "", True),
+            ("#HASMUSIC:\\1;\n", "", False),
+            ("#HASMUSIC:0\\1;\n", "", False),
+            ("#HASMUSIC: \\1;\n", "", False),
+            ("#HASMUSIC:\\ 1;\n", "", False),
+            ("#HASMUSIC:\\0;\n", "", True),
+            ("#HASMUSIC:\\\\1;\n", "", True),
         ]
         with tempfile.TemporaryDirectory() as directory:
             cache_file = Path(directory) / "song.cache"
@@ -148,6 +157,15 @@ class ParsingTests(unittest.TestCase):
                     self.assertEqual(result.no_music, omitted)
                     self.assertEqual(len(result.rows), 0 if omitted else 1)
                     self.assertFalse(result.damaged)
+            # A truncated no-music file is both facts at once.
+            cache_file.write_text(
+                base.format(has_music="#HASMUSIC:0;\n",
+                            chart_has_music="") + "#METER:10",
+                encoding="utf-8")
+            result = data.parse_cache_file_detailed(cache_file, {})
+            self.assertTrue(result.no_music)
+            self.assertTrue(result.damaged)
+            self.assertEqual(result.rows, [])
 
     def test_structurally_damaged_cache_files_are_reported(self):
         # Issue #402: empty, tagless, and unterminated-tag files carry

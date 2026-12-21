@@ -672,10 +672,14 @@ class CacheFileParse:
     damaged. Invalid UTF-8 is not evidence: the game copies legacy-
     encoded title/artist bytes into the cache unchanged, so such a
     file is healthy and its text reads with replacement characters.
+    The check sees only line-start tags, like the tag reader, so
+    damage visible only through a mid-line '#' is outside its bound.
     `no_music` means an explicit song-level #HASMUSIC value read as
     zero the way the game reads it, so the song is omitted. An absent
-    tag is a named bound, not zero: game-written caches always carry
-    the tag, and a file without one is kept rather than omitted.
+    tag is a named bound, not zero: v1.3.0 drops such a song (its
+    has-music flag starts false and only the tag sets it), but
+    game-written caches always carry the tag, and this reader keeps
+    a file without one rather than omit it.
     """
 
     rows: list[dict]
@@ -691,7 +695,11 @@ def _has_music_value(value: str) -> bool:
     leading whitespace and a sign are accepted, parsing stops at the
     first non-digit, and an invalid or out-of-int-range value reads
     as the exception value 0 (v1.3.0 NotesLoaderSSC.cpp, RageUtil.cpp).
+    The MSD reader unescapes backslash forms before that conversion,
+    so the value is unescaped here first: a backslash before a digit
+    does not hide the number from the game.
     """
+    value = re.sub(r"\\(.)", r"\1", value, flags=re.DOTALL)
     # ASCII only: std::stoi knows no Unicode digits or whitespace,
     # so the caller passes the raw, unstripped value.
     match = re.match(r"[ \t\n\v\f\r]*([+-]?)([0-9]+)", value)
@@ -742,8 +750,11 @@ def _song_level_has_music(song_text: str, chart_chunks: list[str]):
     NotesLoaderSSC.cpp): before the first #NOTEDATA, and again after
     a chart's #STEPFILENAME returns the loader to song state. A copy
     inside a chart, before its #STEPFILENAME, is chart data and does
-    not count. The value is raw and unstripped: _has_music_value
-    applies std::stoi's ASCII rules to exactly what the game read.
+    not count. (The engine also returns to song state after a #NOTES
+    tag; caches never contain one, so that case is not modelled.)
+    The value is raw and unstripped: _has_music_value unescapes it
+    the way the MSD reader does, then applies std::stoi's ASCII
+    rules to exactly what the game read.
     """
     value = None
     for match in _TAG_RE.finditer(song_text):
@@ -961,11 +972,11 @@ def parse_cache_file_task(index, path):
     string (cheap and unambiguous across processes) and returns
     (index, rows, skipped_blocks, damaged, no_music). The index is
     what the parent sorts on, so results can arrive in any order
-    (proposal 0020, D3). A
-    malformed file raises PoolParseError, which the parent counts as
-    a skipped file; any other failure is an infrastructure failure
-    and must not be mistaken for one (Revision 1). Module-level
-    because only module-level functions cross the spawn boundary.
+    (proposal 0020, D3). A malformed file raises PoolParseError,
+    which the parent counts as a skipped file; any other failure is
+    an infrastructure failure and must not be mistaken for one
+    (Revision 1). Module-level because only module-level functions
+    cross the spawn boundary.
     """
     if _worker_scores is None:
         raise RuntimeError("pool worker was not initialised with scores")
