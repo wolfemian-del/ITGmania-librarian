@@ -1103,7 +1103,8 @@ class CourseEffectWarningTests(unittest.TestCase):
         fields = [
             "GROUP=,", "TITLE=,,", "ARTIST=,", "GENRE=,",
             "METER=12-8", "METER=-", "METER=1-2-3",
-            "BPMRANGE=200-100", "DURATION=90-60",
+            "BPMRANGE=200-100", "BPMRANGE=1-2-3", "BPMRANGE=-",
+            "DURATION=90-60", "DURATION=1-2-3", "DURATION=-",
             "SORT=BEST", "SORT=nope,1", "SORT=BEST,1,2",
             "SORT=,1",
         ]
@@ -1145,7 +1146,9 @@ class CourseEffectWarningTests(unittest.TestCase):
             "METER=10", "GROUP=Pack", "TITLE=A\\,B",
             "SORT=Randomize,99", "SORT=gradebest,99",
             "SORT=BEST,99", "SORT=MostPlays,1",
-            "GAINSECONDS==30",
+            "GAINSECONDS==30", "TITLE=A\\=B", "METER=8-8",
+            "SORT=gradeworst,1", "SORT=FewestPlays,1",
+            "SORT=TopGrades,1",
         ]
         for field in fields:
             with self.subTest(field=field):
@@ -1188,6 +1191,17 @@ class CourseEffectWarningTests(unittest.TestCase):
                 self.assertEqual(
                     rows[0]["_course_entry"].classification,
                     "criteria")
+
+    def test_missing_semicolon_trim_touches_last_field_only(self):
+        # The trim applies to the last field only; an earlier
+        # field keeping its newline still validates (the
+        # GROUP=, list is not empty once the newline is part
+        # of its value, as the game reads it).
+        raw = (b"#COURSE:T;\n#SONGSELECT:GROUP=,\n"
+               b":METER=10\n#SONG:Pack/Alpha:Hard:;\n")
+        _document, rows = _open(raw)
+        self.assertEqual(
+            rows[0]["_course_entry"].classification, "criteria")
 
     def test_invalid_criteria_at_end_warns_about_nothing(self):
         # Pending mods before a dropped row at end of queue

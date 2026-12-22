@@ -782,21 +782,29 @@ def validate_queue(entries: list[dict],
         issues.append(QueueIssue(
             "stale", "note",
             f"{stale} queued chart(s) changed or no longer in the library."))
-    for classification, kind, wording in (
+    # Invalid criteria first among these notes: it is the one
+    # the preview must not hide behind "and N more issues".
+    for classification, kind, singular, plural in (
+            ("invalid-criteria", "invalid-criteria",
+             "is a malformed #SONGSELECT entry the game drops",
+             "are malformed #SONGSELECT entries the game drops"),
             ("unresolved", "unresolved",
+             "could not be matched to the library",
              "could not be matched to the library"),
             ("random-pick", "random-pick",
+             "is a random pick, chosen by the game",
              "are random picks, chosen by the game"),
             ("criteria", "criteria",
-             "are #SONGSELECT criteria entries"),
-            ("invalid-criteria", "invalid-criteria",
-             "are malformed #SONGSELECT entries the game drops")):
+             "is a #SONGSELECT criteria entry",
+             "are #SONGSELECT criteria entries")):
         count = sum(1 for row in opened
                     if _row_node(row).classification == classification)
         if count:
+            wording = singular if count == 1 else plural
             issues.append(QueueIssue(
                 kind, "note",
-                f"{count} entr{'y' if count == 1 else 'ies'} {wording}."))
+                f"{count} entr{'y' if count == 1 else 'ies'} "
+                f"{wording}."))
     severity_order = {"blocking": 0, "confirm": 1, "note": 2}
     issues.sort(key=lambda issue: severity_order[issue.severity])
     return tuple(issues)
