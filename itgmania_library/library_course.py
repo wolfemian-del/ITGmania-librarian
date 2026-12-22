@@ -806,7 +806,11 @@ def validate_queue(entries: list[dict],
                 f"{count} entr{'y' if count == 1 else 'ies'} "
                 f"{wording}."))
     severity_order = {"blocking": 0, "confirm": 1, "note": 2}
-    issues.sort(key=lambda issue: severity_order[issue.severity])
+    # Within notes, invalid-criteria leads: duplicate/stale
+    # notes must not push it past the preview's two lines.
+    issues.sort(key=lambda issue: (
+        severity_order[issue.severity],
+        0 if issue.kind == "invalid-criteria" else 1))
     return tuple(issues)
 
 

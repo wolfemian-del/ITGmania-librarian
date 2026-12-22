@@ -1134,6 +1134,29 @@ class CourseEffectWarningTests(unittest.TestCase):
                 self.assertIn("malformed #SONGSELECT", message)
                 self.assertIn("game drops", message)
 
+    def test_invalid_criteria_note_leads_preview_notes(self):
+        # Revision 1 review: duplicate and stale notes are
+        # appended before classification notes, so without
+        # explicit priority they fill the preview's two
+        # lines and hide the malformed-entry note.
+        raw = (b"#COURSE:T;\n#SONGSELECT:GROUP=,;\n"
+               b"#SONG:Pack/Alpha:Hard:;\n"
+               b"#SONG:Pack/Alpha:Hard:;\n")
+        _document, rows = _open(raw)
+        entry = chart("P", "A")
+        issues = data.validate_queue(rows + [entry, entry], [])
+        kinds = [issue.kind for issue in issues]
+        self.assertIn("duplicates", kinds)
+        self.assertIn("stale", kinds)
+        self.assertIn("invalid-criteria", kinds[:2])
+        message = next(
+            issue.message for issue in issues
+            if issue.kind == "invalid-criteria")
+        self.assertEqual(
+            message,
+            "1 entry is a malformed #SONGSELECT entry "
+            "the game drops.")
+
     def test_valid_criteria_spellings_stay_criteria(self):
         # Unknown sub-parameters and invalid DIFFICULTY=
         # values only log in the game; SORT indexes are a
