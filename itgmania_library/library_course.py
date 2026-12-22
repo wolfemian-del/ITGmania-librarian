@@ -707,7 +707,8 @@ class QueueIssue(NamedTuple):
     """
 
     kind: str       # empty | unsafe | mixed-types | ambiguous | duplicates
-    #               | stale | unresolved | random-pick | criteria | effect
+    #               | stale | unresolved | random-pick | criteria
+    #               | invalid-criteria | effect
     severity: str   # blocking | confirm | note
     message: str
 
@@ -787,7 +788,9 @@ def validate_queue(entries: list[dict],
             ("random-pick", "random-pick",
              "are random picks, chosen by the game"),
             ("criteria", "criteria",
-             "are #SONGSELECT criteria entries")):
+             "are #SONGSELECT criteria entries"),
+            ("invalid-criteria", "invalid-criteria",
+             "are malformed #SONGSELECT entries the game drops")):
         count = sum(1 for row in opened
                     if _row_node(row).classification == classification)
         if count:
@@ -1105,7 +1108,8 @@ class CourseEntry:
     inside it. raw is the directive text, suffix its same-line
     trailing text through the newline. classification is the stored
     resolution result (resolved / ambiguous / unresolved /
-    random-pick / criteria), read by validation, append refusals, and
+    random-pick / criteria / invalid-criteria), read by validation,
+    append refusals, and
     the effect comparison rather than re-derived. following_hash
     fingerprints the text that followed the entry at open, so an
     unterminated entry whose following text changed can be repaired;
@@ -1123,6 +1127,10 @@ class CourseEntry:
     criteria: str = ""
     classification: str = "unresolved"
     unterminated: bool = False
+    # An unterminated directive closed by a following '#'
+    # (rather than end of file): the game trims trailing
+    # whitespace from its last value (Proposal 0039).
+    closed_by_hash: bool = False
     following_hash: str | None = None
     generated: bool = False
     # Per-entry settings parse records (Proposal 0038).
@@ -1307,6 +1315,20 @@ def _directive_fields(text: str, directive: _Directive) -> list[tuple]:
         cursor += 1
     fields.append((start, directive.value_end))
     return fields
+
+
+def _closed_by_hash(text: str, directive: _Directive) -> bool:
+    """An unterminated directive closed by a following '#'.
+
+    The scanner's recovery point is that '#' itself; end of
+    file (or a comment swallowing the rest) leaves the
+    recovery point at the text's end. The game trims
+    trailing whitespace from the last value only in the
+    following-'#' case (Proposal 0039 stage 1).
+    """
+    return (not directive.terminated
+            and directive.end < len(text)
+            and text[directive.end] == "#")
 
 
 def _field_value(text: str, span: tuple) -> str:
@@ -1960,8 +1982,11 @@ def parse_course_document(data: bytes) -> tuple[CourseDocument, list]:
                 kind="songselect",
                 criteria=":".join(
                     _field_value(text, span) for span in fields),
-                classification="criteria",
+                classification=criteria_classification(
+                    text[directive.start:directive.end],
+                    closed_by_hash=_closed_by_hash(text, directive)),
                 unterminated=not directive.terminated,
+                closed_by_hash=_closed_by_hash(text, directive),
                 following_hash=_following_hash(text[suffix_end:]),
                 criteria_prefix=criteria_prefix,
             )
@@ -1985,6 +2010,7 @@ def parse_course_document(data: bytes) -> tuple[CourseDocument, list]:
                             if len(fields) > 1 else ""),
                 classification="unresolved",
                 unterminated=not directive.terminated,
+                closed_by_hash=_closed_by_hash(text, directive),
                 following_hash=_following_hash(text[suffix_end:]),
                 parsed_settings=EntrySettings(
                     secret=secret,
@@ -2951,12 +2977,14 @@ def resolve_course_entries(entries: list, library_rows: list) -> list:
     "_course_entry" with its classification stored on it. Matching
     mirrors the engine's spelling rules: path separators normalized
     and compared casefolded, difficulty compared through the alias
-    table. Classification is by the first field: *, a two-component
-    path ending in * (Pack/*, Pack/foo* — Proposal 0038), the
-    shape written Pack\\/foo* (normalized Pack//foo*, whose
-    empty middle component the game's group-random branch
-    still loads; written Pack//foo* is a comment in both
-    readers) (#397), and an exact-case
+    table. A #SONGSELECT node is "criteria" when the game loads
+    it and "invalid-criteria" when ParseCourseSongSelect drops
+    it for a text-decidable reason (Proposal 0039 stage 1).
+    Classification is by the first field: *, any selector
+    ending in * with two or more non-empty '/'-pieces
+    (Pack/*, Pack/foo*, Pack/foo/bar*, the shape written
+    Pack\\/foo*; written Pack//foo* is a comment in both
+    readers, so its selector is just Pack), and an exact-case
     BEST/WORST/GRADEBEST/GRADEWORST prefix with any suffix are
     random picks; a fixed or
     bare song with a meter value or range resolves, is ambiguous, or
@@ -2982,7 +3010,8 @@ def resolve_course_entries(entries: list, library_rows: list) -> list:
             row = {"Pack": "", "Title": node.criteria, "Type": "",
                    "Difficulty": "", "Meter": "", "Time": ""}
             row["_course_entry"] = dataclasses.replace(
-                node, classification="criteria")
+                node, classification=criteria_classification(
+                    node.raw, closed_by_hash=node.closed_by_hash))
             rows.append(row)
             continue
         selector = node.path.strip()
@@ -2991,10 +3020,8 @@ def resolve_course_entries(entries: list, library_rows: list) -> list:
         is_random = (
             selector == "*"
             or _RANDOM_PICK.match(selector) is not None
-            or (len(parts) == 2 and parts[0]
-                and parts[1].endswith("*"))
-            or (len(parts) == 3 and parts[0] and not parts[1]
-                and parts[2].endswith("*")))
+            or (normalized.endswith("*")
+                and len([part for part in parts if part]) >= 2))
         if is_random:
             row = {"Pack": "", "Title": f"Random pick — {selector}",
                    "Type": "", "Difficulty": node.difficulty,
@@ -3075,43 +3102,127 @@ def _row_identity(row: dict) -> tuple:
     return ("row", id(row))
 
 
-def _criteria_gain(raw: str) -> float:
-    """A criteria entry's own GAINSECONDS= value (#397).
+_CRITERIA_LIST_NAMES = ("TITLE", "GROUP", "ARTIST", "GENRE")
+_CRITERIA_RANGE_NAMES = ("METER", "BPMRANGE", "DURATION")
+# StringToSongSort's names plus the old-style aliases, all
+# compared case-insensitively and untrimmed in the game.
+_CRITERIA_SORT_NAMES = (
+    "RANDOMIZE", "MOSTPLAYS", "FEWESTPLAYS", "TOPGRADES",
+    "LOWESTGRADES", "BEST", "WORST", "GRADEBEST", "GRADEWORST")
 
-    Derived from the raw directive at snapshot time, so no
-    stored field can drift from the preserved text. The game
-    splits each field on unescaped '=', drops empty pieces,
-    and requires exactly two parts (any malformed field makes
-    the whole entry invalid there, so it contributes no gain
-    here; the row is still shown and still counts as loaded,
-    which the game would not do — the named bound), compares
-    the name case-insensitively but untrimmed, and reads the
-    value with StringToInt, so 30.9 is 30 and 0.5 is 0. The
-    last well-formed copy wins; absent reads 0.
+
+def _split_minding_escaped(text: str, delimiter: str) -> list:
+    """The game's split_minding_escaped_delims, empties dropped.
+
+    Escaped delimiters are hidden behind a placeholder, the
+    rest split, and the escaped spelling restored — the
+    engine's own algorithm, placeholder collisions included.
+    Empty pieces vanish, as split's bIgnoreEmpty default
+    drops them.
     """
-    gain = 0.0
+    escaped = "||escaped-delim||"
+    regular = "||regular-delim||"
+    hidden = text.replace("\\" + delimiter, escaped)
+    hidden = hidden.replace(delimiter, regular)
+    hidden = hidden.replace(escaped, "\\" + delimiter)
+    return [piece for piece in hidden.split(regular) if piece]
+
+
+def _ascii_upper(text: str) -> str:
+    """Upper-case ASCII letters only, as the game's byte compare."""
+    return "".join(
+        chr(ord(char) - 32) if "a" <= char <= "z" else char
+        for char in text)
+
+
+def _criteria_fields(raw: str,
+                     closed_by_hash: bool = False) -> list | None:
+    """A #SONGSELECT directive's (name, value) fields, or None.
+
+    None exactly when v1.3.0 ParseCourseSongSelect drops
+    the entry for a text-decidable reason (Proposal 0039
+    stage 1): a field not splitting on unescaped '=' into
+    exactly two parts once empty pieces are discarded, an
+    empty TITLE/GROUP/ARTIST/GENRE comma list, a malformed
+    METER/BPMRANGE/DURATION range, or a SORT value that is
+    not exactly two comma pieces naming an accepted sort.
+    Names compare case-insensitively but untrimmed, as the
+    engine's EqualsNoCase. A colon-less directive has no
+    fields and loads, so it returns an empty list; one
+    empty field (the '#SONGSELECT:;' shape) is dropped.
+    When a following '#' closed an unterminated entry,
+    trailing whitespace is trimmed from the last field, as
+    MsdFile::ReadBuf trims it; at end of file it is not.
+    Library-dependent drops stay unmodelled bounds: the
+    SORT index check for the MostPlays/FewestPlays families
+    only, and the play-time skip when fewer songs match
+    than the sort position needs.
+    """
     directives = _scan_directives(raw)
     if not directives:
-        return gain
-    for span in _directive_fields(raw, directives[0]):
+        return None
+    directive = directives[0]
+    if raw[directive.value_start - 1] != ":":
+        return []
+    spans = _directive_fields(raw, directive)
+    fields = []
+    for index, span in enumerate(spans):
         field = _numeric_field_value(raw, span)
-        parts = []
-        start = 0
-        for index, char in enumerate(field):
-            if char == "=" and (index == 0
-                                or field[index - 1] != "\\"):
-                parts.append(field[start:index])
-                start = index + 1
-        parts.append(field[start:])
-        parts = [piece for piece in parts if piece]
+        if closed_by_hash and index == len(spans) - 1:
+            field = field.rstrip(" \r\n\t")
+        parts = _split_minding_escaped(field, "=")
         if len(parts) != 2:
-            return 0.0
+            return None
         name, value = parts
-        if re.fullmatch(r"GAINSECONDS", name,
-                        re.IGNORECASE | re.ASCII):
+        upper = _ascii_upper(name)
+        if upper in _CRITERIA_LIST_NAMES:
+            if not _split_minding_escaped(value, ","):
+                return None
+        elif upper in _CRITERIA_RANGE_NAMES:
+            values = [piece for piece in value.split("-") if piece]
+            if not 1 <= len(values) <= 2:
+                return None
+            if (engine_string_to_float(values[0])
+                    > engine_string_to_float(values[-1])):
+                return None
+        elif upper == "SORT":
+            pieces = [piece for piece in value.split(",") if piece]
+            if len(pieces) != 2:
+                return None
+            if _ascii_upper(pieces[0]) not in _CRITERIA_SORT_NAMES:
+                return None
+        fields.append((name, value))
+    return fields
+
+
+def criteria_classification(raw: str,
+                            closed_by_hash: bool = False) -> str:
+    """"criteria" if the game loads this #SONGSELECT, else
+    "invalid-criteria" (Proposal 0039 stage 1, #406)."""
+    if _criteria_fields(raw, closed_by_hash) is None:
+        return "invalid-criteria"
+    return "criteria"
+
+
+def _criteria_gain(raw: str,
+                   closed_by_hash: bool = False) -> float:
+    """A criteria entry's own GAINSECONDS= value (#397).
+
+    Derived from the raw directive at snapshot time through
+    the shared validation helper, so a dropped entry never
+    contributes gain and classification cannot drift from
+    it (Proposal 0039 stage 1). The value reads with
+    StringToInt, so 30.9 is 30 and 0.5 is 0; the last
+    well-formed copy wins; absent reads 0.
+    """
+    fields = _criteria_fields(raw, closed_by_hash)
+    if fields is None:
+        return 0.0
+    gain = 0.0
+    for name, value in fields:
+        if _ascii_upper(name) == "GAINSECONDS":
             gain = float(engine_string_to_int(value))
     return gain
-
 
 def effect_snapshot(document: CourseDocument, rows: list,
                     details: CourseDetails | None = None) -> tuple:
@@ -3160,14 +3271,23 @@ def effect_snapshot(document: CourseDocument, rows: list,
         row_index += 1
         node = _row_node(row)
         classification = node.classification if node else "resolved"
+        if classification == "invalid-criteria":
+            # The game drops the entry: not effect-bearing at
+            # all, so pending mods pass through to the next
+            # loaded entry and are never attributed here
+            # (Proposal 0039 stage 1).
+            continue
         if classification == "criteria":
             entry_gain = _criteria_gain(
                 piece.entry_raw
-                or (node.raw if node is not None else ""))
+                or (node.raw if node is not None else ""),
+                closed_by_hash=bool(
+                    node is not None and node.closed_by_hash))
         else:
             entry_gain = gain
         per_entry[_row_identity(row)] = (entry_gain, tuple(pending_mods))
-        if classification != "unresolved":
+        if classification in ("resolved", "ambiguous",
+                              "random-pick", "criteria"):
             if first_gain is None:
                 first_gain = entry_gain
             pending_mods = []

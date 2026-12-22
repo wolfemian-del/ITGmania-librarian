@@ -1004,12 +1004,14 @@ class CourseEffectWarningTests(unittest.TestCase):
             ("GAINSECONDS=30=", 30.0, "Survival"),
             ("=GAINSECONDS=30", 30.0, "Survival"),
             # Any malformed field makes the whole entry
-            # invalid in the game, so no gain counts, in
-            # either field order.
-            ("GAINSECONDS=30=foo", 0.0, "Nonstop"),
-            ("METER=10=bad:GAINSECONDS=30", 0.0, "Nonstop"),
-            ("GAINSECONDS=30:METER=10=bad", 0.0, "Nonstop"),
-            ("GAINSECONDS=30:METER", 0.0, "Nonstop"),
+            # invalid in the game (Proposal 0039 stage 1):
+            # the row is absent from per_entry, in either
+            # field order, and the song after it is first
+            # loaded with no gain in force.
+            ("GAINSECONDS=30=foo", None, "Nonstop"),
+            ("METER=10=bad:GAINSECONDS=30", None, "Nonstop"),
+            ("GAINSECONDS=30:METER=10=bad", None, "Nonstop"),
+            ("GAINSECONDS=30:METER", None, "Nonstop"),
         ]
         for field, gain, course_type in cases:
             with self.subTest(field=field):
@@ -1018,8 +1020,11 @@ class CourseEffectWarningTests(unittest.TestCase):
                 document, rows = _open(raw)
                 snapshot, snapshot_type = data.effect_snapshot(
                     document, rows)
-                self.assertEqual(
-                    snapshot[("entry", 0)][0], gain)
+                if gain is None:
+                    self.assertNotIn(("entry", 0), snapshot)
+                else:
+                    self.assertEqual(
+                        snapshot[("entry", 0)][0], gain)
                 self.assertEqual(snapshot_type, course_type)
         # Zero/absent criteria gain first: a later positive
         # fixed gain does not make the course Survival.
@@ -1066,7 +1071,8 @@ class CourseEffectWarningTests(unittest.TestCase):
         # Issue #397: BESTfoo and written Pack\/foo* consume
         # pending mods and count as the first loaded entry,
         # instead of passing both to the next song.
-        for selector in (b"BESTfoo", b"Pack\\/foo*"):
+        for selector in (b"BESTfoo", b"Pack\\/foo*",
+                         b"Pack/foo/bar*"):
             with self.subTest(selector=selector):
                 raw = (b"#COURSE:T;\n#GAINSECONDS:30;\n"
                        b"#MODS:TIME=10:LEN=5:MODS=reverse;\n"
@@ -1086,6 +1092,114 @@ class CourseEffectWarningTests(unittest.TestCase):
                          data.validate_queue(rows, _library())]
                 self.assertIn("random-pick", kinds)
                 self.assertNotIn("unresolved", kinds)
+
+    def test_invalid_criteria_drop_families(self):
+        # Proposal 0039 stage 1 (#406): every text-decidable
+        # ParseCourseSongSelect drop rule classifies
+        # invalid-criteria — not loaded for type (the sticky
+        # gain reaches the song, so Survival), pending mods
+        # pass through to that song, the row is absent from
+        # per_entry, and validation names the real reason.
+        fields = [
+            "GROUP=,", "TITLE=,,", "ARTIST=,", "GENRE=,",
+            "METER=12-8", "METER=-", "METER=1-2-3",
+            "BPMRANGE=200-100", "DURATION=90-60",
+            "SORT=BEST", "SORT=nope,1", "SORT=BEST,1,2",
+            "SORT=,1",
+        ]
+        for field in fields:
+            with self.subTest(field=field):
+                raw = (b"#COURSE:T;\n#GAINSECONDS:30;\n"
+                       b"#MODS:TIME=10:LEN=5:MODS=reverse;\n"
+                       + f"#SONGSELECT:{field};\n".encode()
+                       + b"#SONG:Pack/Alpha:Hard:;\n")
+                document, rows = _open(raw)
+                self.assertEqual(
+                    rows[0]["_course_entry"].classification,
+                    "invalid-criteria")
+                snapshot, course_type = data.effect_snapshot(
+                    document, rows)
+                self.assertEqual(course_type, "Survival")
+                self.assertNotIn(("entry", 0), snapshot)
+                self.assertNotEqual(
+                    snapshot[("entry", 1)][1], ())
+                issues = data.validate_queue(rows, _library())
+                kinds = [issue.kind for issue in issues]
+                self.assertIn("invalid-criteria", kinds)
+                self.assertNotIn("criteria", kinds)
+                message = next(
+                    issue.message for issue in issues
+                    if issue.kind == "invalid-criteria")
+                self.assertIn("malformed #SONGSELECT", message)
+                self.assertIn("game drops", message)
+
+    def test_valid_criteria_spellings_stay_criteria(self):
+        # Unknown sub-parameters and invalid DIFFICULTY=
+        # values only log in the game; SORT indexes are a
+        # library-dependent bound (range-checked only for
+        # MostPlays/FewestPlays, so BEST,99 still reads
+        # criteria here, and Randomize/gradebest indexes are
+        # never a drop reason).
+        fields = [
+            "FOO=bar", "DIFFICULTY=Nope", "METER=8-12",
+            "METER=10", "GROUP=Pack", "TITLE=A\\,B",
+            "SORT=Randomize,99", "SORT=gradebest,99",
+            "SORT=BEST,99", "SORT=MostPlays,1",
+            "GAINSECONDS==30",
+        ]
+        for field in fields:
+            with self.subTest(field=field):
+                raw = (f"#COURSE:T;\n#SONGSELECT:{field};\n"
+                       "#SONG:Pack/Alpha:Hard:;\n").encode()
+                _document, rows = _open(raw)
+                self.assertEqual(
+                    rows[0]["_course_entry"].classification,
+                    "criteria")
+
+    def test_colon_less_songselect_loads_empty_field_drops(self):
+        raw = (b"#COURSE:T;\n#SONGSELECT;\n"
+               b"#SONG:Pack/Alpha:Hard:;\n")
+        _document, rows = _open(raw)
+        self.assertEqual(
+            rows[0]["_course_entry"].classification, "criteria")
+        raw = (b"#COURSE:T;\n#SONGSELECT:;\n"
+               b"#SONG:Pack/Alpha:Hard:;\n")
+        _document, rows = _open(raw)
+        self.assertEqual(
+            rows[0]["_course_entry"].classification,
+            "invalid-criteria")
+
+    def test_missing_semicolon_trim_only_when_hash_closes(self):
+        # A following '#' trims trailing whitespace from the
+        # last field before validation; end of file does
+        # not, so the same text loads there (named bound:
+        # the original keeps that reading until reopened).
+        for field in ("GROUP=,", "GROUP=", "METER=-",
+                      "SORT=BEST,"):
+            with self.subTest(field=field):
+                raw = (f"#COURSE:T;\n#SONGSELECT:{field}\n"
+                       "#SONG:Pack/Alpha:Hard:;\n").encode()
+                _document, rows = _open(raw)
+                self.assertEqual(
+                    rows[0]["_course_entry"].classification,
+                    "invalid-criteria")
+                raw = f"#COURSE:T;\n#SONGSELECT:{field}\n".encode()
+                _document, rows = _open(raw)
+                self.assertEqual(
+                    rows[0]["_course_entry"].classification,
+                    "criteria")
+
+    def test_invalid_criteria_at_end_warns_about_nothing(self):
+        # Pending mods before a dropped row at end of queue
+        # are attributed to no song: removing the row is
+        # not an effect change.
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+               b"#MODS:TIME=10:LEN=5:MODS=reverse;\n"
+               b"#SONGSELECT:GROUP=,;\n")
+        document, rows = _open(raw)
+        baseline = data.effect_snapshot(document, rows)
+        self.assertIsNone(data.effect_warning(
+            document, rows[:1], baseline))
 
     def test_mods_differing_past_time_are_told_apart(self):
         # Directives sharing TIME but differing in LEN/MODS must
@@ -2052,7 +2166,13 @@ class EntrySettingsTests(unittest.TestCase):
                 ("Pack/foo*", "random-pick"),
                 ("Pack/*", "random-pick"),
                 ("foo*", "unresolved"), ("/foo*", "unresolved"),
-                ("a/b/c*", "unresolved"),
+                ("/*", "unresolved"), ("**", "unresolved"),
+                # Two or more non-empty pieces load in the
+                # game, group limit or not (#408).
+                ("a/b/c*", "random-pick"),
+                ("Pack/foo/*", "random-pick"),
+                ("/Pack/foo*", "random-pick"),
+                ("Pack\\/\\/foo*", "random-pick"),
                 # Exact-case BEST kin: prefix only, any suffix
                 # or none, as the game compares it (#397).
                 ("BEST", "random-pick"),
@@ -2069,7 +2189,7 @@ class EntrySettingsTests(unittest.TestCase):
                 # its selector is just Pack (#397).
                 ("Pack\\/foo*", "random-pick"),
                 ("Pack//foo*", "unresolved"),
-                ("Pack/foo/bar*", "unresolved")]:
+                ("Pack/foo/bar*", "random-pick")]:
             with self.subTest(path=path):
                 _doc, rows = _open(
                     f"#COURSE:T;\n#SONG:{path}:Hard:;\n".encode())
