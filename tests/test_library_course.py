@@ -1156,6 +1156,32 @@ class CourseEffectWarningTests(unittest.TestCase):
             message,
             "1 entry is a malformed #SONGSELECT entry "
             "the game drops.")
+        # The plural form is pinned too: always-singular
+        # wording must not pass (Claude, Revision 2).
+        raw = (b"#COURSE:T;\n#SONGSELECT:GROUP=,;\n"
+               b"#SONGSELECT:METER=12-8;\n"
+               b"#SONG:Pack/Alpha:Hard:;\n")
+        _document, rows = _open(raw)
+        issues = data.validate_queue(rows, _library())
+        message = next(
+            issue.message for issue in issues
+            if issue.kind == "invalid-criteria")
+        self.assertEqual(
+            message,
+            "2 entries are malformed #SONGSELECT entries "
+            "the game drops.")
+        # Priority is within notes only: a confirm-level
+        # line still sorts above the malformed note.
+        raw = (b"#COURSE:T;\n#SONGSELECT:GROUP=,;\n"
+               b"#SONG:Pack/Alpha:Hard:;\n")
+        _document, rows = _open(raw)
+        double = chart("P", "B", chart_type="dance-double")
+        issues = data.validate_queue(rows + [double], [])
+        self.assertEqual(issues[0].kind, "mixed-types")
+        self.assertEqual(issues[0].severity, "confirm")
+        self.assertIn(
+            "invalid-criteria",
+            [issue.kind for issue in issues[1:]])
 
     def test_valid_criteria_spellings_stay_criteria(self):
         # Unknown sub-parameters and invalid DIFFICULTY=
