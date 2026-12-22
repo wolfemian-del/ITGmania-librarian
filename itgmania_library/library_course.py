@@ -2930,7 +2930,10 @@ def serialize_course_document(document: CourseDocument, rows: list,
 
 
 _RANDOM_PICK = re.compile(
-    r"^(BEST|WORST|GRADEBEST|GRADEWORST)\d+$")  # case-sensitive, as the game
+    # Case-sensitive prefix, any suffix (or none): the game
+    # compares only the prefix and reads the suffix with
+    # StringToInt, so BEST and BESTfoo load like BEST1 (#397).
+    r"^(?:BEST|WORST|GRADEBEST|GRADEWORST)")
 _METER_RANGE = re.compile(r"^(\d+)\.\.(\d+)$")
 _METER_SINGLE = re.compile(r"^\d+$")
 
@@ -2949,8 +2952,13 @@ def resolve_course_entries(entries: list, library_rows: list) -> list:
     mirrors the engine's spelling rules: path separators normalized
     and compared casefolded, difficulty compared through the alias
     table. Classification is by the first field: *, a two-component
-    path ending in * (Pack/*, Pack/foo* — Proposal 0038), and
-    BEST/WORST/GRADEBEST/GRADEWORST<n> are random picks; a fixed or
+    path ending in * (Pack/*, Pack/foo* — Proposal 0038), the
+    shape written Pack\\/foo* (normalized Pack//foo*, whose
+    empty middle component the game's group-random branch
+    still loads; written Pack//foo* is a comment in both
+    readers) (#397), and an exact-case
+    BEST/WORST/GRADEBEST/GRADEWORST prefix with any suffix are
+    random picks; a fixed or
     bare song with a meter value or range resolves, is ambiguous, or
     is unresolved like any other fixed song. Library rows are copied,
     never mutated.
@@ -2984,7 +2992,9 @@ def resolve_course_entries(entries: list, library_rows: list) -> list:
             selector == "*"
             or _RANDOM_PICK.match(selector) is not None
             or (len(parts) == 2 and parts[0]
-                and parts[1].endswith("*")))
+                and parts[1].endswith("*"))
+            or (len(parts) == 3 and parts[0] and not parts[1]
+                and parts[2].endswith("*")))
         if is_random:
             row = {"Pack": "", "Title": f"Random pick — {selector}",
                    "Type": "", "Difficulty": node.difficulty,
@@ -3065,13 +3075,53 @@ def _row_identity(row: dict) -> tuple:
     return ("row", id(row))
 
 
+def _criteria_gain(raw: str) -> float:
+    """A criteria entry's own GAINSECONDS= value (#397).
+
+    Derived from the raw directive at snapshot time, so no
+    stored field can drift from the preserved text. The game
+    splits each field on unescaped '=', drops empty pieces,
+    and requires exactly two parts (any malformed field makes
+    the whole entry invalid there, so it contributes no gain
+    here; the row is still shown and still counts as loaded,
+    which the game would not do — the named bound), compares
+    the name case-insensitively but untrimmed, and reads the
+    value with StringToInt, so 30.9 is 30 and 0.5 is 0. The
+    last well-formed copy wins; absent reads 0.
+    """
+    gain = 0.0
+    directives = _scan_directives(raw)
+    if not directives:
+        return gain
+    for span in _directive_fields(raw, directives[0]):
+        field = _numeric_field_value(raw, span)
+        parts = []
+        start = 0
+        for index, char in enumerate(field):
+            if char == "=" and (index == 0
+                                or field[index - 1] != "\\"):
+                parts.append(field[start:index])
+                start = index + 1
+        parts.append(field[start:])
+        parts = [piece for piece in parts if piece]
+        if len(parts) != 2:
+            return 0.0
+        name, value = parts
+        if re.fullmatch(r"GAINSECONDS", name,
+                        re.IGNORECASE | re.ASCII):
+            gain = float(engine_string_to_int(value))
+    return gain
+
+
 def effect_snapshot(document: CourseDocument, rows: list,
                     details: CourseDetails | None = None) -> tuple:
     """Snapshot effective state keyed by entry identity (Proposal 0036).
 
     Returns (per_entry, course_type): per_entry maps each row's
     stable identity to (gain, pending mods), course_type is one of
-    Endless / Oni / Survival / Nonstop.
+    Endless / Oni / Survival / Nonstop. A criteria entry's gain
+    is its own GAINSECONDS=, not the sticky prefix value, which
+    still applies to later songs (#397).
     """
     gain = 0.0
     pending_mods: list[tuple] = []
@@ -3110,7 +3160,12 @@ def effect_snapshot(document: CourseDocument, rows: list,
         row_index += 1
         node = _row_node(row)
         classification = node.classification if node else "resolved"
-        entry_gain = 0.0 if classification == "criteria" else gain
+        if classification == "criteria":
+            entry_gain = _criteria_gain(
+                piece.entry_raw
+                or (node.raw if node is not None else ""))
+        else:
+            entry_gain = gain
         per_entry[_row_identity(row)] = (entry_gain, tuple(pending_mods))
         if classification != "unresolved":
             if first_gain is None:

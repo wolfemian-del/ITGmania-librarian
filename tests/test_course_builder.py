@@ -2267,6 +2267,157 @@ class CourseBuilderOpenEditTests(unittest.TestCase):
                 builder._document, builder.entries,
                 builder._effect_baseline))
 
+    def test_reload_keeps_earned_effect_warning(self):
+        # Issue #395: reordering earns the warning; a library
+        # reload afterwards must not forgive it in the preview
+        # or at save.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mine.crs"
+            original = (b"#COURSE:Mine;\n"
+                        b"#SONG:Pack/Alpha:Hard:;\n"
+                        b"#GAINSECONDS:60;\n"
+                        b"#SONG:Pack/Beta:Medium:;\n")
+            path.write_bytes(original)
+            builder = self._builder()
+            self._open(builder, path)
+            builder.entries = list(reversed(builder.entries))
+            warning = library_course.effect_warning(
+                builder._document, builder.entries,
+                builder._effect_baseline)
+            self.assertIsNotNone(warning)
+            self.assertIn("Nonstop to Survival", warning.message)
+            mock_mb = Mock()
+            with patch.object(course_builder, "messagebox", mock_mb):
+                builder.on_library_reloaded()
+            mock_mb.askyesno.assert_not_called()
+            warning = library_course.effect_warning(
+                builder._document, builder.entries,
+                builder._effect_baseline)
+            self.assertIsNotNone(warning)
+            self.assertIn("Nonstop to Survival", warning.message)
+            labels = [Mock() for _ in range(3)]
+            builder._preview_labels = labels
+            builder._refresh_preview()
+            shown = [label.configure.call_args[1]["text"]
+                     for label in labels]
+            self.assertTrue(
+                any("Nonstop to Survival" in text
+                    for text in shown), shown)
+            # Save still asks, and declining writes nothing.
+            mock_mb.askyesno.return_value = False
+            with patch.object(course_builder, "messagebox", mock_mb):
+                builder.save_course()
+            self.assertIn(
+                "Nonstop to Survival",
+                mock_mb.askyesno.call_args[0][1])
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_reload_keeps_earned_mods_warning(self):
+        # Issue #395, interacting with re-resolution: the
+        # reorder earns a timed-mods warning for Beta, and the
+        # missing song appearing on reload (which forgives
+        # only its own delta) must not forgive Beta's.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mine.crs"
+            path.write_bytes(
+                b"#COURSE:Mine;\n"
+                b"#MODS:TIME=10:LEN=5:MODS=reverse;\n"
+                b"#SONG:Pack/Missing:Hard:;\n"
+                b"#SONG:Pack/Beta:Medium:;\n")
+            builder = self._builder()
+            self._open(builder, path)
+            builder.entries = list(reversed(builder.entries))
+            warning = library_course.effect_warning(
+                builder._document, builder.entries,
+                builder._effect_baseline)
+            self.assertIsNotNone(warning)
+            self.assertIn("Timed mods changed", warning.message)
+            builder._library_rows = lambda: _open_library() + [
+                {"Pack": "Pack", "Title": "Missing",
+                 "Type": "dance-single", "Difficulty": "Hard",
+                 "Meter": "9", "Time": 100,
+                 "Course path": "Pack/Missing", "Chart": ""}]
+            mock_mb = Mock()
+            with patch.object(course_builder, "messagebox", mock_mb):
+                builder.on_library_reloaded()
+            warning = library_course.effect_warning(
+                builder._document, builder.entries,
+                builder._effect_baseline)
+            self.assertIsNotNone(warning)
+            self.assertIn("Timed mods changed", warning.message)
+
+    def test_reload_song_disappearing_warns_about_nothing(self):
+        # The reverse re-resolution: Alpha stops resolving, so
+        # the pending mods land on Beta instead. That is the
+        # library changing, not an edit (#395).
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mine.crs"
+            path.write_bytes(
+                b"#COURSE:Mine;\n"
+                b"#MODS:TIME=10:LEN=5:MODS=reverse;\n"
+                b"#SONG:Pack/Alpha:Hard:;\n"
+                b"#SONG:Pack/Beta:Medium:;\n")
+            builder = self._builder()
+            self._open(builder, path)
+            builder._library_rows = lambda: []
+            mock_mb = Mock()
+            with patch.object(course_builder, "messagebox", mock_mb):
+                builder.on_library_reloaded()
+            mock_mb.askyesno.assert_not_called()
+            self.assertEqual(
+                builder.entries[0]["_course_entry"].classification,
+                "unresolved")
+            self.assertFalse(builder._is_dirty())
+            self.assertIsNone(library_course.effect_warning(
+                builder._document, builder.entries,
+                builder._effect_baseline))
+
+    def test_reload_criteria_reorder_warning_survives(self):
+        # Issues #395 + #397 together: moving the criteria
+        # entry with its own gain away from the top loses
+        # Survival, and the reload keeps that warning.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mine.crs"
+            path.write_bytes(
+                b"#COURSE:Mine;\n"
+                b"#SONGSELECT:GAINSECONDS=30;\n"
+                b"#SONG:Pack/Alpha:Hard:;\n")
+            builder = self._builder()
+            self._open(builder, path)
+            self.assertEqual(builder._effect_baseline[1],
+                             "Survival")
+            builder.entries = list(reversed(builder.entries))
+            mock_mb = Mock()
+            with patch.object(course_builder, "messagebox", mock_mb):
+                builder.on_library_reloaded()
+            warning = library_course.effect_warning(
+                builder._document, builder.entries,
+                builder._effect_baseline)
+            self.assertIsNotNone(warning)
+            self.assertIn("no longer Survival", warning.message)
+
+    def test_reload_node_less_removal_still_an_edit(self):
+        # The delta re-baseline runs before the node-less
+        # prompt, so agreeing to remove saved-new rows still
+        # compares as an edit against the saved file (#395).
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "new.crs"
+            builder = self._builder([dict(_open_library()[0])])
+            builder.title_var.set("Fresh")
+            mock_fd = Mock(
+                asksaveasfilename=Mock(return_value=str(path)))
+            mock_mb = Mock()
+            mock_mb.askyesno.return_value = True
+            with patch.object(course_builder, "filedialog", mock_fd), \
+                    patch.object(course_builder, "messagebox", mock_mb):
+                builder.save_new()
+            self.assertFalse(builder._entries_changed())
+            with patch.object(course_builder, "messagebox", mock_mb):
+                builder.on_library_reloaded()
+            self.assertEqual(builder.entries, [])
+            self.assertTrue(builder._entries_changed())
+            self.assertTrue(builder._is_dirty())
+
     def test_save_as_starts_in_open_files_folder(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "mine.crs"

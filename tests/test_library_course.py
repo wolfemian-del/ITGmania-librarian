@@ -980,6 +980,113 @@ class CourseEffectWarningTests(unittest.TestCase):
         self.assertIsNotNone(warning)
         self.assertIn("no longer Survival", warning.message)
 
+    def test_criteria_own_gain_counts_for_type(self):
+        # Issue #397: a criteria entry's own GAINSECONDS= is
+        # its gain (StringToInt), the sticky prefix value is
+        # not, and the sticky value still reaches later songs.
+        cases = [
+            # (criteria field, expected gain, expected type)
+            ("GAINSECONDS=30", 30.0, "Survival"),
+            ("gainseconds=30", 30.0, "Survival"),
+            ("GAINSECONDS=30.9", 30.0, "Survival"),
+            ("GAINSECONDS=0.5", 0.0, "Nonstop"),
+            ("GAINSECONDS=9999999999", 0.0, "Nonstop"),
+            ("GAINSECONDS=-5", -5.0, "Nonstop"),
+            ("METER=10", 0.0, "Nonstop"),
+            # Last well-formed copy wins.
+            ("GAINSECONDS=30:GAINSECONDS=0", 0.0, "Nonstop"),
+            ("GAINSECONDS=0:GAINSECONDS=30", 30.0, "Survival"),
+            # Name compared untrimmed. Empty pieces vanish
+            # before the game's two-part count, so doubled or
+            # edge '=' spellings still read the gain.
+            (" GAINSECONDS=30", 0.0, "Nonstop"),
+            ("GAINSECONDS==30", 30.0, "Survival"),
+            ("GAINSECONDS=30=", 30.0, "Survival"),
+            ("=GAINSECONDS=30", 30.0, "Survival"),
+            # Any malformed field makes the whole entry
+            # invalid in the game, so no gain counts, in
+            # either field order.
+            ("GAINSECONDS=30=foo", 0.0, "Nonstop"),
+            ("METER=10=bad:GAINSECONDS=30", 0.0, "Nonstop"),
+            ("GAINSECONDS=30:METER=10=bad", 0.0, "Nonstop"),
+            ("GAINSECONDS=30:METER", 0.0, "Nonstop"),
+        ]
+        for field, gain, course_type in cases:
+            with self.subTest(field=field):
+                raw = (f"#COURSE:T;\n#SONGSELECT:{field};\n"
+                       "#SONG:Pack/Alpha:Hard:;\n").encode()
+                document, rows = _open(raw)
+                snapshot, snapshot_type = data.effect_snapshot(
+                    document, rows)
+                self.assertEqual(
+                    snapshot[("entry", 0)][0], gain)
+                self.assertEqual(snapshot_type, course_type)
+        # Zero/absent criteria gain first: a later positive
+        # fixed gain does not make the course Survival.
+        raw = (b"#COURSE:T;\n#SONGSELECT:METER=10;\n"
+               b"#GAINSECONDS:60;\n#SONG:Pack/Alpha:Hard:;\n")
+        document, rows = _open(raw)
+        self.assertEqual(
+            data.effect_snapshot(document, rows)[1], "Nonstop")
+        # Prefix sticky gain skips the criteria entry itself
+        # and still applies to the song after it.
+        raw = (b"#COURSE:T;\n#GAINSECONDS:60;\n"
+               b"#SONGSELECT:GAINSECONDS=30;\n"
+               b"#SONG:Pack/Alpha:Hard:;\n")
+        document, rows = _open(raw)
+        snapshot, course_type = data.effect_snapshot(
+            document, rows)
+        self.assertEqual(snapshot[("entry", 0)][0], 30.0)
+        self.assertEqual(snapshot[("entry", 1)][0], 60.0)
+        self.assertEqual(course_type, "Survival")
+        # Moving a criteria entry with gain to the top earns
+        # the type warning, and moving it away loses Survival.
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+               b"#SONGSELECT:GAINSECONDS=30;\n")
+        document, rows = _open(raw)
+        baseline = data.effect_snapshot(document, rows)
+        self.assertEqual(baseline[1], "Nonstop")
+        warning = data.effect_warning(
+            document, list(reversed(rows)), baseline)
+        self.assertIsNotNone(warning)
+        self.assertIn(
+            "Course type changed from Nonstop to Survival",
+            warning.message)
+        raw = (b"#COURSE:T;\n#SONGSELECT:GAINSECONDS=30;\n"
+               b"#SONG:Pack/Alpha:Hard:;\n")
+        document, rows = _open(raw)
+        baseline = data.effect_snapshot(document, rows)
+        self.assertEqual(baseline[1], "Survival")
+        warning = data.effect_warning(
+            document, list(reversed(rows)), baseline)
+        self.assertIsNotNone(warning)
+        self.assertIn("no longer Survival", warning.message)
+
+    def test_residual_selectors_count_as_loaded(self):
+        # Issue #397: BESTfoo and written Pack\/foo* consume
+        # pending mods and count as the first loaded entry,
+        # instead of passing both to the next song.
+        for selector in (b"BESTfoo", b"Pack\\/foo*"):
+            with self.subTest(selector=selector):
+                raw = (b"#COURSE:T;\n#GAINSECONDS:30;\n"
+                       b"#MODS:TIME=10:LEN=5:MODS=reverse;\n"
+                       b"#SONG:" + selector + b":Hard:;\n"
+                       b"#SONG:Pack/Beta:Medium:;\n")
+                document, rows = _open(raw)
+                self.assertEqual(
+                    rows[0]["_course_entry"].classification,
+                    "random-pick")
+                snapshot, course_type = data.effect_snapshot(
+                    document, rows)
+                self.assertEqual(course_type, "Survival")
+                self.assertNotEqual(
+                    snapshot[("entry", 0)][1], ())
+                self.assertEqual(snapshot[("entry", 1)][1], ())
+                kinds = [issue.kind for issue in
+                         data.validate_queue(rows, _library())]
+                self.assertIn("random-pick", kinds)
+                self.assertNotIn("unresolved", kinds)
+
     def test_mods_differing_past_time_are_told_apart(self):
         # Directives sharing TIME but differing in LEN/MODS must
         # not compare identical (ChatGPT-6, PR #392): swapping the
@@ -1945,9 +2052,24 @@ class EntrySettingsTests(unittest.TestCase):
                 ("Pack/foo*", "random-pick"),
                 ("Pack/*", "random-pick"),
                 ("foo*", "unresolved"), ("/foo*", "unresolved"),
-                ("a/b/c*", "unresolved"), ("BEST", "unresolved"),
-                ("BESTfoo", "unresolved"),
-                ("Pack//foo*", "unresolved")]:
+                ("a/b/c*", "unresolved"),
+                # Exact-case BEST kin: prefix only, any suffix
+                # or none, as the game compares it (#397).
+                ("BEST", "random-pick"),
+                ("BESTfoo", "random-pick"),
+                ("WORST", "random-pick"),
+                ("GRADEBESTfoo", "random-pick"),
+                ("GRADEWORST", "random-pick"),
+                ("best", "unresolved"),
+                ("bestfoo", "unresolved"),
+                # Written Pack\/foo* normalizes to Pack//foo*,
+                # whose empty middle component the game's
+                # group-random branch still loads; written
+                # Pack//foo* is a comment in both readers, so
+                # its selector is just Pack (#397).
+                ("Pack\\/foo*", "random-pick"),
+                ("Pack//foo*", "unresolved"),
+                ("Pack/foo/bar*", "unresolved")]:
             with self.subTest(path=path):
                 _doc, rows = _open(
                     f"#COURSE:T;\n#SONG:{path}:Hard:;\n".encode())
