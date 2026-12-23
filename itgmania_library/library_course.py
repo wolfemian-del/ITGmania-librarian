@@ -2982,7 +2982,32 @@ def _difficulty_slot(name) -> str:
     return _DIFFICULTY_ALIASES.get(key, key)
 
 
-def resolve_course_entries(entries: list, library_rows: list) -> list:
+def course_library_index(library_rows: list) -> tuple:
+    """The library lookup maps resolve_course_entries matches on.
+
+    Built once and passed back in when several queues re-resolve
+    against the same library (a reload re-resolves the current
+    queue, the saved baseline queue, and every recorded Apply's
+    before/after queues — Proposal 0039 stage 2), so the
+    full-library scan happens once per reload, not once per queue.
+    """
+    by_path: dict[str, list] = {}
+    by_bare: dict[str, list] = {}
+    for row in library_rows:
+        course_path = row.get("Course path")
+        if isinstance(course_path, str) and course_path:
+            by_path.setdefault(
+                course_path.replace("\\", "/").casefold(), []).append(row)
+            folder = course_path.replace("\\", "/").rsplit("/", 1)[-1]
+            by_bare.setdefault(folder.casefold(), []).append(row)
+        title = row.get("Title")
+        if isinstance(title, str) and title:
+            by_bare.setdefault(title.casefold(), []).append(row)
+    return by_path, by_bare
+
+
+def resolve_course_entries(entries: list, library_rows: list = (),
+                           index: tuple | None = None) -> list:
     """Resolve opened entry nodes to display rows (Proposal 0036).
 
     Returns one row dict per node, the node attached under
@@ -3003,18 +3028,9 @@ def resolve_course_entries(entries: list, library_rows: list) -> list:
     is unresolved like any other fixed song. Library rows are copied,
     never mutated.
     """
-    by_path: dict[str, list] = {}
-    by_bare: dict[str, list] = {}
-    for row in library_rows:
-        course_path = row.get("Course path")
-        if isinstance(course_path, str) and course_path:
-            by_path.setdefault(
-                course_path.replace("\\", "/").casefold(), []).append(row)
-            folder = course_path.replace("\\", "/").rsplit("/", 1)[-1]
-            by_bare.setdefault(folder.casefold(), []).append(row)
-        title = row.get("Title")
-        if isinstance(title, str) and title:
-            by_bare.setdefault(title.casefold(), []).append(row)
+    if index is None:
+        index = course_library_index(library_rows)
+    by_path, by_bare = index
 
     rows = []
     for node in entries:
@@ -3477,6 +3493,7 @@ __all__ = [
     "adjust_entry_effect_baseline",
     "canonical_mods_line",
     "course_append_bytes",
+    "course_library_index",
     "course_song_line",
     "course_song_lines",
     "course_trailing_risk",

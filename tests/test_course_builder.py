@@ -60,6 +60,9 @@ def make_builder(entries=(), library_rows=()):
     builder._baseline_hash = None
     builder._baseline_identities = ()
     builder._effect_baseline = None
+    builder._effect_baseline_rows = None
+    builder._effect_baseline_details = None
+    builder._effect_baseline_applies = []
     builder._next_identity = 0
     builder._details = library_course.CourseDetails()
     builder._details_dialog = None
@@ -2351,11 +2354,13 @@ class CourseBuilderOpenEditTests(unittest.TestCase):
                 mock_mb.askyesno.call_args[0][1])
             self.assertEqual(path.read_bytes(), original)
 
-    def test_reload_keeps_earned_mods_warning(self):
-        # Issue #395, interacting with re-resolution: the
-        # reorder earns a timed-mods warning for Beta, and the
-        # missing song appearing on reload (which forgives
-        # only its own delta) must not forgive Beta's.
+    def test_reload_mods_warning_neutralized_by_song_appearing(self):
+        # Proposal 0039 stage 2 changes this expectation (was
+        # test_reload_keeps_earned_mods_warning under #395): the
+        # reorder earns a timed-mods warning while Missing is
+        # unresolved, but once Missing appears the reorder no
+        # longer changes which song receives the mods, so the
+        # warning is genuinely neutral and stops.
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "mine.crs"
             path.write_bytes(
@@ -2379,11 +2384,9 @@ class CourseBuilderOpenEditTests(unittest.TestCase):
             mock_mb = Mock()
             with patch.object(course_builder, "messagebox", mock_mb):
                 builder.on_library_reloaded()
-            warning = library_course.effect_warning(
+            self.assertIsNone(library_course.effect_warning(
                 builder._document, builder.entries,
-                builder._effect_baseline)
-            self.assertIsNotNone(warning)
-            self.assertIn("Timed mods changed", warning.message)
+                builder._effect_baseline))
 
     def test_reload_song_disappearing_warns_about_nothing(self):
         # The reverse re-resolution: Alpha stops resolving, so
@@ -2494,6 +2497,362 @@ class CourseBuilderOpenEditTests(unittest.TestCase):
             self.assertIn("saved file stays attached", question)
             self.assertEqual(builder.entries, [])
             self.assertEqual(builder._current_path, str(path))
+
+
+class CourseBuilderReloadBaselineTests(unittest.TestCase):
+    """Proposal 0039 stage 2: saved queue plus replayed Applies."""
+
+    def _open_raw(self, directory, raw, library=None):
+        path = Path(directory) / "mine.crs"
+        path.write_bytes(raw)
+        builder = make_builder(
+            [], _open_library() if library is None else library)
+        builder.title_var = _TitleVar()
+        mock_fd = Mock(askopenfilename=Mock(return_value=str(path)))
+        mock_mb = Mock()
+        mock_mb.askyesno.return_value = True
+        with patch.object(course_builder, "filedialog", mock_fd), \
+                patch.object(course_builder, "messagebox", mock_mb):
+            builder.open_course()
+        return builder, path
+
+    def _reload(self, builder, library=None, answer=True):
+        if library is not None:
+            builder._library_rows = lambda: list(library)
+        mock_mb = Mock()
+        mock_mb.askyesno.return_value = answer
+        with patch.object(course_builder, "messagebox", mock_mb):
+            builder.on_library_reloaded()
+        return mock_mb
+
+    def _warning(self, builder):
+        return library_course.effect_warning(
+            builder._document, builder.entries,
+            builder._effect_baseline, builder._details)
+
+    def _missing_library(self):
+        return _open_library() + [{
+            "Pack": "Pack", "Title": "Missing",
+            "Type": "dance-single", "Difficulty": "Hard",
+            "Meter": "9", "Time": 100,
+            "Course path": "Pack/Missing", "Chart": ""}]
+
+    def test_hidden_edit_warns_after_song_appears_on_reload(self):
+        # Issue #407 minimal case: removing the first Missing
+        # changes nothing while Missing is unresolved; once it
+        # appears, the course is Survival where the saved queue
+        # is Nonstop, and the warning must fire.
+        raw = (b"#COURSE:Mine;\n"
+               b"#SONG:Pack/Missing:Hard:;\n"
+               b"#GAINSECONDS:30;\n"
+               b"#SONG:Pack/Missing:Hard:;\n")
+        with tempfile.TemporaryDirectory() as directory:
+            builder, path = self._open_raw(directory, raw)
+            builder.entries = builder.entries[1:]
+            self.assertIsNone(self._warning(builder))
+            self._reload(builder, self._missing_library())
+            warning = self._warning(builder)
+            self.assertIsNotNone(warning)
+            self.assertIn("Nonstop to Survival", warning.message)
+            labels = [Mock() for _ in range(3)]
+            builder._preview_labels = labels
+            builder._refresh_preview()
+            shown = [label.configure.call_args[1]["text"]
+                     for label in labels]
+            self.assertTrue(
+                any("Nonstop to Survival" in text
+                    for text in shown), shown)
+            # Save asks, and declining writes nothing.
+            mock_mb = Mock()
+            mock_mb.askyesno.return_value = False
+            with patch.object(course_builder, "messagebox", mock_mb):
+                builder.save_course()
+            self.assertIn(
+                "Nonstop to Survival",
+                mock_mb.askyesno.call_args[0][1])
+            self.assertEqual(path.read_bytes(), raw)
+            # A second reload keeps the same warning state.
+            self._reload(builder)
+            warning = self._warning(builder)
+            self.assertIsNotNone(warning)
+            self.assertIn("Nonstop to Survival", warning.message)
+
+    def test_still_real_warning_survives_apply_and_reload(self):
+        raw = (b"#COURSE:Mine;\n"
+               b"#SONG:Pack/Alpha:Hard:;\n"
+               b"#GAINSECONDS:60;\n"
+               b"#SONG:Pack/Beta:Medium:;\n")
+        with tempfile.TemporaryDirectory() as directory:
+            builder, _path = self._open_raw(directory, raw)
+            builder.entries = list(reversed(builder.entries))
+            self.assertIsNotNone(self._warning(builder))
+            builder._apply_details(
+                library_course.CourseDetails(description="Hi"))
+            self.assertIsNotNone(self._warning(builder))
+            self._reload(builder)
+            warning = self._warning(builder)
+            self.assertIsNotNone(warning)
+            self.assertIn("Nonstop to Survival", warning.message)
+
+    def test_reorder_remove_then_entry_apply_stays_silent(self):
+        # The Revision 0 counterexample, entry-settings family:
+        # applying gain after a reorder or removal must not
+        # accuse a neighbour, before or after reload.
+        raw = (b"#COURSE:Mine;\n"
+               b"#SONG:Pack/Alpha:Hard:;\n"
+               b"#SONG:Pack/Beta:Medium:;\n")
+        for edit in ("reorder", "remove"):
+            with self.subTest(edit=edit), \
+                    tempfile.TemporaryDirectory() as directory:
+                builder, _path = self._open_raw(directory, raw)
+                if edit == "reorder":
+                    builder.entries = list(
+                        reversed(builder.entries))
+                    index = 1  # Alpha, now second
+                else:
+                    builder.entries = builder.entries[1:]
+                    index = 0  # Beta, now first
+                builder._apply_entry_settings(
+                    index, library_course.EntrySettings(gain=30.0))
+                self.assertIsNone(self._warning(builder))
+                self._reload(builder)
+                self.assertIsNone(self._warning(builder))
+
+    def test_reorder_remove_then_details_apply_stays_silent(self):
+        # The same matrix for the details family, whose delta
+        # arithmetic differs from the entry replace rule.
+        raw = (b"#COURSE:Mine;\n"
+               b"#SONG:Pack/Alpha:Hard:;\n"
+               b"#SONG:Pack/Beta:Medium:;\n")
+        for edit in ("reorder", "remove"):
+            with self.subTest(edit=edit), \
+                    tempfile.TemporaryDirectory() as directory:
+                builder, _path = self._open_raw(directory, raw)
+                if edit == "reorder":
+                    builder.entries = list(
+                        reversed(builder.entries))
+                else:
+                    builder.entries = builder.entries[1:]
+                builder._apply_details(
+                    library_course.CourseDetails(gain=30.0))
+                self.assertIsNone(self._warning(builder))
+                self._reload(builder)
+                self.assertIsNone(self._warning(builder))
+
+    def test_added_and_duplicated_row_applies_stay_silent(self):
+        # Added and duplicated rows have no baseline counterpart;
+        # the same record-and-replay rule covers them.
+        raw = (b"#COURSE:Mine;\n"
+               b"#SONG:Pack/Alpha:Hard:;\n"
+               b"#SONG:Pack/Beta:Medium:;\n")
+        with tempfile.TemporaryDirectory() as directory:
+            builder, _path = self._open_raw(directory, raw)
+            added = builder._prepare_added_rows(
+                [dict(_open_library()[0])])[0]
+            builder.entries.insert(0, added)
+            builder._apply_entry_settings(
+                0, library_course.EntrySettings(gain=30.0))
+            self.assertIsNone(self._warning(builder))
+            # Keep the node-less row at the reload prompt.
+            self._reload(builder, answer=False)
+            self.assertEqual(len(builder.entries), 3)
+            self.assertIsNone(self._warning(builder))
+        with tempfile.TemporaryDirectory() as directory:
+            builder, _path = self._open_raw(directory, raw)
+            added = builder._prepare_added_rows(
+                [dict(_open_library()[0])])[0]
+            builder.entries.insert(0, added)
+            builder._apply_details(
+                library_course.CourseDetails(gain=30.0))
+            self.assertIsNone(self._warning(builder))
+            self._reload(builder, answer=False)
+            self.assertIsNone(self._warning(builder))
+        with tempfile.TemporaryDirectory() as directory:
+            builder, _path = self._open_raw(directory, raw)
+            builder.tree = Mock()
+            builder.tree.get_children.return_value = ()
+            builder.tree.selection.return_value = ("0",)
+            builder.duplicate_entries()
+            builder._apply_entry_settings(
+                1, library_course.EntrySettings(gain=30.0))
+            self.assertIsNone(self._warning(builder))
+            self._reload(builder)
+            self.assertIsNone(self._warning(builder))
+
+    def test_mixed_applies_replay_in_order_index_built_once(self):
+        raw = (b"#COURSE:Mine;\n"
+               b"#SONG:Pack/Alpha:Hard:;\n"
+               b"#SONG:Pack/Beta:Medium:;\n")
+        with tempfile.TemporaryDirectory() as directory:
+            builder, _path = self._open_raw(directory, raw)
+            builder._apply_details(
+                library_course.CourseDetails(gain=10.0))
+            builder._apply_entry_settings(
+                0, library_course.EntrySettings(gain=30.0))
+            self.assertIsNone(self._warning(builder))
+            real_index = course_builder.course_library_index
+            real_resolve = course_builder.resolve_course_entries
+            counts = {"index": 0, "resolve": 0}
+
+            def counting_index(rows):
+                counts["index"] += 1
+                return real_index(rows)
+
+            def counting_resolve(*args, **kwargs):
+                counts["resolve"] += 1
+                return real_resolve(*args, **kwargs)
+
+            with patch.object(course_builder,
+                              "course_library_index",
+                              counting_index), \
+                    patch.object(course_builder,
+                                 "resolve_course_entries",
+                                 counting_resolve):
+                self._reload(builder)
+            # Current + saved + two queues per record, one index.
+            self.assertEqual(counts, {"index": 1, "resolve": 6})
+            self.assertIsNone(self._warning(builder))
+            # A second reload replays the same records silently.
+            self._reload(builder)
+            self.assertIsNone(self._warning(builder))
+
+    def test_applies_after_reload_stay_silent(self):
+        raw = (b"#COURSE:Mine;\n"
+               b"#SONG:Pack/Alpha:Hard:;\n"
+               b"#SONG:Pack/Beta:Medium:;\n")
+        with tempfile.TemporaryDirectory() as directory:
+            builder, _path = self._open_raw(directory, raw)
+            self._reload(builder)
+            builder._apply_details(
+                library_course.CourseDetails(gain=10.0))
+            self.assertIsNone(self._warning(builder))
+            builder._apply_entry_settings(
+                1, library_course.EntrySettings(gain=45.0))
+            self.assertIsNone(self._warning(builder))
+            self._reload(builder)
+            self.assertIsNone(self._warning(builder))
+
+    def test_undo_remove_does_not_retract_apply_record(self):
+        raw = (b"#COURSE:Mine;\n"
+               b"#SONG:Pack/Alpha:Hard:;\n"
+               b"#SONG:Pack/Beta:Medium:;\n")
+        with tempfile.TemporaryDirectory() as directory:
+            builder, _path = self._open_raw(directory, raw)
+            builder._apply_details(
+                library_course.CourseDetails(gain=10.0))
+            builder.tree = Mock()
+            builder.tree.get_children.return_value = ()
+            builder.tree.selection.return_value = ("1",)
+            builder.remove_entries()
+            builder.undo_remove()
+            self.assertEqual(
+                len(builder._effect_baseline_applies), 1)
+            self.assertIsNone(self._warning(builder))
+            self._reload(builder)
+            self.assertIsNone(self._warning(builder))
+
+    def test_baseline_after_save_is_the_saved_queue(self):
+        # Save a reordered queue, reload, then remove the first
+        # entry: the warning is judged against the saved queue
+        # (Survival), not the opened file (Nonstop).
+        raw = (b"#COURSE:Mine;\n"
+               b"#SONG:Pack/Alpha:Hard:;\n"
+               b"#GAINSECONDS:30;\n"
+               b"#SONG:Pack/Beta:Medium:;\n")
+        with tempfile.TemporaryDirectory() as directory:
+            builder, _path = self._open_raw(directory, raw)
+            builder.entries = list(reversed(builder.entries))
+            mock_mb = Mock()
+            mock_mb.askyesno.return_value = True
+            with patch.object(course_builder, "messagebox", mock_mb):
+                builder.save_course()
+            self.assertIsNone(self._warning(builder))
+            self.assertEqual(builder._effect_baseline_applies, [])
+            self._reload(builder)
+            builder.entries = builder.entries[1:]
+            self._reload(builder)
+            warning = self._warning(builder)
+            self.assertIsNotNone(warning)
+            self.assertIn("no longer Survival", warning.message)
+
+    def test_invalid_criteria_first_survives_reload(self):
+        # Stage 1 classification composes with the re-resolved
+        # baseline: the malformed entry is not loaded, so the
+        # gain after it makes the course Survival.
+        raw = (b"#COURSE:Mine;\n"
+               b"#SONGSELECT:GROUP=,;\n"
+               b"#GAINSECONDS:30;\n"
+               b"#SONG:Pack/Alpha:Hard:;\n")
+        with tempfile.TemporaryDirectory() as directory:
+            builder, _path = self._open_raw(directory, raw)
+            self.assertEqual(builder._effect_baseline[1],
+                             "Survival")
+            self._reload(builder)
+            self.assertEqual(builder._effect_baseline[1],
+                             "Survival")
+            self.assertIsNone(self._warning(builder))
+
+    def test_failed_details_apply_leaves_baseline_and_records(self):
+        raw = (b"#COURSE:Mine;\n"
+               b"#SONG:Pack/Alpha:Hard:;\n")
+        with tempfile.TemporaryDirectory() as directory:
+            builder, _path = self._open_raw(directory, raw)
+            baseline = builder._effect_baseline
+            real = course_builder.effect_snapshot
+            calls = []
+
+            def flaky(*args):
+                calls.append(1)
+                if len(calls) > 1:
+                    raise AssertionError("boom")
+                return real(*args)
+
+            with patch.object(
+                    course_builder, "effect_snapshot", flaky):
+                with self.assertRaises(AssertionError):
+                    builder._apply_details(
+                        library_course.CourseDetails(lives=4))
+            self.assertEqual(builder._details,
+                             library_course.CourseDetails())
+            self.assertIs(builder._effect_baseline, baseline)
+            self.assertEqual(builder._effect_baseline_applies, [])
+
+    def test_detach_clears_retained_baseline_state(self):
+        raw = (b"#COURSE:Mine;\n"
+               b"#SONG:Pack/Alpha:Hard:;\n")
+        with tempfile.TemporaryDirectory() as directory:
+            builder, _path = self._open_raw(directory, raw)
+            builder._apply_details(
+                library_course.CourseDetails(lives=4))
+            self.assertEqual(
+                len(builder._effect_baseline_applies), 1)
+            mock_mb = Mock()
+            mock_mb.askyesno.return_value = True
+            with patch.object(course_builder, "messagebox", mock_mb):
+                builder.clear_queue()
+            self.assertIsNone(builder._effect_baseline)
+            self.assertIsNone(builder._effect_baseline_rows)
+            self.assertIsNone(builder._effect_baseline_details)
+            self.assertEqual(builder._effect_baseline_applies, [])
+
+    def test_reload_establishes_baseline_when_none_existed(self):
+        raw = (b"#COURSE:Mine;\n"
+               b"#SONG:Pack/Alpha:Hard:;\n"
+               b"#GAINSECONDS:30;\n"
+               b"#SONG:Pack/Beta:Medium:;\n")
+        with tempfile.TemporaryDirectory() as directory:
+            builder, _path = self._open_raw(directory, raw)
+            builder._clear_effect_baseline()
+            self._reload(builder)
+            self.assertIsNotNone(builder._effect_baseline)
+            self.assertEqual(
+                [row["Title"]
+                 for row in builder._effect_baseline_rows],
+                ["Alpha", "Beta"])
+            self.assertEqual(builder._effect_baseline_applies, [])
+            self.assertIsNone(self._warning(builder))
+            builder.entries = list(reversed(builder.entries))
+            self.assertIsNotNone(self._warning(builder))
 
 
 class CourseBuilderEffectPreviewTests(unittest.TestCase):
@@ -2908,6 +3267,7 @@ class CourseBuilderEntrySettingsTests(unittest.TestCase):
             builder = self._builder()
             self._open(builder, path)
             before = builder.entries[0]["_entry_settings"]
+            baseline = builder._effect_baseline
             real = course_builder.effect_snapshot
             calls = []
 
@@ -2924,6 +3284,10 @@ class CourseBuilderEntrySettingsTests(unittest.TestCase):
                         0, library_course.EntrySettings(award=1))
             self.assertIs(
                 builder.entries[0]["_entry_settings"], before)
+            # Baseline and Apply records are untouched too
+            # (Proposal 0039 stage 2 failure atomicity).
+            self.assertIs(builder._effect_baseline, baseline)
+            self.assertEqual(builder._effect_baseline_applies, [])
 
     def test_save_new_fold_zero_and_append_confirmation(self):
         with tempfile.TemporaryDirectory() as directory:
