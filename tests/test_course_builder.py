@@ -2775,6 +2775,46 @@ class CourseBuilderReloadBaselineTests(unittest.TestCase):
             self.assertIsNotNone(warning)
             self.assertIn("no longer Survival", warning.message)
 
+    def test_entry_apply_replays_with_entry_rule(self):
+        # Replay must use the entry replace rule, not the
+        # details delta rule: moving Beta above the sticky gain
+        # and then applying gain 0 to it warns about nothing,
+        # before or after a reload.
+        raw = (b"#COURSE:Mine;\n"
+               b"#SONG:Pack/Alpha:Hard:;\n"
+               b"#GAINSECONDS:60;\n"
+               b"#SONG:Pack/Beta:Medium:;\n")
+        with tempfile.TemporaryDirectory() as directory:
+            builder, _path = self._open_raw(directory, raw)
+            builder.entries = list(reversed(builder.entries))
+            builder._apply_entry_settings(
+                0, library_course.EntrySettings(gain=0.0))
+            self.assertIsNone(self._warning(builder))
+            self._reload(builder)
+            self.assertIsNone(self._warning(builder))
+
+    def test_save_empties_apply_records(self):
+        # Saving establishes a new baseline, so the Apply list
+        # empties; replaying the pre-save Apply after a reload
+        # would manufacture a warning about both songs.
+        raw = (b"#COURSE:Mine;\n"
+               b"#SONG:Pack/Alpha:Hard:;\n"
+               b"#SONG:Pack/Beta:Medium:;\n")
+        with tempfile.TemporaryDirectory() as directory:
+            builder, _path = self._open_raw(directory, raw)
+            builder._apply_details(
+                library_course.CourseDetails(gain=30.0))
+            self.assertEqual(
+                len(builder._effect_baseline_applies), 1)
+            mock_mb = Mock()
+            mock_mb.askyesno.return_value = True
+            with patch.object(course_builder, "messagebox", mock_mb):
+                builder.save_course()
+            self.assertEqual(builder._effect_baseline_applies, [])
+            self.assertIsNone(self._warning(builder))
+            self._reload(builder)
+            self.assertIsNone(self._warning(builder))
+
     def test_invalid_criteria_first_survives_reload(self):
         # Stage 1 classification composes with the re-resolved
         # baseline: the malformed entry is not loaded, so the
