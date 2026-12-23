@@ -29,6 +29,7 @@ from itgmania_library.library_course import (
     adjust_effect_baseline,
     adjust_entry_effect_baseline,
     course_append_bytes,
+    criteria_classification,
     course_song_lines,
     document_has_anchored_gain,
     effect_snapshot,
@@ -1245,9 +1246,23 @@ class CourseBuilder:
             if node is not None:
                 # The copy is independent, under a fresh entry_id,
                 # even when byte-identical (Proposal 0036).
+                # A criteria copy is classified as its repaired
+                # serialization reads: the serializer always
+                # repairs a duplicate's missing ';', so an
+                # unterminated copy validates with the trim
+                # whatever the original's closure, and cannot
+                # move on reload (Proposal 0039 stage 1).
+                extra = {}
+                if node.kind == "songselect":
+                    extra = {
+                        "classification": criteria_classification(
+                            node.raw,
+                            closed_by_hash=node.unterminated),
+                        "closed_by_hash": node.unterminated,
+                    }
                 copied["_course_entry"] = dataclasses.replace(
                     node, entry_id=self._fresh_identity(),
-                    following_hash=None, generated=True)
+                    following_hash=None, generated=True, **extra)
                 copied.pop("_queue_id", None)
             elif "_queue_id" in copied:
                 copied["_queue_id"] = self._fresh_identity()
