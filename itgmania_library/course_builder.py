@@ -29,6 +29,7 @@ from itgmania_library.library_course import (
     adjust_effect_baseline,
     adjust_entry_effect_baseline,
     course_append_bytes,
+    course_library_index,
     criteria_classification,
     course_song_lines,
     document_has_anchored_gain,
@@ -156,6 +157,13 @@ class CourseBuilder:
         self._baseline_hash = None
         self._baseline_identities = ()
         self._effect_baseline = None
+        # Retained effect-baseline state (Proposal 0039 stage 2):
+        # the saved queue/details the baseline snapshot came from
+        # and the deliberate Applies since open/save, replayed on
+        # reload. Set and cleared with _effect_baseline.
+        self._effect_baseline_rows = None
+        self._effect_baseline_details = None
+        self._effect_baseline_applies = []
         self._next_identity = 0
         # Course details state (Proposal 0037): one value beside
         # the title, seeded at open, default for a fresh course.
@@ -294,6 +302,31 @@ class CourseBuilder:
             prepared.append(row)
         self.entries = prepared
 
+    @staticmethod
+    def _copy_queue_rows(rows):
+        """Shallow row copies for retained baseline state.
+
+        Nodes and settings are shared frozen objects; the row
+        dictionaries are the copies, so later queue edits (which
+        replace rows) cannot reach the retained queue. A node-less
+        row with no _queue_id is identified by id(row) in effect
+        snapshots, so it is retained as the same object — copying
+        it would change its identity and orphan its baseline
+        entry. Save paths assign queue ids before _rebaseline, so
+        saved rows always carry a stable identity.
+        """
+        return [dict(row)
+                if row.get("_course_entry") is not None
+                or "_queue_id" in row else row
+                for row in rows]
+
+    def _clear_effect_baseline(self):
+        """Drop the effect baseline and its retained state."""
+        self._effect_baseline = None
+        self._effect_baseline_rows = None
+        self._effect_baseline_details = None
+        self._effect_baseline_applies = []
+
     def _rebaseline(self, data, path):
         """Record the open/save baselines for the current queue."""
         self._current_path = path
@@ -302,9 +335,21 @@ class CourseBuilder:
         self._baseline_identities = tuple(
             self._row_identity(row) for row in self.entries)
         if self._document is not None:
+            details = getattr(self, "_details", None)
             self._effect_baseline = effect_snapshot(
-                self._document, self.entries,
-                getattr(self, "_details", None))
+                self._document, self.entries, details)
+            # The saved queue/details the snapshot came from,
+            # retained immutably for reload replay, with no
+            # deliberate Applies yet (Proposal 0039 stage 2).
+            # The save paths' position-0 fold and queue-id
+            # assignment already ran, so retained rows carry
+            # final identities and folded settings.
+            self._effect_baseline_rows = self._copy_queue_rows(
+                self.entries)
+            self._effect_baseline_details = details
+            self._effect_baseline_applies = []
+        else:
+            self._clear_effect_baseline()
         self._update_heading_and_save_button()
 
     def _detach_document(self):
@@ -313,7 +358,7 @@ class CourseBuilder:
         self._baseline_bytes = None
         self._baseline_hash = None
         self._baseline_identities = ()
-        self._effect_baseline = None
+        self._clear_effect_baseline()
         self._update_heading_and_save_button()
 
     def _update_heading_and_save_button(self):
@@ -371,7 +416,7 @@ class CourseBuilder:
         self._baseline_bytes = None
         self._baseline_hash = None
         self._baseline_identities = ()
-        self._effect_baseline = None
+        self._clear_effect_baseline()
         self._details = CourseDetails()
         self._entry_dialog = None
 
@@ -657,8 +702,61 @@ class CourseBuilder:
             selected = [int(item) for item in self.tree.selection()]
             self.refresh_queue(selected)
 
+    def _reresolve_queue(self, rows, index):
+        """One queue re-resolved against a library index.
+
+        Node rows re-resolve through resolve_course_entries with
+        entry settings restored by entry id, so a classification
+        change never resets an edit (0038); node-less rows carry
+        over verbatim (copied when they carry a stable queue id,
+        the same object when id(row) is their identity). The
+        current queue, the saved baseline queue, and every
+        recorded Apply queue all pass through here on reload, so
+        they are read under exactly the same rules (0039 stage 2).
+        """
+        nodes = [row["_course_entry"] for row in rows
+                 if row.get("_course_entry") is not None]
+        saved_settings = {
+            row["_course_entry"].entry_id:
+                row_entry_settings(row)
+            for row in rows
+            if row.get("_course_entry") is not None
+            and row["_course_entry"].kind == "song"}
+        resolved_by_id = {
+            row["_course_entry"].entry_id: row
+            for row in resolve_course_entries(nodes, index=index)}
+        reresolved = []
+        for row in rows:
+            node = row.get("_course_entry")
+            if node is None:
+                reresolved.append(
+                    dict(row) if "_queue_id" in row else row)
+                continue
+            new_row = dict(resolved_by_id[node.entry_id])
+            if node.entry_id in saved_settings:
+                new_row["_entry_settings"] = saved_settings[
+                    node.entry_id]
+            reresolved.append(new_row)
+        return reresolved
+
     def _reload_with_document(self):
-        """Library reload with a document open (Proposal 0036)."""
+        """Library reload with a document open (Proposal 0036).
+
+        The effect baseline is the queue as last opened or saved,
+        re-resolved under the reloaded library, with each
+        deliberate Apply's adjustment to it replayed in order
+        (Proposal 0039 stage 2, issue #407). Comparing current
+        and baseline under the same library means a reload alone
+        warns about nothing, an edit whose effect a missing song
+        hid still warns when the song appears, and an edit the
+        new library makes neutral stops warning. The retained
+        queues are replaced by their re-resolved forms, so a
+        second reload starts from the state the first produced.
+        Everything is computed before anything is assigned, and
+        the re-baseline runs before the node-less prompt, so
+        agreeing to remove those rows still compares as an edit:
+        the saved queue keeps them.
+        """
         self._last_removal = None  # undo must not restore old-library rows
         selected = []
         if self.tree is not None:
@@ -666,68 +764,85 @@ class CourseBuilder:
                 selected = [int(item) for item in self.tree.selection()]
             except Exception:
                 selected = []
-        nodes = [row["_course_entry"] for row in self.entries
-                 if row.get("_course_entry") is not None]
-        # Settings survive re-resolution by entry id, so a
-        # classification change never resets an edit (0038).
-        saved_settings = {
-            row["_course_entry"].entry_id:
-                row_entry_settings(row)
-            for row in self.entries
-            if row.get("_course_entry") is not None
-            and row["_course_entry"].kind == "song"}
-        before = {node.entry_id: node.classification for node in nodes}
-        # Snapshot the queue as the user's edits left it, under
-        # the same details object the after snapshot uses, so
-        # the baseline can move by the reload delta only (#395).
         details = getattr(self, "_details", None)
         baseline = getattr(self, "_effect_baseline", None)
-        before_snapshot = None
-        if self._document is not None and baseline is not None:
-            before_snapshot = effect_snapshot(
-                self._document, self.entries, details)
-        resolved = resolve_course_entries(nodes, self._library_rows())
-        resolved_by_id = {
-            row["_course_entry"].entry_id: row for row in resolved}
+        saved_rows = getattr(self, "_effect_baseline_rows", None)
+        saved_details = getattr(
+            self, "_effect_baseline_details", None)
+        applies = getattr(self, "_effect_baseline_applies", [])
+        # One library index for every queue this reload
+        # re-resolves, however many Apply records replay.
+        index = course_library_index(self._library_rows())
+        entries = self._reresolve_queue(self.entries, index)
         newly_unresolved = 0
         newly_resolved = 0
-        for node in nodes:
-            was = before[node.entry_id]
-            now = resolved_by_id[node.entry_id][
-                "_course_entry"].classification
+        for old_row, new_row in zip(self.entries, entries):
+            node = old_row.get("_course_entry")
+            if node is None:
+                continue
+            was = node.classification
+            now = new_row["_course_entry"].classification
             if was != "unresolved" and now == "unresolved":
                 newly_unresolved += 1
             elif was == "unresolved" and now != "unresolved":
                 newly_resolved += 1
-        self.entries = [
-            resolved_by_id[row["_course_entry"].entry_id]
-            if row.get("_course_entry") is not None else row
-            for row in self.entries]
-        for row in self.entries:
-            node = row.get("_course_entry")
-            if node is not None and node.entry_id in saved_settings:
-                row["_entry_settings"] = saved_settings[
-                    node.entry_id]
-        # Re-resolution can change which entries take pending mods
-        # (a missing song appearing in the library); that is the
-        # library changing, not an edit, so the effect baseline
-        # follows the silent re-resolution — but only by that
-        # delta (#395): replacing it with the current snapshot
-        # wholesale also forgave divergence the user's earlier
-        # queue edits had earned. The replace rule moves each
-        # baseline field only where re-resolution changed it and
-        # the baseline still equalled the pre-reload value.
-        # Done before the node-less prompt, so removing those
-        # rows still compares as an edit.
         if self._document is not None:
-            after_snapshot = effect_snapshot(
-                self._document, self.entries, details)
-            if baseline is None or before_snapshot is None:
-                self._effect_baseline = after_snapshot
+            if baseline is not None and saved_rows is not None:
+                new_saved_rows = self._reresolve_queue(
+                    saved_rows, index)
+                new_baseline = effect_snapshot(
+                    self._document, new_saved_rows, saved_details)
+                new_applies = []
+                for kind, before_rows, before_details, \
+                        after_rows, after_details in applies:
+                    new_before = self._reresolve_queue(
+                        before_rows, index)
+                    new_after = self._reresolve_queue(
+                        after_rows, index)
+                    adjust = (adjust_effect_baseline
+                              if kind == "details"
+                              else adjust_entry_effect_baseline)
+                    new_baseline = adjust(
+                        new_baseline,
+                        effect_snapshot(
+                            self._document, new_before,
+                            before_details),
+                        effect_snapshot(
+                            self._document, new_after,
+                            after_details))
+                    new_applies.append(
+                        (kind, new_before, before_details,
+                         new_after, after_details))
+            elif baseline is None:
+                # No baseline existed: establish the saved state
+                # from the post-reload queue and details, with an
+                # empty Apply list, as the snapshot baseline was
+                # established before stage 2.
+                new_saved_rows = self._copy_queue_rows(entries)
+                saved_details = details
+                new_applies = []
+                new_baseline = effect_snapshot(
+                    self._document, entries, details)
             else:
-                self._effect_baseline = \
-                    adjust_entry_effect_baseline(
-                        baseline, before_snapshot, after_snapshot)
+                # A baseline with no retained saved queue cannot
+                # arise through _rebaseline; if state was built
+                # by hand, keep the #395 delta rule for this
+                # reload and establish the retained state from
+                # the post-reload queue.
+                before_snapshot = effect_snapshot(
+                    self._document, self.entries, details)
+                after_snapshot = effect_snapshot(
+                    self._document, entries, details)
+                new_baseline = adjust_entry_effect_baseline(
+                    baseline, before_snapshot, after_snapshot)
+                new_saved_rows = self._copy_queue_rows(entries)
+                saved_details = details
+                new_applies = []
+            self._effect_baseline = new_baseline
+            self._effect_baseline_rows = new_saved_rows
+            self._effect_baseline_details = saved_details
+            self._effect_baseline_applies = new_applies
+        self.entries = entries
         node_less = [row for row in self.entries
                      if row.get("_course_entry") is None]
         has_opened = any(row.get("_course_entry") is not None
@@ -1498,13 +1613,29 @@ class CourseBuilder:
         document = getattr(self, "_document", None)
         if document is not None \
                 and getattr(self, "_effect_baseline", None) is not None:
+            before_details = getattr(self, "_details", None)
             old_snapshot = effect_snapshot(
-                document, self.entries,
-                getattr(self, "_details", None))
+                document, self.entries, before_details)
             new_snapshot = effect_snapshot(
                 document, self.entries, details)
-            self._effect_baseline = adjust_effect_baseline(
+            # Compute the adjusted baseline and the Apply record
+            # before assigning anything, so a failure leaves
+            # details, baseline, and records exactly as they were
+            # (Proposal 0039 stage 2). The record replays this
+            # adjustment after a reload; the saved queue itself
+            # is never edited.
+            new_baseline = adjust_effect_baseline(
                 self._effect_baseline, old_snapshot, new_snapshot)
+            record = ("details",
+                      self._copy_queue_rows(self.entries),
+                      before_details,
+                      self._copy_queue_rows(self.entries),
+                      details)
+            applies = list(getattr(
+                self, "_effect_baseline_applies", []))
+            applies.append(record)
+            self._effect_baseline = new_baseline
+            self._effect_baseline_applies = applies
         self._details = details
         self.refresh_queue()
 
@@ -1758,16 +1889,31 @@ class CourseBuilder:
         row = dict(self.entries[index])
         row["_entry_settings"] = settings
         if old_snapshot is not None:
-            # Snapshot the prospective queue before assigning, so
-            # a failure cannot leave a half-applied row behind
-            # (PR #398 panel).
+            # Snapshot the prospective queue and compute the
+            # adjusted baseline and Apply record before assigning
+            # anything, so a failure cannot leave a half-applied
+            # row, baseline, or record behind (PR #398 panel;
+            # Proposal 0039 stage 2). The record's before/after
+            # queues differ only in this row's settings; added
+            # and duplicated rows record the same way as opened
+            # ones, with no identity guard.
             prospective = list(self.entries)
             prospective[index] = row
+            details = getattr(self, "_details", None)
             new_snapshot = effect_snapshot(
-                document, prospective,
-                getattr(self, "_details", None))
-            self._effect_baseline = adjust_entry_effect_baseline(
+                document, prospective, details)
+            new_baseline = adjust_entry_effect_baseline(
                 self._effect_baseline, old_snapshot, new_snapshot)
+            record = ("entry",
+                      self._copy_queue_rows(self.entries),
+                      details,
+                      self._copy_queue_rows(prospective),
+                      details)
+            applies = list(getattr(
+                self, "_effect_baseline_applies", []))
+            applies.append(record)
+            self._effect_baseline = new_baseline
+            self._effect_baseline_applies = applies
         self.entries[index] = row
         self.refresh_queue([index])
         if self.tree is not None:

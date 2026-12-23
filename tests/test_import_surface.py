@@ -156,6 +156,7 @@ class ImportSurfaceTests(unittest.TestCase):
             "adjust_entry_effect_baseline",
             "canonical_mods_line",
             "course_append_bytes",
+            "course_library_index",
             "course_song_line",
             "course_song_lines",
             "course_trailing_risk",
