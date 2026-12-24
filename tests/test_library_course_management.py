@@ -294,11 +294,16 @@ class Revision1PanelTests(unittest.TestCase):
         write_course(self.base / "ignore-x.crs", "Marker")
         write_course(self.base / "._y.crs", "Fork")
         write_course(self.base / "keep.crs", "Keep")
+        write_course(self.base / "._Group" / "g.crs", "G")
         write_course(self.base / "GroupCVS" / "a.crs", "A")
         write_course(self.base / "Group.svn" / "b.crs", "B")
-        names = [c.filename for c in scan_courses(
-            str(self.base)).files]
-        self.assertEqual(names, ["keep.crs"])
+        write_course(self.base / "Group.SVN" / "c.crs", "C")
+        write_course(self.base / "Group.hg" / "d.crs", "D")
+        names = sorted(c.filename for c in scan_courses(
+            str(self.base)).files)
+        # ._* kept, .SVN kept (case-exact), .hg hidden.
+        self.assertEqual(
+            names, ["._y.crs", "c.crs", "g.crs", "keep.crs"])
 
     def test_trailing_space_folder_name_preserved(self):
         spaced = self.base / "Courses "
@@ -306,6 +311,10 @@ class Revision1PanelTests(unittest.TestCase):
         self.assertEqual(
             resolve_courses_dir(str(spaced), None, None),
             (str(spaced), "setting"))
+        with mock.patch.object(management.os, "name", "nt"):
+            self.assertEqual(
+                resolve_courses_dir(str(spaced), None, None),
+                (str(spaced).strip(), "setting"))
 
 
 if __name__ == "__main__":

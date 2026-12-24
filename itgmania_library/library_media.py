@@ -350,6 +350,14 @@ def _root_for_songs_dir(songs_dir, common_roots):
     return None
 
 
+def _is_dir(path):
+    """is_dir() that never raises on an inaccessible parent."""
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
 def find_install_songs_dir(saved_setting=None, common_roots=None):
     """The game's install Songs folder and its install root.
 
@@ -371,7 +379,7 @@ def find_install_songs_dir(saved_setting=None, common_roots=None):
     """
     if saved_setting:
         candidate = Path(saved_setting)
-        if candidate.is_dir():
+        if _is_dir(candidate):
             return candidate, _root_for_songs_dir(candidate, common_roots)
         # An exe path (the picker accepts Program/ITGmania.exe, D6):
         # the Songs folder beside it. A bad saved setting of either
@@ -384,13 +392,13 @@ def find_install_songs_dir(saved_setting=None, common_roots=None):
         if root is None:
             continue
         candidate = Path(root) / "Songs"
-        if candidate.is_dir():
+        if _is_dir(candidate):
             return candidate, root
     roots = (common_roots if common_roots is not None
              else _common_install_roots())
     for root in roots:
         candidate = Path(root) / "Songs"
-        if candidate.is_dir():
+        if _is_dir(candidate):
             return candidate, root
     return None, None
 

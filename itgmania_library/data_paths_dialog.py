@@ -29,6 +29,13 @@ def _is_dir(path):
         return False
 
 
+def _is_file(path):
+    try:
+        return Path(path).is_file()
+    except OSError:
+        return False
+
+
 class DataPathsDialog:
     """The dialog where the library paths are edited.
 
@@ -95,6 +102,7 @@ class DataPathsDialog:
         self._data_paths_note = None
         self._data_paths_form = None
         self._data_paths_popup_shown = False
+        self._opened_paths = None
 
     def open(self, note=None):
         """Open the Data paths dialog — the one place the paths are edited.
@@ -108,6 +116,9 @@ class DataPathsDialog:
             self._data_paths_window.lift()
             self._data_paths_window.focus_force()
             return
+        self._opened_paths = (self.cache_var.get(), self.stats_var.get(),
+                              self.install_songs_var.get(),
+                              self.courses_var.get())
         window = tk.Toplevel(self.parent)
         self._data_paths_window = window
         window.title("Where is your library?")
@@ -155,8 +166,8 @@ class DataPathsDialog:
         window.grab_set()
         # Focus the entry that needs an answer: the invalid side, or the cache
         # entry when both are missing or both are fine.
-        cache_ok = bool(self.cache_var.get()) and Path(self.cache_var.get()).is_dir()
-        stats_ok = bool(self.stats_var.get()) and Path(self.stats_var.get()).is_file()
+        cache_ok = bool(self.cache_var.get()) and _is_dir(self.cache_var.get())
+        stats_ok = bool(self.stats_var.get()) and _is_file(self.stats_var.get())
         target = stats_entry if cache_ok and not stats_ok else cache_entry
         target.focus_force()
 
@@ -181,17 +192,33 @@ class DataPathsDialog:
         else:
             note.pack_forget()
 
-    def close(self):
+    def close(self, keep_required=False):
         """Dismiss the Data paths dialog without loading.
 
-        Typed paths already apply for the rest of the session,
-        so they are saved on the way out too; otherwise a typed
-        or cleared Courses row (which has no Browse route back)
-        would silently revert on restart.
+        Cancel (including Escape and the X button) restores the
+        required Cache and Stats rows to their values when the
+        dialog opened, so an accidental edit cannot overwrite
+        good saved paths. Typed optional Install Songs and
+        Courses edits are kept and saved when they differ, so a
+        typed or cleared Courses row does not silently revert on
+        restart. Load passes keep_required=True: it has already
+        validated the typed required paths. Nothing is saved
+        when nothing kept differs, so a first-run Cancel writes
+        no empty path keys.
         """
-        save = getattr(self, "save_settings", None)
-        if save is not None:
-            save()
+        opened = getattr(self, "_opened_paths", None)
+        if opened is not None:
+            if not keep_required:
+                self.cache_var.set(opened[0])
+                self.stats_var.set(opened[1])
+            current = (self.cache_var.get(), self.stats_var.get(),
+                       self.install_songs_var.get(),
+                       self.courses_var.get())
+            if current != opened:
+                save = getattr(self, "save_settings", None)
+                if save is not None:
+                    save()
+            self._opened_paths = None
         window = getattr(self, "_data_paths_window", None)
         if window is not None and window.winfo_exists():
             if window.grab_status():
@@ -227,8 +254,8 @@ class DataPathsDialog:
             return
         if snapshot_loaded:
             return
-        cache_ok = bool(self.cache_var.get()) and Path(self.cache_var.get()).is_dir()
-        stats_ok = bool(self.stats_var.get()) and Path(self.stats_var.get()).is_file()
+        cache_ok = bool(self.cache_var.get()) and _is_dir(self.cache_var.get())
+        stats_ok = bool(self.stats_var.get()) and _is_file(self.stats_var.get())
         if cache_ok and stats_ok:
             return
         self._data_paths_popup_shown = True
@@ -330,5 +357,5 @@ class DataPathsDialog:
         if not cache.is_dir() or not stats.is_file():
             self.set_note(invalid_paths_note(cache, stats))
             return
-        self.close()
+        self.close(keep_required=True)
         self.load_callback()

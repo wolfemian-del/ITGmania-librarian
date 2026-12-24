@@ -200,8 +200,9 @@ def _trimmed_path(value):
 
     Surrounding spaces are usually typing noise, but a folder
     name may really end in a space on POSIX; keep the raw value
-    when it names an existing folder and the trimmed one does
-    not (or both do, preferring what was typed).
+    there (on Windows a trailing space is ignored on the last
+    path part but kept in the middle, so always trim) when it
+    names an existing folder (preferring what was typed).
     """
     if not value:
         return ""
@@ -209,7 +210,7 @@ def _trimmed_path(value):
     trimmed = raw.strip()
     if not trimmed:
         return ""
-    if raw != trimmed and _is_dir(Path(raw)):
+    if raw != trimmed and os.name != "nt" and _is_dir(Path(raw)):
         return raw
     return trimmed
 
@@ -228,22 +229,23 @@ def _is_dir(path):
 
 
 def _hidden_course_names(entries):
-    """Names the game hides: ._* files and ignore- markers.
+    """Names the game hides: ignore- markers and their targets.
 
     An ignore-foo.crs marker hides itself and foo.crs beside it
-    (engine FilenameDB); ._* resource-fork files are dropped.
+    (engine FilenameDB). ._* names are kept: course listings
+    return full paths, so the resource-fork filter never
+    matches them (cref 21.6).
     """
     hidden = set()
     for entry in entries:
         name = entry.name.casefold()
-        if name.startswith("._"):
-            hidden.add(name)
-        elif name.startswith("ignore-"):
+        if name.startswith("ignore-"):
             hidden.add(name)
             hidden.add(name[len("ignore-"):])
     return hidden
 
 
 def _is_hidden_group(name):
-    lowered = name.casefold()
-    return lowered.endswith("cvs") or lowered.endswith(".svn")
+    # CVSOrSVN: CVS is case-insensitive, .svn/.hg case-exact.
+    return (name.casefold().endswith("cvs")
+            or name.endswith(".svn") or name.endswith(".hg"))

@@ -1407,8 +1407,8 @@ class LiveDataPathsDialogTests(unittest.TestCase):
         self.assertEqual(application._data_paths_dialog._data_paths_note.cget("text"), "")
         # And when the dialog opens with the paths already moved, the differ
         # note is there from the start, not only after a later edit.
-        application.cache_var.set("/somewhere/else")
         self.find_button(application._data_paths_dialog._data_paths_window, "Cancel").invoke()
+        application.cache_var.set("/somewhere/else")
         application.open_data_paths_dialog()
         self.assertEqual(application._data_paths_dialog._data_paths_note.cget("text"),
                          dialog.DataPathsDialog._DATA_PATHS_DIFFER_NOTE)

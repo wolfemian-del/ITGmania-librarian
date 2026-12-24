@@ -137,6 +137,7 @@ class CourseManagementDialogLiveTests(unittest.TestCase):
         dialog._tree.selection_set("0")
         self.root.update()
         event = type("E", (), {"y": 5})()
+        self.assertTrue(dialog._tree.bind("<Double-Button-1>"))
         dialog._open_double_clicked(event)
         self.assertEqual(self.opened, [])
         self.assertTrue(dialog._window.winfo_exists())

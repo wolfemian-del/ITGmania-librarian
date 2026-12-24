@@ -324,3 +324,50 @@ class ChooseCoursesTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _Var:
+    def __init__(self, value=""):
+        self.value = value
+
+    def get(self):
+        return self.value
+
+    def set(self, value):
+        self.value = value
+
+
+class DataPathsCloseTests(unittest.TestCase):
+    def make(self, opened):
+        dialog = object.__new__(DataPathsDialog)
+        dialog.cache_var = _Var(opened[0])
+        dialog.stats_var = _Var(opened[1])
+        dialog.install_songs_var = _Var(opened[2])
+        dialog.courses_var = _Var(opened[3])
+        dialog.save_settings = Mock()
+        dialog._opened_paths = opened
+        dialog._data_paths_window = None
+        return dialog
+
+    def test_cancel_restores_required_keeps_optional(self):
+        dialog = self.make(("good-cache", "good-stats", "", ""))
+        dialog.cache_var.set("bad")
+        dialog.stats_var.set("")
+        dialog.courses_var.set("my-courses")
+        dialog.close()
+        self.assertEqual(dialog.cache_var.get(), "good-cache")
+        self.assertEqual(dialog.stats_var.get(), "good-stats")
+        self.assertEqual(dialog.courses_var.get(), "my-courses")
+        dialog.save_settings.assert_called_once()
+
+    def test_cancel_unchanged_saves_nothing(self):
+        dialog = self.make(("", "", "", ""))
+        dialog.close()
+        dialog.save_settings.assert_not_called()
+
+    def test_load_close_keeps_required(self):
+        dialog = self.make(("old", "old", "", ""))
+        dialog.cache_var.set("new")
+        dialog.close(keep_required=True)
+        self.assertEqual(dialog.cache_var.get(), "new")
+        dialog.save_settings.assert_called_once()
