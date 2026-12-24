@@ -6,6 +6,7 @@ tests/test_library_librarian.py — the windows-ui job runs exactly two test
 files, and a new file would need a workflow edit only the owner can make.
 """
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -378,6 +379,41 @@ class DataPathsCloseTests(unittest.TestCase):
         # Saved again after restoring, so the picked path does
         # not survive in the settings file.
         dialog.save_settings.assert_called_once()
+
+    def test_browse_then_cancel_keeps_originals_in_settings_file(self):
+        # End to end through a real settings file, for both
+        # required pickers: Browse saves the pick at once, so
+        # Cancel must save again after restoring, or the picked
+        # path survives on disk (Claude/ChatGPT-6, Revision 3).
+        for picker, dialog_method, key in (
+                ("askdirectory", "choose_cache", "cache_dir"),
+                ("askopenfilename", "choose_stats", "stats_file")):
+            with self.subTest(picker=picker), \
+                    tempfile.TemporaryDirectory() as tmp:
+                settings = Path(tmp) / "settings.json"
+                dialog = self.make(
+                    ("good-cache", "good-stats", "", ""))
+                dialog._picker_saved = False
+
+                def save():
+                    settings.write_text(json.dumps({
+                        "cache_dir": dialog.cache_var.get(),
+                        "stats_file": dialog.stats_var.get(),
+                    }))
+
+                dialog.save_settings = save
+                save()
+                with mock.patch(
+                        "itgmania_library.data_paths_dialog.filedialog"
+                ) as fd:
+                    getattr(fd, picker).return_value = "picked"
+                    getattr(dialog, dialog_method)()
+                self.assertEqual(
+                    json.loads(settings.read_text())[key], "picked")
+                dialog.close()
+                saved = json.loads(settings.read_text())
+                self.assertEqual(saved["cache_dir"], "good-cache")
+                self.assertEqual(saved["stats_file"], "good-stats")
 
     def test_load_close_keeps_required(self):
         dialog = self.make(("old", "old", "", ""))

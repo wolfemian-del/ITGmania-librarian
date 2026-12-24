@@ -3401,8 +3401,13 @@ class StartupWiringTests(unittest.TestCase):
         self.assertIs(loaded.root, instance.root)
 
     def test_had_saved_paths_follows_the_saved_path_keys(self):
-        for saved, expected in (({}, False), ({"cache_dir": "x"}, True),
-                                ({"stats_file": "y"}, True)):
+        for saved, expected in (
+                ({}, False), ({"cache_dir": "x"}, True),
+                ({"stats_file": "y"}, True),
+                # Empty required keys beside a saved optional row
+                # are still a first run, not dead saved paths.
+                ({"cache_dir": "", "stats_file": "",
+                  "courses_dir": "z"}, False)):
             instance = self.make_shell(saved)
             instance._report_discarded_settings = Mock()
             instance._init_loader()
