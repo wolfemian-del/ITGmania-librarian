@@ -44,6 +44,9 @@ def make_builder(entries=(), library_rows=()):
     builder._chart_picks = None
     builder._chart_choices = None
     builder._display_order_rows = None
+    builder._courses_dir_provider = None
+    builder._open_data_paths = None
+    builder._management_dialog = None
     builder._dialog_status_var = Mock()
     builder._status_text = None
     builder._status_scroll = None
@@ -3501,12 +3504,20 @@ class CourseBuilderEntrySettingsTests(unittest.TestCase):
         builder.tree.selection_set("1")
         builder._refresh_course_menu_state()
         self.assertEqual(
-            str(builder._course_menu.entrycget(3, "state")),
+            str(builder._course_menu.entrycget(4, "state")),
             "normal")
+        # No courses provider: Manage courses… is disabled, not
+        # removed (Proposal 0040).
+        self.assertEqual(
+            str(builder._course_menu.entrycget(2, "state")),
+            "disabled")
+        self.assertEqual(
+            builder._course_menu.entrycget(2, "label"),
+            "Manage courses…")
         builder.tree.selection_remove("1")
         builder._refresh_course_menu_state()
         self.assertEqual(
-            str(builder._course_menu.entrycget(3, "state")),
+            str(builder._course_menu.entrycget(4, "state")),
             "disabled")
         # Return with one selected opens; position-0 gain is
         # disabled with its pointer, later rows editable.
@@ -3788,3 +3799,191 @@ class CourseBuilderEntryDeliberateEditTests(unittest.TestCase):
             self.assertIsNone(library_course.effect_warning(
                 builder._document, builder.entries,
                 builder._effect_baseline, builder._details))
+
+
+class CourseBuilderManagementTests(unittest.TestCase):
+    """Proposal 0040 stage 1: Manage courses wiring and the
+    picker starting folders."""
+
+    def _builder_with_courses(self, directory, entries=()):
+        courses = Path(directory) / "Courses"
+        courses.mkdir(exist_ok=True)
+        builder = make_builder(entries, _open_library())
+        builder.title_var = _TitleVar("Mine")
+        builder._courses_dir_provider = (
+            lambda: (str(courses), "cache"))
+        return builder, courses
+
+    def test_open_and_append_start_in_the_courses_folder(self):
+        with tempfile.TemporaryDirectory() as directory:
+            builder, courses = self._builder_with_courses(
+                directory, [queue_row("Alpha")])
+            mock_fd = Mock(askopenfilename=Mock(return_value=""))
+            with patch.object(course_builder, "filedialog", mock_fd):
+                builder.open_course()
+                builder.append_to_existing()
+            for call in mock_fd.askopenfilename.call_args_list:
+                self.assertEqual(
+                    call.kwargs["initialdir"], str(courses))
+
+    def test_save_new_starts_in_the_courses_folder(self):
+        with tempfile.TemporaryDirectory() as directory:
+            builder, courses = self._builder_with_courses(
+                directory, [queue_row("Alpha")])
+            target = courses / "mine.crs"
+            mock_fd = Mock(
+                asksaveasfilename=Mock(return_value=str(target)))
+            mock_mb = Mock()
+            with patch.object(
+                    course_builder, "filedialog", mock_fd), \
+                    patch.object(
+                        course_builder, "messagebox", mock_mb):
+                builder.save_new()
+            self.assertEqual(
+                mock_fd.asksaveasfilename.call_args.kwargs[
+                    "initialdir"],
+                str(courses))
+
+    def test_save_as_open_folder_wins_over_courses_folder(self):
+        with tempfile.TemporaryDirectory() as directory:
+            builder, courses = self._builder_with_courses(directory)
+            open_dir = Path(directory) / "elsewhere"
+            open_dir.mkdir()
+            path = open_dir / "mine.crs"
+            path.write_bytes(
+                b"#COURSE:Mine;\n#SONG:Pack/Alpha:Hard:;\n")
+            mock_fd = Mock(
+                askopenfilename=Mock(return_value=str(path)),
+                asksaveasfilename=Mock(
+                    return_value=str(open_dir / "copy.crs")))
+            mock_mb = Mock()
+            mock_mb.askyesno.return_value = True
+            with patch.object(
+                    course_builder, "filedialog", mock_fd), \
+                    patch.object(
+                        course_builder, "messagebox", mock_mb):
+                builder.open_course()
+                builder.save_as()
+            self.assertEqual(
+                mock_fd.asksaveasfilename.call_args.kwargs[
+                    "initialdir"],
+                str(open_dir))
+
+    def test_pickers_unchanged_without_a_provider(self):
+        builder = make_builder([queue_row("Alpha")])
+        builder.title_var = _TitleVar("Mine")
+        mock_fd = Mock(askopenfilename=Mock(return_value=""),
+                       asksaveasfilename=Mock(return_value=""))
+        with patch.object(course_builder, "filedialog", mock_fd):
+            builder.open_course()
+            builder.append_to_existing()
+            builder.save_new()
+        for call in (mock_fd.askopenfilename.call_args_list
+                     + mock_fd.asksaveasfilename.call_args_list):
+            self.assertNotIn("initialdir", call.kwargs)
+
+    def test_pickers_unchanged_when_folder_does_not_exist(self):
+        with tempfile.TemporaryDirectory() as directory:
+            builder = make_builder([queue_row("Alpha")])
+            builder.title_var = _TitleVar("Mine")
+            builder._courses_dir_provider = (
+                lambda: (str(Path(directory) / "gone"), "setting"))
+            mock_fd = Mock(askopenfilename=Mock(return_value=""))
+            with patch.object(course_builder, "filedialog", mock_fd):
+                builder.open_course()
+            self.assertNotIn(
+                "initialdir",
+                mock_fd.askopenfilename.call_args.kwargs)
+
+    def test_manage_menu_state_follows_the_provider(self):
+        builder = make_builder()
+        builder._course_menu = Mock()
+        builder._refresh_course_menu_state()
+        builder._course_menu.entryconfigure.assert_any_call(
+            2, state="disabled")
+        builder._courses_dir_provider = lambda: (None, None)
+        builder._refresh_course_menu_state()
+        builder._course_menu.entryconfigure.assert_any_call(
+            2, state="normal")
+
+    def test_manage_dialog_built_lazily_with_builder_callbacks(self):
+        builder = make_builder()
+        builder._button = Mock()
+        provider = lambda: (None, None)
+        builder._courses_dir_provider = provider
+        builder._open_data_paths = Mock()
+        with patch.object(
+                course_builder, "CourseManagementDialog") as cls:
+            builder.open_course_management()
+            builder.open_course_management()
+        cls.assert_called_once()
+        kwargs = cls.call_args.kwargs
+        self.assertIs(kwargs["courses_dir_provider"], provider)
+        self.assertEqual(
+            kwargs["open_course"], builder._open_course_path)
+        self.assertIs(
+            kwargs["open_data_paths"], builder._open_data_paths)
+        self.assertEqual(cls.return_value.open.call_count, 2)
+
+    def test_manage_without_a_provider_does_nothing(self):
+        builder = make_builder()
+        with patch.object(
+                course_builder, "CourseManagementDialog") as cls:
+            builder.open_course_management()
+        cls.assert_not_called()
+
+    def test_manage_courses_opens_a_course_live(self):
+        """Live Tk: Course ▾ → Manage courses… → Open loads the
+        course into the builder. The menu entry is invoked, never
+        posted: tk_popup is modal on Windows."""
+        if course_builder.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = course_builder.tk.Tk()
+        except course_builder.tk.TclError:
+            self.skipTest("No display available for Tk")
+        self.addCleanup(root.destroy)
+        tk = course_builder.tk
+
+        def factory(parent, text, command, primary=False):
+            return tk.Button(
+                parent, text=text, command=command,
+                bg=theme.ACCENT_BG if primary else theme.BG_BUTTON,
+                fg=theme.TEXT_ON_ACCENT, relief="flat",
+                padx=theme.BUTTON_PADX, pady=theme.BUTTON_PADY,
+                font=theme.FONT_BODY_BOLD, cursor="hand2")
+
+        with tempfile.TemporaryDirectory() as directory:
+            courses = Path(directory) / "Courses"
+            courses.mkdir()
+            path = courses / "mine.crs"
+            path.write_bytes(
+                b"#COURSE:Mine;\n#SONG:Pack/Alpha:Hard:;\n")
+            builder = CourseBuilder(
+                parent=root, status=tk.StringVar(),
+                button_factory=factory,
+                selected_rows=lambda: [],
+                library_rows=lambda: list(_open_library()),
+                courses_dir_provider=(
+                    lambda: (str(courses), "cache")),
+                open_data_paths=lambda: None)
+            builder.open_dialog()
+            root.update()
+            builder._refresh_course_menu_state()
+            self.assertEqual(
+                str(builder._course_menu.entrycget(2, "state")),
+                "normal")
+            builder._course_menu.invoke(2)
+            root.update()
+            dialog = builder._management_dialog
+            self.assertIsNotNone(dialog._window)
+            self.assertEqual(
+                len(dialog._tree.get_children()), 1)
+            dialog._tree.selection_set("0")
+            root.update()
+            dialog._buttons["Open"].invoke()
+            root.update()
+            self.assertIsNone(dialog._window)
+            self.assertEqual(builder._current_path, str(path))
+            self.assertEqual(len(builder.entries), 1)
+            self.assertEqual(builder.title_var.get(), "Mine")

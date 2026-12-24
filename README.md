@@ -13,7 +13,7 @@ The screenshot above is a Linux render of the main window with a small synthetic
 - See your scores, grades, favorites, and the machine's best beside each chart, and switch profiles without re-parsing the cache.
 - Click distribution-chart bars (Meter, Difficulty, BPM) to filter the table.
 - Open a song page with its artwork, music preview, and every chart's scores.
-- Queue charts and build a `.CRS` course file, or append to an existing course.
+- Queue charts and build a `.CRS` course file, open an existing course to edit it, append to one, or browse the courses in your Courses folder.
 - Export the full library to CSV.
 
 ## Run

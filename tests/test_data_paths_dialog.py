@@ -24,7 +24,7 @@ class DataPathsPopupTests(unittest.TestCase):
     def make_dialog(cache_dir, stats_file):
         dialog = DataPathsDialog(
             parent=Mock(), cache_var=Mock(), stats_var=Mock(),
-            install_songs_var=Mock(),
+            install_songs_var=Mock(), courses_var=Mock(),
             load_callback=Mock(), save_settings=Mock(),
             button_factory=Mock(), entry_factory=Mock(), dpi_scale=1.0,
             paths_match_loaded=Mock(return_value=True))
@@ -243,6 +243,83 @@ class ChooseInstallSongsTests(unittest.TestCase):
         dialog.install_songs_var.set.assert_not_called()
         dialog.save_settings.assert_not_called()
         dialog.set_note.assert_not_called()
+
+
+class ChooseCoursesTests(unittest.TestCase):
+    """choose_courses (Proposal 0040): Browse stores the pick and
+    starts in the currently resolved folder when one exists;
+    cancelling changes nothing; Load never requires the row."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+
+    @staticmethod
+    def make_dialog(provider_result=(None, None)):
+        dialog = object.__new__(DataPathsDialog)
+        dialog.courses_var = Mock()
+        dialog.save_settings = Mock()
+        dialog._courses_dir_provider = Mock(
+            return_value=provider_result)
+        return dialog
+
+    def test_picking_a_folder_stores_it_and_saves(self):
+        courses = self.base / "Courses"
+        courses.mkdir()
+        dialog = self.make_dialog()
+        with mock.patch(
+                "itgmania_library.data_paths_dialog.filedialog") as fd:
+            fd.askdirectory.return_value = str(courses)
+            dialog.choose_courses()
+        dialog.courses_var.set.assert_called_once_with(str(courses))
+        dialog.save_settings.assert_called_once_with()
+        # No resolved folder: no initialdir is passed.
+        self.assertNotIn(
+            "initialdir", fd.askdirectory.call_args.kwargs)
+
+    def test_browse_starts_in_the_resolved_folder(self):
+        resolved = self.base / "Derived"
+        resolved.mkdir()
+        dialog = self.make_dialog((str(resolved), "cache"))
+        with mock.patch(
+                "itgmania_library.data_paths_dialog.filedialog") as fd:
+            fd.askdirectory.return_value = ""
+            dialog.choose_courses()
+        self.assertEqual(
+            fd.askdirectory.call_args.kwargs["initialdir"],
+            str(resolved))
+        dialog.courses_var.set.assert_not_called()
+        dialog.save_settings.assert_not_called()
+
+    def test_browse_ignores_a_resolved_folder_that_is_gone(self):
+        dialog = self.make_dialog(
+            (str(self.base / "gone"), "setting"))
+        with mock.patch(
+                "itgmania_library.data_paths_dialog.filedialog") as fd:
+            fd.askdirectory.return_value = ""
+            dialog.choose_courses()
+        self.assertNotIn(
+            "initialdir", fd.askdirectory.call_args.kwargs)
+
+    def test_load_succeeds_with_courses_empty_or_nowhere(self):
+        cache_dir = self.base / "Cache" / "Songs"
+        cache_dir.mkdir(parents=True)
+        stats_file = self.base / "Stats.xml"
+        stats_file.write_text("<Stats/>")
+        for courses in ("", str(self.base / "gone")):
+            with self.subTest(courses=courses):
+                dialog = object.__new__(DataPathsDialog)
+                dialog.cache_var = Mock(
+                    get=Mock(return_value=str(cache_dir)))
+                dialog.stats_var = Mock(
+                    get=Mock(return_value=str(stats_file)))
+                dialog.courses_var = Mock(
+                    get=Mock(return_value=courses))
+                dialog.load_callback = Mock()
+                dialog._data_paths_window = None
+                dialog._load()
+                dialog.load_callback.assert_called_once_with()
 
 
 if __name__ == "__main__":

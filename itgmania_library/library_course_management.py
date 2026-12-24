@@ -1,0 +1,183 @@
+"""The courses folder: where it is, and what course files it holds.
+
+Tk-free companion to the Manage courses dialog
+(course_management_dialog.py), Proposal 0040 stage 1: resolving the
+one selected courses folder from the setting and the known library
+paths, and scanning it for course files the way the game lists them
+(the folder itself plus exactly one level of group folders).
+Nothing here writes: rename, duplicate, and delete are stage 2.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import os
+from pathlib import Path
+
+from itgmania_library.library_course import parse_course_document
+
+
+@dataclasses.dataclass(frozen=True)
+class CourseFile:
+    """One .crs file found by the scan, readable or not.
+
+    path:        the full path, as a string
+    group:       the immediate group folder's name, "" at the root
+    filename:    the file's name, extension spelled as on disk
+    title:       the parsed #COURSE title, the filename stem when
+                 the title is blank, the filename itself when the
+                 file could not be read as a course
+    entry_count: the number of entries, None when not readable
+    status:      "ok", "unreadable", "not-a-course", or "not-utf8"
+    """
+
+    path: str
+    group: str
+    filename: str
+    title: str
+    entry_count: int | None
+    status: str
+
+
+@dataclasses.dataclass(frozen=True)
+class CourseScan:
+    """The result of scanning one courses folder.
+
+    files:          the course files found, sorted for display
+    reason:         why nothing could be listed (the folder is
+                    missing, not a folder, or unreadable), or None
+                    when the folder was scanned
+    skipped_groups: group folders that could not be read; the rest
+                    of the folder is still listed
+    """
+
+    files: tuple
+    reason: str | None = None
+    skipped_groups: tuple = ()
+
+
+def resolve_courses_dir(setting, cache_dir, install_root):
+    """The selected courses folder and where it came from.
+
+    Returns (path, source) with source "setting", "cache",
+    "install", or (None, None) when no folder was found
+    (Proposal 0040, section 3). An explicit setting wins and is
+    returned even when it does not exist: a chosen folder that has
+    gone missing is reported honestly, never silently replaced by
+    a derived one. Empty derives, in order: the user-data Courses
+    folder beside the cache (the cache path's grandparent plus
+    "Courses", only when the cache path ends in Cache/Songs, so an
+    arbitrary cache path does not manufacture a root two levels
+    up), then the install folder's Courses, only when the install
+    root is known by provenance. A derived candidate must exist.
+    The user-data folder comes first because that is where the
+    game mounts the writable /Courses on a normal install and
+    where the user's own courses accumulate.
+    """
+    chosen = str(setting).strip() if setting else ""
+    if chosen:
+        return chosen, "setting"
+    if cache_dir:
+        cache_path = Path(str(cache_dir).strip())
+        if (cache_path.name.casefold() == "songs"
+                and cache_path.parent.name.casefold() == "cache"):
+            candidate = cache_path.parent.parent / "Courses"
+            if candidate.is_dir():
+                return str(candidate), "cache"
+    if install_root:
+        candidate = Path(str(install_root)) / "Courses"
+        if candidate.is_dir():
+            return str(candidate), "install"
+    return None, None
+
+
+def scan_courses(root):
+    """The course files under one courses folder (Proposal 0040).
+
+    Mirrors the engine's listing: *.crs files (extension
+    case-insensitive) in the folder itself and in each immediate
+    group folder, never deeper. Each file is read and parsed for
+    its title and entry count; a file that cannot be read or
+    parsed is still listed, with its status, because management
+    must be able to see a broken course. Sorting is group (the
+    root group first), then title, then filename, all casefolded.
+    """
+    if not root:
+        return CourseScan((), reason="No courses folder was found.")
+    root_path = Path(str(root))
+    if not root_path.exists():
+        return CourseScan(
+            (), reason=f"The courses folder does not exist: {root}")
+    if not root_path.is_dir():
+        return CourseScan(
+            (), reason=f"The courses folder is not a folder: {root}")
+    try:
+        root_entries = list(os.scandir(root_path))
+    except OSError as exc:
+        return CourseScan(
+            (), reason=f"The courses folder could not be read: {exc}")
+    found = []
+    skipped = []
+    for entry in root_entries:
+        if _is_course_filename(entry.name) and _is_file(entry):
+            found.append(_course_file(entry.path, ""))
+    for entry in root_entries:
+        if not _is_directory(entry):
+            continue
+        try:
+            group_entries = list(os.scandir(entry.path))
+        except OSError:
+            # One unreadable group folder does not hide the rest;
+            # the dialog names it from skipped_groups.
+            skipped.append(entry.name)
+            continue
+        for group_entry in group_entries:
+            if (_is_course_filename(group_entry.name)
+                    and _is_file(group_entry)):
+                found.append(
+                    _course_file(group_entry.path, entry.name))
+    found.sort(key=lambda course: (
+        bool(course.group), course.group.casefold(),
+        course.title.casefold(), course.filename.casefold(),
+        course.path.casefold()))
+    return CourseScan(tuple(found), skipped_groups=tuple(
+        sorted(skipped, key=str.casefold)))
+
+
+def _is_course_filename(name):
+    return name.casefold().endswith(".crs")
+
+
+def _is_file(entry):
+    try:
+        return entry.is_file()
+    except OSError:
+        return False
+
+
+def _is_directory(entry):
+    try:
+        return entry.is_dir()
+    except OSError:
+        return False
+
+
+def _course_file(path, group):
+    filename = os.path.basename(path)
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read()
+    except OSError:
+        return CourseFile(path, group, filename, filename, None,
+                          "unreadable")
+    try:
+        document, nodes = parse_course_document(data)
+    except UnicodeError:
+        return CourseFile(path, group, filename, filename, None,
+                          "not-utf8")
+    except ValueError:
+        return CourseFile(path, group, filename, filename, None,
+                          "not-a-course")
+    title = document.title.strip() or Path(filename).stem
+    return CourseFile(path, group, filename, title, len(nodes),
+                      "ok")
