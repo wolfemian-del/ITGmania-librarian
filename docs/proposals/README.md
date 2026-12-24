@@ -50,4 +50,4 @@ line in each file's header is the record; this index summarizes it.
 | [0037](0037-course-headers.md) | Course headers: a Course details dialog over the anchored segments | Accepted 2026-12-15 | PR #393 |
 | [0038](0038-course-entry-settings.md) | Per-entry course settings: an Entry settings dialog over the entry prefix and third field | Accepted 2026-12-16 | — |
 | [0039](0039-reload-effect-baseline.md) | Reload-proof effect baseline: saved queue plus replayed Applies, and settle entry classification first (#406, #407, #408) | Accepted 2026-12-21 | PR #409 |
-| [0040](0040-course-management.md) | Course management: a courses folder, a course list, and rename/duplicate/delete | Draft 2026-12-22 | — |
+| [0040](0040-course-management.md) | Course management: a courses folder, a course list, and rename/duplicate/delete | Accepted 2026-12-23 | — |
