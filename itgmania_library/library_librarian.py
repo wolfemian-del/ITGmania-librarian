@@ -1221,7 +1221,9 @@ class LibraryApp:
             "install_songs_dir": self._install_songs_dir_value(),
             "courses_dir": self._courses_dir_value(),
             "column_order": layout["column_order"],
-            "column_visibility": {column: variable.get() for column, variable in self.column_visibility.items()},
+            "column_visibility": {
+                column: variable.get()
+                for column, variable in self.column_visibility.items()},
             "column_widths": layout["column_widths"],
             "sort_keys": layout["sort_keys"],
             "show_distribution": self.show_distribution_panel.get(),

@@ -45,8 +45,8 @@ class HeaderTextTests(unittest.TestCase):
         self.assertIn("install folder", text)
         self.assertIn("that folder only", text)
         self.assertIn(
-            "Rename, Duplicate, and Delete are off", text)
-        self.assertIn("set it explicitly in Data paths", text)
+            "Rename, Duplicate, and Delete are not", text)
+        self.assertIn("set explicitly in Data paths", text)
 
     def test_no_folder(self):
         text = CourseManagementDialog._header_text(None, None)
@@ -131,6 +131,16 @@ class CourseManagementDialogLiveTests(unittest.TestCase):
         self.assertFalse(
             dialog._buttons["Set folder…"].winfo_ismapped())
 
+    def test_double_click_heading_does_not_open(self):
+        write_course(self.courses / "mine.crs", "Mine")
+        dialog = self.open_dialog()
+        dialog._tree.selection_set("0")
+        self.root.update()
+        event = type("E", (), {"y": 5})()
+        dialog._open_double_clicked(event)
+        self.assertEqual(self.opened, [])
+        self.assertTrue(dialog._window.winfo_exists())
+
     def test_open_closes_first_then_hands_over_the_path(self):
         path = write_course(self.courses / "mine.crs", "Mine")
         dialog = self.open_dialog()
@@ -189,7 +199,7 @@ class CourseManagementDialogLiveTests(unittest.TestCase):
         self.provider_result[0] = (str(self.courses), "install")
         dialog = self.open_dialog()
         self.assertIn(
-            "Rename, Duplicate, and Delete are off",
+            "Rename, Duplicate, and Delete are not",
             dialog._header_var.get())
         self.assertTrue(
             dialog._buttons["Set folder…"].winfo_ismapped())
@@ -199,7 +209,7 @@ class CourseManagementDialogLiveTests(unittest.TestCase):
         dialog.refresh()
         self.root.update()
         self.assertNotIn(
-            "are off", dialog._header_var.get())
+            "not available yet", dialog._header_var.get())
         self.assertFalse(
             dialog._buttons["Set folder…"].winfo_ismapped())
 
@@ -211,6 +221,8 @@ class CourseManagementDialogLiveTests(unittest.TestCase):
         self.assertIn("does not exist", dialog._status_var.get())
         self.assertEqual(
             str(dialog._buttons["Open"].cget("state")), "disabled")
+        self.assertTrue(
+            dialog._buttons["Set folder…"].winfo_ismapped())
 
     def test_unreadable_group_and_file_are_distinguished(self):
         (self.courses / "broken.crs").write_text(
@@ -248,6 +260,9 @@ class CourseManagementDialogLiveTests(unittest.TestCase):
         self.assertEqual(
             (window.winfo_width(), window.winfo_height()),
             (560, 360))
+        for text in ("Open", "Refresh", "Close", "Set folder…"):
+            self.assertTrue(
+                dialog._buttons[text].winfo_ismapped(), text)
         for text, button in dialog._buttons.items():
             if not button.winfo_ismapped():
                 continue

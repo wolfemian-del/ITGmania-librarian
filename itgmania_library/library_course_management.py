@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import stat
 from pathlib import Path
 
 from itgmania_library.library_course import parse_course_document
@@ -74,19 +75,19 @@ def resolve_courses_dir(setting, cache_dir, install_root):
     game mounts the writable /Courses on a normal install and
     where the user's own courses accumulate.
     """
-    chosen = str(setting).strip() if setting else ""
+    chosen = _trimmed_path(setting)
     if chosen:
         return chosen, "setting"
     if cache_dir:
-        cache_path = Path(str(cache_dir).strip())
+        cache_path = Path(_trimmed_path(cache_dir))
         if (cache_path.name.casefold() == "songs"
                 and cache_path.parent.name.casefold() == "cache"):
             candidate = cache_path.parent.parent / "Courses"
-            if candidate.is_dir():
+            if _is_dir(candidate):
                 return str(candidate), "cache"
     if install_root:
         candidate = Path(str(install_root)) / "Courses"
-        if candidate.is_dir():
+        if _is_dir(candidate):
             return str(candidate), "install"
     return None, None
 
@@ -105,10 +106,15 @@ def scan_courses(root):
     if not root:
         return CourseScan((), reason="No courses folder was found.")
     root_path = Path(str(root))
-    if not root_path.exists():
+    try:
+        root_stat = os.stat(root_path)
+    except FileNotFoundError:
         return CourseScan(
             (), reason=f"The courses folder does not exist: {root}")
-    if not root_path.is_dir():
+    except OSError as exc:
+        return CourseScan(
+            (), reason=f"The courses folder could not be read: {exc}")
+    if not stat.S_ISDIR(root_stat.st_mode):
         return CourseScan(
             (), reason=f"The courses folder is not a folder: {root}")
     try:
@@ -118,11 +124,14 @@ def scan_courses(root):
             (), reason=f"The courses folder could not be read: {exc}")
     found = []
     skipped = []
+    hidden = _hidden_course_names(root_entries)
+    root_entries = [e for e in root_entries
+                    if e.name.casefold() not in hidden]
     for entry in root_entries:
         if _is_course_filename(entry.name) and _is_file(entry):
             found.append(_course_file(entry.path, ""))
     for entry in root_entries:
-        if not _is_directory(entry):
+        if not _is_directory(entry) or _is_hidden_group(entry.name):
             continue
         try:
             group_entries = list(os.scandir(entry.path))
@@ -131,7 +140,10 @@ def scan_courses(root):
             # the dialog names it from skipped_groups.
             skipped.append(entry.name)
             continue
+        group_hidden = _hidden_course_names(group_entries)
         for group_entry in group_entries:
+            if group_entry.name.casefold() in group_hidden:
+                continue
             if (_is_course_filename(group_entry.name)
                     and _is_file(group_entry)):
                 found.append(
@@ -181,3 +193,57 @@ def _course_file(path, group):
     title = document.title.strip() or Path(filename).stem
     return CourseFile(path, group, filename, title, len(nodes),
                       "ok")
+
+
+def _trimmed_path(value):
+    """A typed path, trimmed only when trimming loses nothing.
+
+    Surrounding spaces are usually typing noise, but a folder
+    name may really end in a space on POSIX; keep the raw value
+    when it names an existing folder and the trimmed one does
+    not (or both do, preferring what was typed).
+    """
+    if not value:
+        return ""
+    raw = str(value)
+    trimmed = raw.strip()
+    if not trimmed:
+        return ""
+    if raw != trimmed and _is_dir(Path(raw)):
+        return raw
+    return trimmed
+
+
+def _is_dir(path):
+    """is_dir() that never raises on an inaccessible parent.
+
+    Path.is_dir() raises PermissionError before Python 3.14 when
+    a parent folder cannot be searched; a candidate the app
+    cannot stat is simply not a usable folder here.
+    """
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _hidden_course_names(entries):
+    """Names the game hides: ._* files and ignore- markers.
+
+    An ignore-foo.crs marker hides itself and foo.crs beside it
+    (engine FilenameDB); ._* resource-fork files are dropped.
+    """
+    hidden = set()
+    for entry in entries:
+        name = entry.name.casefold()
+        if name.startswith("._"):
+            hidden.add(name)
+        elif name.startswith("ignore-"):
+            hidden.add(name)
+            hidden.add(name[len("ignore-"):])
+    return hidden
+
+
+def _is_hidden_group(name):
+    lowered = name.casefold()
+    return lowered.endswith("cvs") or lowered.endswith(".svn")

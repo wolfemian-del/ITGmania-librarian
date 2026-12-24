@@ -72,6 +72,7 @@ class CourseManagementDialog:
         self._buttons = {}
         self._files = []
         self._source = None
+        self._folder_missing = False
 
     def open(self):
         """Open the dialog, modal over the builder window."""
@@ -101,6 +102,22 @@ class CourseManagementDialog:
             fill="x", padx=pad,
             pady=(scale_pixels(14, self.dpi_scale), gap))
 
+        # Bottom rows are packed before the expanding list, so
+        # at the minimum size the list shrinks instead of the
+        # buttons being pushed out of the window entirely.
+        button_row = tk.Frame(window, bg=theme.BG_WINDOW, padx=pad)
+        button_row.pack(
+            side="bottom", fill="x",
+            pady=(scale_pixels(12, self.dpi_scale),
+                  scale_pixels(16, self.dpi_scale)))
+        self._status_var = tk.StringVar(value="")
+        self._status_label = tk.Label(
+            window, textvariable=self._status_var, anchor="w",
+            justify="left", fg=theme.TEXT_MUTED,
+            bg=theme.BG_WINDOW, font=theme.FONT_SMALL,
+            wraplength=scale_pixels(720, self.dpi_scale))
+        self._status_label.pack(
+            side="bottom", fill="x", padx=pad, pady=(gap, 0))
         list_frame = tk.Frame(window, bg=theme.BG_WINDOW)
         list_frame.pack(fill="both", expand=True, padx=pad)
         self._tree = ttk.Treeview(
@@ -123,26 +140,14 @@ class CourseManagementDialog:
         self._tree.bind("<<TreeviewSelect>>",
                         lambda _event: self._refresh_buttons())
         self._tree.bind("<Double-Button-1>",
-                        lambda _event: self._open_selected())
+                        self._open_double_clicked)
         self._tree.bind("<Return>",
                         lambda _event: self._open_selected())
 
-        self._status_var = tk.StringVar(value="")
-        self._status_label = tk.Label(
-            window, textvariable=self._status_var, anchor="w",
-            justify="left", fg=theme.TEXT_MUTED,
-            bg=theme.BG_WINDOW, font=theme.FONT_SMALL,
-            wraplength=scale_pixels(720, self.dpi_scale))
-        self._status_label.pack(fill="x", padx=pad, pady=(gap, 0))
         # The header and status wrap to the window's width, so a
         # long folder path stays readable at the minimum size.
         window.bind("<Configure>", self._wrap_to_width)
 
-        button_row = tk.Frame(window, bg=theme.BG_WINDOW, padx=pad)
-        button_row.pack(
-            fill="x",
-            pady=(scale_pixels(12, self.dpi_scale),
-                  scale_pixels(16, self.dpi_scale)))
         self._buttons = {}
         # "Set folder…" is built always and shown only in the
         # states that offer it, so Refresh can reveal or hide it
@@ -202,6 +207,7 @@ class CourseManagementDialog:
         self._source = source
         self._header_var.set(self._header_text(path, source))
         scan = scan_courses(path) if path else None
+        self._folder_missing = bool(scan is not None and scan.reason)
         self._files = list(scan.files) if scan is not None else []
         self._tree.delete(*self._tree.get_children())
         for index, course in enumerate(self._files):
@@ -238,9 +244,10 @@ class CourseManagementDialog:
             # buttons land in stage 2.
             return (f"Courses folder: {path} (from your ITGmania "
                     "install folder). " + _ONE_FOLDER_NOTE
-                    + " Rename, Duplicate, and Delete are off for "
-                    "a folder found this way — set it explicitly "
-                    "in Data paths to enable them.")
+                    + " Rename, Duplicate, and Delete are not "
+                    "available yet; when they arrive they will "
+                    "stay off for a folder found this way until "
+                    "it is set explicitly in Data paths.")
         return ("No courses folder was found. Set one in Data "
                 "paths (File → Data paths…), and the courses in "
                 "it will be listed here.")
@@ -283,11 +290,20 @@ class CourseManagementDialog:
         # whose mutations are off until it is set explicitly.
         set_folder = self._buttons["Set folder…"]
         if (self._open_data_paths is not None
-                and self._source in (None, "install")):
-            if not set_folder.winfo_ismapped():
+                and (self._source in (None, "install")
+                     or self._folder_missing)):
+            try:
+                set_folder.pack_info()
+            except tk.TclError:
                 set_folder.pack(side="left")
         else:
             set_folder.pack_forget()
+
+    def _open_double_clicked(self, event):
+        # Only a double-click on a row opens it; a heading or
+        # empty space below the list must not open the selection.
+        if self._tree.identify_row(event.y):
+            self._open_selected()
 
     def _open_selected(self):
         """Close first, then hand the path to the builder.

@@ -22,6 +22,13 @@ from itgmania_library.library_sources import invalid_paths_note
 from itgmania_library.window_placement import WindowPlacement
 
 
+def _is_dir(path):
+    try:
+        return Path(path).is_dir()
+    except OSError:
+        return False
+
+
 class DataPathsDialog:
     """The dialog where the library paths are edited.
 
@@ -175,7 +182,16 @@ class DataPathsDialog:
             note.pack_forget()
 
     def close(self):
-        """Dismiss the Data paths dialog without loading."""
+        """Dismiss the Data paths dialog without loading.
+
+        Typed paths already apply for the rest of the session,
+        so they are saved on the way out too; otherwise a typed
+        or cleared Courses row (which has no Browse route back)
+        would silently revert on restart.
+        """
+        save = getattr(self, "save_settings", None)
+        if save is not None:
+            save()
         window = getattr(self, "_data_paths_window", None)
         if window is not None and window.winfo_exists():
             if window.grab_status():
@@ -285,7 +301,7 @@ class DataPathsDialog:
         options = {}
         provider = getattr(self, "_courses_dir_provider", None)
         resolved = provider()[0] if provider is not None else None
-        if resolved and Path(resolved).is_dir():
+        if resolved and _is_dir(resolved):
             options["initialdir"] = resolved
         path = filedialog.askdirectory(
             title="Select the Courses folder", **options)

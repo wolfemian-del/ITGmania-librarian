@@ -266,5 +266,47 @@ class ScanCoursesTests(unittest.TestCase):
         self.assertEqual(scan.skipped_groups, ())
 
 
+class Revision1PanelTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+
+    def test_inaccessible_candidate_does_not_raise(self):
+        cache = self.base / "Cache" / "Songs"
+        cache.mkdir(parents=True)
+        with mock.patch.object(
+                Path, "is_dir",
+                side_effect=PermissionError("denied")):
+            self.assertEqual(
+                resolve_courses_dir("", str(cache), None),
+                (None, None))
+
+    def test_inaccessible_root_reports_unreadable(self):
+        with mock.patch.object(
+                management.os, "stat",
+                side_effect=PermissionError("denied")):
+            scan = scan_courses(str(self.base))
+        self.assertIn("could not be read", scan.reason)
+
+    def test_game_hidden_files_and_groups_not_listed(self):
+        write_course(self.base / "x.crs", "X")
+        write_course(self.base / "ignore-x.crs", "Marker")
+        write_course(self.base / "._y.crs", "Fork")
+        write_course(self.base / "keep.crs", "Keep")
+        write_course(self.base / "GroupCVS" / "a.crs", "A")
+        write_course(self.base / "Group.svn" / "b.crs", "B")
+        names = [c.filename for c in scan_courses(
+            str(self.base)).files]
+        self.assertEqual(names, ["keep.crs"])
+
+    def test_trailing_space_folder_name_preserved(self):
+        spaced = self.base / "Courses "
+        spaced.mkdir()
+        self.assertEqual(
+            resolve_courses_dir(str(spaced), None, None),
+            (str(spaced), "setting"))
+
+
 if __name__ == "__main__":
     unittest.main()
