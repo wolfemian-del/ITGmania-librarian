@@ -365,6 +365,20 @@ class DataPathsCloseTests(unittest.TestCase):
         dialog.close()
         dialog.save_settings.assert_not_called()
 
+    def test_browse_then_cancel_restores_saved_required(self):
+        dialog = self.make(("good-cache", "good-stats", "", ""))
+        dialog._picker_saved = False
+        with mock.patch(
+                "itgmania_library.data_paths_dialog.filedialog") as fd:
+            fd.askopenfilename.return_value = "picked-stats"
+            dialog.choose_stats()
+        dialog.save_settings.reset_mock()
+        dialog.close()
+        self.assertEqual(dialog.stats_var.get(), "good-stats")
+        # Saved again after restoring, so the picked path does
+        # not survive in the settings file.
+        dialog.save_settings.assert_called_once()
+
     def test_load_close_keeps_required(self):
         dialog = self.make(("old", "old", "", ""))
         dialog.cache_var.set("new")

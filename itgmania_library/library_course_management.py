@@ -246,6 +246,7 @@ def _hidden_course_names(entries):
 
 
 def _is_hidden_group(name):
-    # CVSOrSVN: CVS is case-insensitive, .svn/.hg case-exact.
-    return (name.casefold().endswith("cvs")
-            or name.endswith(".svn") or name.endswith(".hg"))
+    # CVSOrSVN: CVS and .hg case-insensitive, .svn case-exact.
+    folded = name.casefold()
+    return (folded.endswith("cvs") or folded.endswith(".hg")
+            or name.endswith(".svn"))

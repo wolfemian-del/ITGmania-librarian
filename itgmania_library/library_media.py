@@ -269,7 +269,11 @@ def install_songs_dir_for_exe(exe_path):
     if root is None:
         return None
     candidate = Path(root) / "Songs"
-    return candidate if candidate.is_dir() else None
+    try:
+        return candidate if candidate.is_dir() else None
+    except OSError:
+        # Inaccessible parent raises pre-3.14; not a usable install.
+        return None
 
 
 def _install_root_from_registry():

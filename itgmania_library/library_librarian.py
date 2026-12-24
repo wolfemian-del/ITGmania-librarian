@@ -562,7 +562,8 @@ class LibraryApp:
             report_discarded_settings=self._report_discarded_settings,
             save_settings=self._save_settings,
             dialog=self._data_paths_dialog,
-            had_saved_paths="cache_dir" in saved or "stats_file" in saved,
+            had_saved_paths=bool(saved.get("cache_dir")
+                                 or saved.get("stats_file")),
             root=self.root)
         self._report_discarded_settings()
         self._loader.start()

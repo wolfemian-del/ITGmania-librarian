@@ -103,6 +103,7 @@ class DataPathsDialog:
         self._data_paths_form = None
         self._data_paths_popup_shown = False
         self._opened_paths = None
+        self._picker_saved = False
 
     def open(self, note=None):
         """Open the Data paths dialog — the one place the paths are edited.
@@ -119,6 +120,7 @@ class DataPathsDialog:
         self._opened_paths = (self.cache_var.get(), self.stats_var.get(),
                               self.install_songs_var.get(),
                               self.courses_var.get())
+        self._picker_saved = False
         window = tk.Toplevel(self.parent)
         self._data_paths_window = window
         window.title("Where is your library?")
@@ -204,7 +206,9 @@ class DataPathsDialog:
         restart. Load passes keep_required=True: it has already
         validated the typed required paths. Nothing is saved
         when nothing kept differs, so a first-run Cancel writes
-        no empty path keys.
+        no empty path keys. A required-path Browse saves at
+        once, so Cancel saves again after restoring, or the
+        picked path would survive in the settings file.
         """
         opened = getattr(self, "_opened_paths", None)
         if opened is not None:
@@ -214,11 +218,12 @@ class DataPathsDialog:
             current = (self.cache_var.get(), self.stats_var.get(),
                        self.install_songs_var.get(),
                        self.courses_var.get())
-            if current != opened:
+            if current != opened or getattr(self, "_picker_saved", False):
                 save = getattr(self, "save_settings", None)
                 if save is not None:
                     save()
             self._opened_paths = None
+            self._picker_saved = False
         window = getattr(self, "_data_paths_window", None)
         if window is not None and window.winfo_exists():
             if window.grab_status():
@@ -269,6 +274,7 @@ class DataPathsDialog:
         path = filedialog.askdirectory(title="Select the ITGmania Cache/Songs folder")
         if path:
             self.cache_var.set(path)
+            self._picker_saved = True
             self.save_settings()
 
     def choose_stats(self):
@@ -277,6 +283,7 @@ class DataPathsDialog:
                                                                                        ("All files", "*.*")])
         if path:
             self.stats_var.set(path)
+            self._picker_saved = True
             self.save_settings()
 
     def choose_install_songs(self):

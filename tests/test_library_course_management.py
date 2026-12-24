@@ -297,14 +297,21 @@ class Revision1PanelTests(unittest.TestCase):
         write_course(self.base / "._Group" / "g.crs", "G")
         write_course(self.base / "GroupCVS" / "a.crs", "A")
         write_course(self.base / "Group.svn" / "b.crs", "B")
-        write_course(self.base / "Group.SVN" / "c.crs", "C")
         write_course(self.base / "Group.hg" / "d.crs", "D")
+        write_course(self.base / "Other.HG" / "e.crs", "E")
+        expected = ["._y.crs", "g.crs", "keep.crs"]
+        if os.name != "nt":
+            # .SVN is kept (case-exact); on Windows it is the
+            # same folder as Group.svn, so it cannot coexist.
+            write_course(self.base / "Group.SVN" / "c.crs", "C")
+            expected.append("c.crs")
         names = sorted(c.filename for c in scan_courses(
             str(self.base)).files)
-        # ._* kept, .SVN kept (case-exact), .hg hidden.
-        self.assertEqual(
-            names, ["._y.crs", "c.crs", "g.crs", "keep.crs"])
+        # ._* kept; .svn case-exact; .hg/.HG hidden.
+        self.assertEqual(names, sorted(expected))
 
+    @unittest.skipIf(os.name == "nt",
+                     "Windows collapses trailing-space names")
     def test_trailing_space_folder_name_preserved(self):
         spaced = self.base / "Courses "
         spaced.mkdir()
