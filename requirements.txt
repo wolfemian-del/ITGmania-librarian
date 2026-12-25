@@ -3,7 +3,13 @@
 # them to their display size, which Tk's PhotoImage cannot do (it is PNG/GIF only and
 # subsamples by integer factors). matplotlib only adds the distribution charts in the
 # Distribution side panel, and pygame-ce only adds the song page's Play preview (without
-# it Play stays disabled and everything else works).
+# it Play stays disabled and everything else works). send2trash[nativelib]
+# is required for Manage courses' Recycle Bin delete (Proposal 0040
+# stage 2): the native library pulls in pywin32 on Windows, whose
+# IFileOperation path fails instead of silently destroying a file
+# permanently on a drive with no Recycle Bin. Without it Delete is
+# disabled with the reason shown; everything else works.
 Pillow>=12,<14
 matplotlib
 pygame-ce>=2.5.8
+send2trash[nativelib]

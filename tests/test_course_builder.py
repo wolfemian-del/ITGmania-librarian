@@ -3921,6 +3921,11 @@ class CourseBuilderManagementTests(unittest.TestCase):
         self.assertIs(kwargs["courses_dir_provider"], provider)
         self.assertEqual(
             kwargs["open_course"], builder._open_course_path)
+        builder._current_path = "/courses/mine.crs"
+        self.assertEqual(
+            kwargs["current_path"](), "/courses/mine.crs")
+        self.assertEqual(
+            kwargs["on_renamed"], builder._course_renamed)
         self.assertIs(
             kwargs["open_data_paths"], builder._open_data_paths)
         self.assertEqual(cls.return_value.open.call_count, 2)
@@ -3987,3 +3992,33 @@ class CourseBuilderManagementTests(unittest.TestCase):
             self.assertEqual(builder._current_path, str(path))
             self.assertEqual(len(builder.entries), 1)
             self.assertEqual(builder.title_var.get(), "Mine")
+    def test_renaming_open_course_moves_path_not_baselines(self):
+        """Proposal 0040 stage 2: the open course follows a
+        rename; baselines and dirty state are untouched, and
+        the next Save writes to the new name."""
+        with tempfile.TemporaryDirectory() as directory:
+            builder, courses = self._builder_with_courses(directory)
+            path = courses / "mine.crs"
+            path.write_bytes(
+                b"#COURSE:Mine;\n#SONG:Pack/Alpha:Hard:;\n")
+            mock_mb = Mock()
+            mock_mb.askyesno.return_value = True
+            with patch.object(course_builder, "messagebox", mock_mb):
+                builder._open_course_path(str(path))
+            baseline = builder._baseline_bytes
+            baseline_hash = builder._baseline_hash
+            identities = builder._baseline_identities
+            self.assertFalse(builder._is_dirty())
+            new_path = courses / "yours.crs"
+            path.rename(new_path)
+            builder._course_renamed(str(path), str(new_path))
+            self.assertEqual(builder._current_path, str(new_path))
+            self.assertIs(builder._baseline_bytes, baseline)
+            self.assertEqual(builder._baseline_hash, baseline_hash)
+            self.assertEqual(
+                builder._baseline_identities, identities)
+            self.assertFalse(builder._is_dirty())
+            # With no course open the callback does nothing.
+            builder._detach_document()
+            builder._course_renamed(str(new_path), str(path))
+            self.assertIsNone(builder._current_path)

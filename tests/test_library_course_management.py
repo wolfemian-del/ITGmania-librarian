@@ -1,6 +1,7 @@
-"""Tests for the courses-folder helpers (Proposal 0040 stage 1).
+"""Tests for the courses-folder helpers (Proposal 0040).
 
-Headless: derivation and scanning are Tk-free and run on
+Headless: derivation, scanning, and the stage 2 rename,
+duplicate, and delete operations are Tk-free and run on
 temporary directory trees.
 """
 
@@ -324,6 +325,312 @@ class Revision1PanelTests(unittest.TestCase):
             self.assertEqual(
                 resolve_courses_dir(str(spaced), None, None),
                 (str(spaced).strip(), "setting"))
+
+
+class CourseOperationTests(unittest.TestCase):
+    """Proposal 0040 stage 2: rename/duplicate/delete in the
+    Tk-free module, boundary revalidated before mutating."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "Courses"
+        self.root.mkdir()
+
+    def test_rename_keeps_extension_spelling_and_bytes(self):
+        path = write_course(self.root / "mine.CRS", "Mine")
+        before = path.read_bytes()
+        new = management.rename_course(
+            str(self.root), str(path), "yours")
+        self.assertEqual(new, str(self.root / "yours.CRS"))
+        self.assertFalse(path.exists())
+        self.assertEqual(Path(new).read_bytes(), before)
+
+    def test_rename_in_group_folder(self):
+        path = write_course(
+            self.root / "Group" / "mine.crs", "Mine")
+        new = management.rename_course(
+            str(self.root), str(path), "yours")
+        self.assertEqual(
+            new, str(self.root / "Group" / "yours.crs"))
+
+    def test_rename_validation_table(self):
+        path = write_course(self.root / "mine.crs", "Mine")
+        bad = ["", "   ", "a<b", "a>b", "a:b", 'a"b', "a/b",
+               "a\\b", "a|b", "a?b", "a*b", "a\tb", "name.",
+               "name ", "CON", "con.old", "PRN", "AUX", "NUL",
+               "COM1", "lpt9.txt", "._hidden", "ignore-mine",
+               "IGNORE-mine"]
+        for stem in bad:
+            with self.subTest(stem=stem):
+                with self.assertRaises(
+                        management.CourseManagementError):
+                    management.rename_course(
+                        str(self.root), str(path), stem)
+        self.assertTrue(path.exists())
+
+    def test_rename_collision_refused_bytes_unchanged(self):
+        path = write_course(self.root / "mine.crs", "Mine")
+        other = write_course(self.root / "yours.crs", "Yours")
+        before = other.read_bytes()
+        with self.assertRaises(management.CourseManagementError):
+            management.rename_course(
+                str(self.root), str(path), "yours")
+        self.assertTrue(path.exists())
+        self.assertEqual(other.read_bytes(), before)
+
+    @unittest.skipIf(os.name == "nt",
+                     "POSIX link primitive")
+    def test_rename_collision_created_after_validation(self):
+        # The destination appears between the pre-check and the
+        # primitive; os.link must refuse and keep its bytes.
+        path = write_course(self.root / "mine.crs", "Mine")
+        destination = self.root / "yours.crs"
+        real_link = os.link
+
+        def racing_link(source, dest):
+            Path(dest).write_bytes(b"racer")
+            return real_link(source, dest)
+
+        with mock.patch.object(
+                management.os, "link", racing_link):
+            with self.assertRaises(
+                    management.CourseManagementError):
+                management.rename_course(
+                    str(self.root), str(path), "yours")
+        self.assertTrue(path.exists())
+        self.assertEqual(destination.read_bytes(), b"racer")
+
+    def test_case_only_rename_changes_spelling(self):
+        path = write_course(self.root / "mine.crs", "Mine")
+        new = management.rename_course(
+            str(self.root), str(path), "Mine")
+        self.assertEqual(new, str(self.root / "Mine.crs"))
+        names = [entry.name for entry in os.scandir(self.root)]
+        self.assertEqual(names, ["Mine.crs"])
+
+    def test_rename_same_name_is_a_no_op(self):
+        path = write_course(self.root / "mine.crs", "Mine")
+        self.assertEqual(
+            management.rename_course(
+                str(self.root), str(path), "mine"),
+            str(path))
+        self.assertTrue(path.exists())
+
+    def test_vanished_source_reported(self):
+        path = write_course(self.root / "mine.crs", "Mine")
+        path.unlink()
+        for operation in (
+                lambda: management.rename_course(
+                    str(self.root), str(path), "yours"),
+                lambda: management.duplicate_course(
+                    str(self.root), str(path)),
+                lambda: management.delete_course(
+                    str(self.root), str(path))):
+            with self.assertRaises(
+                    management.CourseManagementError) as caught:
+                operation()
+            self.assertIn("no longer exists", str(caught.exception))
+
+    def test_outside_and_deep_targets_refused(self):
+        outside = write_course(
+            Path(self.tmp.name) / "outside.crs", "Outside")
+        deep = write_course(
+            self.root / "Group" / "Deep" / "deep.crs", "Deep")
+        not_course = self.root / "notes.txt"
+        not_course.write_text("x", encoding="utf-8")
+        for target in (outside, deep, not_course,
+                       self.root / ".." / "outside.crs"):
+            with self.subTest(target=target):
+                with self.assertRaises(
+                        management.CourseManagementError):
+                    management.duplicate_course(
+                        str(self.root), str(target))
+
+    def test_duplicate_naming_sequence_and_bytes(self):
+        path = write_course(self.root / "mine.crs", "Mine", 3)
+        first = management.duplicate_course(
+            str(self.root), str(path))
+        second = management.duplicate_course(
+            str(self.root), str(path))
+        self.assertEqual(
+            first, str(self.root / "mine (copy).crs"))
+        self.assertEqual(
+            second, str(self.root / "mine (copy 2).crs"))
+        self.assertEqual(
+            Path(first).read_bytes(), path.read_bytes())
+        self.assertEqual(
+            Path(second).read_bytes(), path.read_bytes())
+
+    def test_duplicate_in_group_stays_in_group(self):
+        path = write_course(
+            self.root / "Group" / "mine.crs", "Mine")
+        new = management.duplicate_course(
+            str(self.root), str(path))
+        self.assertEqual(
+            new, str(self.root / "Group" / "mine (copy).crs"))
+
+    def test_delete_sends_exactly_the_selected_file(self):
+        path = write_course(self.root / "mine.crs", "Mine")
+        other = write_course(self.root / "other.crs", "Other")
+        trashed = []
+        with mock.patch.object(
+                management, "_load_trash",
+                return_value=trashed.append):
+            management.delete_course(str(self.root), str(path))
+        self.assertEqual(trashed, [str(path)])
+        self.assertTrue(other.exists())
+
+    def test_delete_failure_reports_and_never_unlinks(self):
+        path = write_course(self.root / "mine.crs", "Mine")
+
+        def failing_trash(target):
+            raise OSError("no recycle bin on this volume")
+
+        with mock.patch.object(
+                management, "_load_trash",
+                return_value=failing_trash), \
+                mock.patch.object(os, "unlink") as unlink, \
+                mock.patch.object(os, "remove") as remove:
+            with self.assertRaises(
+                    management.CourseManagementError) as caught:
+                management.delete_course(
+                    str(self.root), str(path))
+        self.assertIn("Recycle Bin", str(caught.exception))
+        unlink.assert_not_called()
+        remove.assert_not_called()
+        self.assertTrue(path.exists())
+
+    def test_delete_unavailable_when_safe_backend_missing(self):
+        # The top-level package imports but the modern backend
+        # does not: Delete refuses, legacy never called.
+        path = write_course(self.root / "mine.crs", "Mine")
+        real_import = management.importlib.import_module
+
+        def guarded_import(name):
+            if name == "send2trash.win.modern":
+                raise ImportError("no pywin32")
+            return real_import(name)
+
+        with mock.patch.object(
+                management.os, "name", "nt"), \
+                mock.patch.object(
+                    management.importlib, "import_module",
+                    guarded_import):
+            reason = management.trash_unavailable_reason()
+            with self.assertRaises(
+                    management.CourseManagementError):
+                management.delete_course(
+                    str(self.root), str(path))
+        self.assertIn("Delete is unavailable", reason)
+        self.assertTrue(path.exists())
+
+    @unittest.skipIf(os.name == "nt",
+                     "symlink creation needs privilege there")
+    def test_symlinked_file_and_group_refused_but_listed(self):
+        real = write_course(
+            Path(self.tmp.name) / "real.crs", "Real")
+        link = self.root / "link.crs"
+        link.symlink_to(real)
+        outside_group = Path(self.tmp.name) / "OutsideGroup"
+        write_course(outside_group / "grouped.crs", "Grouped")
+        (self.root / "LinkedGroup").symlink_to(
+            outside_group, target_is_directory=True)
+        grouped = self.root / "LinkedGroup" / "grouped.crs"
+        names = [course.filename for course in scan_courses(
+            str(self.root)).files]
+        self.assertIn("link.crs", names)
+        self.assertIn("grouped.crs", names)
+        for target in (link, grouped):
+            for operation in (
+                    lambda t=target: management.rename_course(
+                        str(self.root), str(t), "yours"),
+                    lambda t=target: management.duplicate_course(
+                        str(self.root), str(t)),
+                    lambda t=target: management.delete_course(
+                        str(self.root), str(t))):
+                with self.assertRaises(
+                        management.CourseManagementError):
+                    operation()
+        self.assertTrue(real.exists())
+        self.assertTrue(
+            (outside_group / "grouped.crs").exists())
+
+    @unittest.skipIf(os.name == "nt",
+                     "symlink creation needs privilege there")
+    def test_group_linked_to_sibling_or_root_refused(self):
+        write_course(self.root / "Sibling" / "a.crs", "A")
+        (self.root / "Alias").symlink_to(
+            self.root / "Sibling", target_is_directory=True)
+        write_course(self.root / "root.crs", "Root")
+        (self.root / "RootAlias").symlink_to(
+            self.root, target_is_directory=True)
+        for target in (self.root / "Alias" / "a.crs",
+                       self.root / "RootAlias" / "root.crs"):
+            with self.subTest(target=target):
+                with self.assertRaises(
+                        management.CourseManagementError):
+                    management.duplicate_course(
+                        str(self.root), str(target))
+
+    @unittest.skipIf(os.name == "nt",
+                     "symlink creation needs privilege there")
+    def test_symlinked_root_allowed(self):
+        path = write_course(self.root / "mine.crs", "Mine")
+        linked_root = Path(self.tmp.name) / "LinkedCourses"
+        linked_root.symlink_to(
+            self.root, target_is_directory=True)
+        new = management.rename_course(
+            str(linked_root), str(linked_root / "mine.crs"),
+            "yours")
+        self.assertTrue(Path(new).exists())
+        self.assertFalse(path.exists())
+
+    def test_redirected_group_refused_by_containment(self):
+        # A junction lstats as a plain directory, so only the
+        # realpath containment formula refuses it; simulate the
+        # redirect where no junction can be made.
+        path = write_course(
+            self.root / "Group" / "mine.crs", "Mine")
+        real_realpath = os.path.realpath
+
+        def redirected(candidate):
+            if str(candidate).endswith("Group"):
+                return str(self.root / "Elsewhere")
+            return real_realpath(candidate)
+
+        with mock.patch.object(
+                management.os.path, "realpath", redirected):
+            with self.assertRaises(
+                    management.CourseManagementError):
+                management.duplicate_course(
+                    str(self.root), str(path))
+        self.assertFalse(
+            (self.root / "Group" / "mine (copy).crs").exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows junction")
+    def test_junctioned_group_refused(self):
+        import subprocess
+        outside = Path(self.tmp.name) / "OutsideGroup"
+        write_course(outside / "grouped.crs", "Grouped")
+        junction = self.root / "JunctionGroup"
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(junction),
+             str(outside)],
+            check=True, capture_output=True)
+        with self.assertRaises(management.CourseManagementError):
+            management.duplicate_course(
+                str(self.root),
+                str(junction / "grouped.crs"))
+        self.assertTrue((outside / "grouped.crs").exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows backend pin")
+    def test_send2trash_modern_backend_imports(self):
+        # After pip install -r requirements.txt the safe
+        # backend must import on Windows (Proposal 0040, §6).
+        from send2trash.win.modern import send2trash
+        self.assertTrue(callable(send2trash))
+        self.assertIsNone(management.trash_unavailable_reason())
 
 
 if __name__ == "__main__":

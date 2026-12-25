@@ -1,6 +1,6 @@
 # ITGmania Librarian
 
-A small Windows-friendly desktop app for browsing ITGmania cached charts alongside a player's `Stats.xml` — in the flat chart table or the Pack/Series view, which groups songs by series and pack. Double-click any chart to open its song page, and select charts to build a course file. It runs on Python's standard library (including Tkinter) plus Pillow, so install the requirements first (`pip install -r requirements.txt`). Two optional packages add features (see the [user guide](docs/USER_GUIDE.md#run)): `matplotlib` adds the distribution charts, and `pygame-ce` adds the song page's Play preview.
+A small Windows-friendly desktop app for browsing ITGmania cached charts alongside a player's `Stats.xml` — in the flat chart table or the Pack/Series view, which groups songs by series and pack. Double-click any chart to open its song page, and select charts to build a course file. It runs on Python's standard library (including Tkinter) plus Pillow and `send2trash` (for Recycle Bin course deletion), so install the requirements first (`pip install -r requirements.txt`). Two optional packages add features (see the [user guide](docs/USER_GUIDE.md#run)): `matplotlib` adds the distribution charts, and `pygame-ce` adds the song page's Play preview.
 
 ![The library window, showing the song table with scores and grades](docs/images/main-window.png)
 
@@ -13,12 +13,12 @@ The screenshot above is a Linux render of the main window with a small synthetic
 - See your scores, grades, favorites, and the machine's best beside each chart, and switch profiles without re-parsing the cache.
 - Click distribution-chart bars (Meter, Difficulty, BPM) to filter the table.
 - Open a song page with its artwork, music preview, and every chart's scores.
-- Queue charts and build a `.CRS` course file, open an existing course to edit it, append to one, or browse the courses in your Courses folder.
+- Queue charts and build a `.CRS` course file, open an existing course to edit it, append to one, or manage the courses in your Courses folder — open, rename, duplicate, or send one to the Recycle Bin.
 - Export the full library to CSV.
 
 ## Run
 
-Install Python 3.10 or newer with Tcl/Tk, then install the requirements — one command, which installs Pillow and the two optional packages:
+Install Python 3.10 or newer with Tcl/Tk, then install the requirements — one command, which installs Pillow, `send2trash`, and the two optional packages:
 
 ```powershell
 pip install -r requirements.txt

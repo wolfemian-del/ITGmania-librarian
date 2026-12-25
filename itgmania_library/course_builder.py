@@ -2491,8 +2491,26 @@ class CourseBuilder:
             return path
         return None
 
+    def _course_renamed(self, old_path, new_path):
+        """The open course was renamed in Manage courses.
+
+        Only the current path and heading move; baselines,
+        bytes, and dirty state are untouched, because the
+        file's contents did not change (Proposal 0040,
+        section 4.4). The next Save writes to the new name
+        under the usual external-change check.
+        """
+        # The dialog compared before the operation (samefile,
+        # so a symlinked root still recognised the open
+        # course); after the rename the old path is gone and
+        # that comparison cannot be repeated here.
+        if not getattr(self, "_current_path", None):
+            return
+        self._current_path = new_path
+        self._update_heading_and_save_button()
+
     def open_course_management(self):
-        """Open Manage courses… (Proposal 0040 stage 1).
+        """Open Manage courses… (Proposal 0040).
 
         The dialog is built lazily on first use, supplying this
         builder's own methods as its callbacks; it holds no
@@ -2509,6 +2527,9 @@ class CourseBuilder:
                 dpi_scale=self._dpi_scale,
                 courses_dir_provider=provider,
                 open_course=self._open_course_path,
+                current_path=lambda: getattr(
+                    self, "_current_path", None),
+                on_renamed=self._course_renamed,
                 open_data_paths=getattr(
                     self, "_open_data_paths", None))
             self._management_dialog = dialog
