@@ -23,6 +23,9 @@ except ImportError:
 
 from itgmania_library import row_tints
 from itgmania_library import theme
+from itgmania_library.course_management_dialog import (
+    CourseManagementDialog,
+)
 from itgmania_library.library_course import (
     CourseDetails,
     EntrySettings,
@@ -95,6 +98,15 @@ class CourseBuilder:
     chart_picks:        () -> (type_picks, difficulty_picks) from the filter
     chart_choices:      () -> (types, difficulties) for the ask dialog
     display_order_rows: () -> every library row in table sort order
+
+    The Proposal 0040 inputs follow the same rule: a missing
+    courses_dir_provider disables Manage courses… rather than
+    removing it, and the pickers start wherever they last were.
+    courses_dir_provider: () -> (path, source), the resolved
+                        courses folder, evaluated at click time
+    open_data_paths:    () -> None, or None; handed to the Manage
+                        courses dialog for its "Set folder…"
+                        affordance
     """
 
     # The display scale factor (1.0 at 100% DPI): bare instances in tests
@@ -104,7 +116,8 @@ class CourseBuilder:
     def __init__(self, parent, status, button_factory, selected_rows, library_rows,
                  saved_geometry=None, report_geometry=None, dpi_scale=1.0, *,
                  filtered_rows=None, playlist_names=None, playlist_records=None,
-                 chart_picks=None, chart_choices=None, display_order_rows=None):
+                 chart_picks=None, chart_choices=None, display_order_rows=None,
+                 courses_dir_provider=None, open_data_paths=None):
         self.parent = parent
         self._status = status
         self._button = button_factory
@@ -116,6 +129,11 @@ class CourseBuilder:
         self._chart_picks = chart_picks
         self._chart_choices = chart_choices
         self._display_order_rows = display_order_rows
+        self._courses_dir_provider = courses_dir_provider
+        self._open_data_paths = open_data_paths
+        # The Manage courses dialog, built lazily on first use
+        # against the builder window then open (Proposal 0040).
+        self._management_dialog = None
         # Window geometry memory (issue #25, proposal 0003, proposal 0016): the
         # geometry to restore on open, and the callback that receives a new one
         # when the owner has moved or resized the window. Both are optional;
@@ -382,9 +400,16 @@ class CourseBuilder:
         # selection-change binding exists for menu state. Split
         # from posting so tests can assert enablement without
         # tk_popup, which blocks on Windows until dismissed.
+        # Manage courses… follows its provider the same way
+        # (Proposal 0040): disabled, never removed, when the
+        # builder was built without one.
         selected = self._selected_indices() if self.tree else []
         self._course_menu.entryconfigure(
-            3, state="normal" if len(selected) == 1 else "disabled")
+            2, state="normal"
+            if getattr(self, "_courses_dir_provider", None)
+            is not None else "disabled")
+        self._course_menu.entryconfigure(
+            4, state="normal" if len(selected) == 1 else "disabled")
 
     def _popup_course_menu(self):
         self._refresh_course_menu_state()
@@ -419,6 +444,10 @@ class CourseBuilder:
         self._clear_effect_baseline()
         self._details = CourseDetails()
         self._entry_dialog = None
+        # The management dialog is parented to the builder window,
+        # which is recreated here, so it is rebuilt lazily against
+        # the new window (Proposal 0040).
+        self._management_dialog = None
 
         side_pad = scale_pixels(12, self._dpi_scale)
         self._heading_var = tk.StringVar(value="Build a new course")
@@ -532,6 +561,12 @@ class CourseBuilder:
             label="New course", command=self.new_course)
         self._course_menu.add_command(
             label="Open…", command=self.open_course)
+        self._course_menu.add_command(
+            label="Manage courses…",
+            command=self.open_course_management,
+            state="normal"
+            if self._courses_dir_provider is not None
+            else "disabled")
         self._course_menu.add_command(
             label="Course details…", command=self.open_course_details)
         self._course_menu.add_command(
@@ -2442,21 +2477,72 @@ class CourseBuilder:
         self.refresh_queue()
         self._set_dialog_status("New course.")
 
+    def _courses_initialdir(self):
+        """The resolved courses folder, for picker starting folders.
+
+        The folder when it exists, else None and the pickers
+        behave exactly as before Proposal 0040 (section 4.5).
+        """
+        provider = getattr(self, "_courses_dir_provider", None)
+        if provider is None:
+            return None
+        path, _source = provider()
+        if path and os.path.isdir(path):
+            return path
+        return None
+
+    def open_course_management(self):
+        """Open Manage courses… (Proposal 0040 stage 1).
+
+        The dialog is built lazily on first use, supplying this
+        builder's own methods as its callbacks; it holds no
+        builder reference. Without a provider the menu entry is
+        disabled and this does nothing.
+        """
+        provider = getattr(self, "_courses_dir_provider", None)
+        if provider is None:
+            return
+        dialog = getattr(self, "_management_dialog", None)
+        if dialog is None:
+            dialog = CourseManagementDialog(
+                parent=self.window, button_factory=self._button,
+                dpi_scale=self._dpi_scale,
+                courses_dir_provider=provider,
+                open_course=self._open_course_path,
+                open_data_paths=getattr(
+                    self, "_open_data_paths", None))
+            self._management_dialog = dialog
+        dialog.open()
+
     def open_course(self):
         """Open an existing .crs into the queue (Proposal 0036).
 
-        The file is read, parsed, and resolved into temporary state
-        first; only then is discarding the current queue/document
-        confirmed. A cancelled dialog, a cancelled confirmation, or a
-        failed open leaves everything exactly as it was.
+        The picker starts in the resolved courses folder when one
+        exists (Proposal 0040, section 4.5); the open itself is
+        _open_course_path, shared with Manage courses.
         """
+        options = {}
+        initialdir = self._courses_initialdir()
+        if initialdir is not None:
+            options["initialdir"] = initialdir
         path = filedialog.askopenfilename(
             parent=self.window, title="Open course",
             filetypes=[("ITGmania course files", "*.crs"),
                        ("All files", "*.*")],
+            **options,
         )
         if not path:
             return
+        self._open_course_path(path)
+
+    def _open_course_path(self, path):
+        """Open the course at path into the queue (Proposal 0036).
+
+        The file is read, parsed, and resolved into temporary state
+        first; only then is discarding the current queue/document
+        confirmed. A cancelled confirmation or a failed open
+        leaves everything exactly as it was.
+        """
         try:
             with open(path, "rb") as handle:
                 data = handle.read()
@@ -2587,9 +2673,16 @@ class CourseBuilder:
         options = {}
         if getattr(self, "_current_path", None):
             # Save-as starts in the open file's folder, not wherever
-            # the dialog last was (PR #392 panel).
+            # the dialog last was (PR #392 panel); that rule wins
+            # over the courses folder (Proposal 0040, section 4.5).
             options["initialdir"] = os.path.dirname(
                 os.path.abspath(self._current_path))
+        else:
+            # Save new starts in the resolved courses folder when
+            # one exists (Proposal 0040, section 4.5).
+            initialdir = self._courses_initialdir()
+            if initialdir is not None:
+                options["initialdir"] = initialdir
         path = filedialog.asksaveasfilename(
             parent=self.window, title=dialog_title,
             defaultextension=".crs",
@@ -2683,9 +2776,14 @@ class CourseBuilder:
             return
         if not self.validate(prompt_always=True):
             return
+        options = {}
+        initialdir = self._courses_initialdir()
+        if initialdir is not None:
+            options["initialdir"] = initialdir
         path = filedialog.askopenfilename(
             parent=self.window, title="Choose course to append to",
             filetypes=[("ITGmania course files", "*.crs"), ("All files", "*.*")],
+            **options,
         )
         if not path:
             return

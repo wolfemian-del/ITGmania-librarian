@@ -612,6 +612,16 @@ class FindInstallSongsDirTests(unittest.TestCase):
             media.find_install_songs_dir(str(exe), common_roots=[]),
             (None, None))
 
+    def test_exe_under_inaccessible_parent_returns_none(self):
+        # Pre-3.14 is_dir() raises PermissionError on an
+        # inaccessible parent; that is not a usable install,
+        # not a crash (Claude, Revision 2/3).
+        exe = self.base / "locked" / "Program" / "ITGmania.exe"
+        with mock.patch.object(
+                Path, "is_dir", side_effect=PermissionError):
+            self.assertIsNone(
+                media.install_songs_dir_for_exe(str(exe)))
+
     def test_saved_setting_non_exe_file_does_not_derive_a_songs_folder(self):
         songs = self.base / "Songs"
         songs.mkdir()

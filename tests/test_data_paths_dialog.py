@@ -2,10 +2,11 @@
 
 Headless: the dialog is built bare or with Mock widgets, so these run
 without a display. The live dialog tests stay in
-tests/test_library_librarian.py — the windows-ui job runs exactly two test
-files, and a new file would need a workflow edit only the owner can make.
+tests/test_library_librarian.py, which the windows-ui job runs; this
+file is covered by the ubuntu jobs, which run the whole suite.
 """
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -24,7 +25,7 @@ class DataPathsPopupTests(unittest.TestCase):
     def make_dialog(cache_dir, stats_file):
         dialog = DataPathsDialog(
             parent=Mock(), cache_var=Mock(), stats_var=Mock(),
-            install_songs_var=Mock(),
+            install_songs_var=Mock(), courses_var=Mock(),
             load_callback=Mock(), save_settings=Mock(),
             button_factory=Mock(), entry_factory=Mock(), dpi_scale=1.0,
             paths_match_loaded=Mock(return_value=True))
@@ -243,6 +244,252 @@ class ChooseInstallSongsTests(unittest.TestCase):
         dialog.install_songs_var.set.assert_not_called()
         dialog.save_settings.assert_not_called()
         dialog.set_note.assert_not_called()
+
+
+class ChooseCoursesTests(unittest.TestCase):
+    """choose_courses (Proposal 0040): Browse stores the pick and
+    starts in the currently resolved folder when one exists;
+    cancelling changes nothing; Load never requires the row."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+
+    @staticmethod
+    def make_dialog(provider_result=(None, None)):
+        dialog = object.__new__(DataPathsDialog)
+        dialog.courses_var = Mock()
+        dialog.save_settings = Mock()
+        dialog._courses_dir_provider = Mock(
+            return_value=provider_result)
+        return dialog
+
+    def test_picking_a_folder_stores_it_and_saves(self):
+        courses = self.base / "Courses"
+        courses.mkdir()
+        dialog = self.make_dialog()
+        with mock.patch(
+                "itgmania_library.data_paths_dialog.filedialog") as fd:
+            fd.askdirectory.return_value = str(courses)
+            dialog.choose_courses()
+        dialog.courses_var.set.assert_called_once_with(str(courses))
+        dialog.save_settings.assert_called_once_with()
+        # No resolved folder: no initialdir is passed.
+        self.assertNotIn(
+            "initialdir", fd.askdirectory.call_args.kwargs)
+
+    def test_browse_starts_in_the_resolved_folder(self):
+        resolved = self.base / "Derived"
+        resolved.mkdir()
+        dialog = self.make_dialog((str(resolved), "cache"))
+        with mock.patch(
+                "itgmania_library.data_paths_dialog.filedialog") as fd:
+            fd.askdirectory.return_value = ""
+            dialog.choose_courses()
+        self.assertEqual(
+            fd.askdirectory.call_args.kwargs["initialdir"],
+            str(resolved))
+        dialog.courses_var.set.assert_not_called()
+        dialog.save_settings.assert_not_called()
+
+    def test_browse_ignores_a_resolved_folder_that_is_gone(self):
+        dialog = self.make_dialog(
+            (str(self.base / "gone"), "setting"))
+        with mock.patch(
+                "itgmania_library.data_paths_dialog.filedialog") as fd:
+            fd.askdirectory.return_value = ""
+            dialog.choose_courses()
+        self.assertNotIn(
+            "initialdir", fd.askdirectory.call_args.kwargs)
+
+    def test_load_succeeds_with_courses_empty_or_nowhere(self):
+        cache_dir = self.base / "Cache" / "Songs"
+        cache_dir.mkdir(parents=True)
+        stats_file = self.base / "Stats.xml"
+        stats_file.write_text("<Stats/>")
+        for courses in ("", str(self.base / "gone")):
+            with self.subTest(courses=courses):
+                dialog = object.__new__(DataPathsDialog)
+                dialog.cache_var = Mock(
+                    get=Mock(return_value=str(cache_dir)))
+                dialog.stats_var = Mock(
+                    get=Mock(return_value=str(stats_file)))
+                dialog.courses_var = Mock(
+                    get=Mock(return_value=courses))
+                dialog.load_callback = Mock()
+                dialog._data_paths_window = None
+                dialog._load()
+                dialog.load_callback.assert_called_once_with()
+
+
+
+class _Var:
+    def __init__(self, value=""):
+        self.value = value
+        self.set_calls = 0
+
+    def get(self):
+        return self.value
+
+    def set(self, value):
+        self.set_calls += 1
+        self.value = value
+
+
+class DataPathsCloseTests(unittest.TestCase):
+    def make(self, opened):
+        dialog = object.__new__(DataPathsDialog)
+        dialog.cache_var = _Var(opened[0])
+        dialog.stats_var = _Var(opened[1])
+        dialog.install_songs_var = _Var(opened[2])
+        dialog.courses_var = _Var(opened[3])
+        dialog.save_settings = Mock()
+        dialog._opened_paths = opened
+        dialog._data_paths_window = None
+        return dialog
+
+    def test_cancel_restores_required_keeps_optional(self):
+        dialog = self.make(("good-cache", "good-stats", "", ""))
+        dialog.cache_var.set("bad")
+        dialog.stats_var.set("")
+        dialog.courses_var.set("my-courses")
+        dialog.close()
+        self.assertEqual(dialog.cache_var.get(), "good-cache")
+        self.assertEqual(dialog.stats_var.get(), "good-stats")
+        self.assertEqual(dialog.courses_var.get(), "my-courses")
+        dialog.save_settings.assert_called_once()
+
+    def test_cancel_unchanged_saves_nothing(self):
+        dialog = self.make(("", "", "", ""))
+        dialog.close()
+        dialog.save_settings.assert_not_called()
+
+    def test_browse_then_cancel_restores_saved_required(self):
+        dialog = self.make(("good-cache", "good-stats", "", ""))
+        dialog._picker_saved = False
+        with mock.patch(
+                "itgmania_library.data_paths_dialog.filedialog") as fd:
+            fd.askopenfilename.return_value = "picked-stats"
+            dialog.choose_stats()
+        dialog.save_settings.reset_mock()
+        dialog.close()
+        self.assertEqual(dialog.stats_var.get(), "good-stats")
+        # Saved again after restoring, so the picked path does
+        # not survive in the settings file.
+        dialog.save_settings.assert_called_once()
+
+    def test_browse_then_cancel_keeps_originals_in_settings_file(self):
+        # End to end through a real settings file, for both
+        # required pickers: Browse saves the pick at once, so
+        # Cancel must save again after restoring, or the picked
+        # path survives on disk (Claude/ChatGPT-6, Revision 3).
+        for picker, dialog_method, key in (
+                ("askdirectory", "choose_cache", "cache_dir"),
+                ("askopenfilename", "choose_stats", "stats_file")):
+            with self.subTest(picker=picker), \
+                    tempfile.TemporaryDirectory() as tmp:
+                settings = Path(tmp) / "settings.json"
+                dialog = self.make(
+                    ("good-cache", "good-stats", "", ""))
+                dialog._picker_saved = False
+
+                def save():
+                    settings.write_text(json.dumps({
+                        "cache_dir": dialog.cache_var.get(),
+                        "stats_file": dialog.stats_var.get(),
+                    }))
+
+                dialog.save_settings = save
+                save()
+                with mock.patch(
+                        "itgmania_library.data_paths_dialog.filedialog"
+                ) as fd:
+                    getattr(fd, picker).return_value = "picked"
+                    getattr(dialog, dialog_method)()
+                self.assertEqual(
+                    json.loads(settings.read_text())[key], "picked")
+                dialog.close()
+                saved = json.loads(settings.read_text())
+                self.assertEqual(saved["cache_dir"], "good-cache")
+                self.assertEqual(saved["stats_file"], "good-stats")
+
+    def test_load_close_keeps_required(self):
+        dialog = self.make(("old", "old", "", ""))
+        dialog.cache_var.set("new")
+        dialog.close(keep_required=True)
+        self.assertEqual(dialog.cache_var.get(), "new")
+        dialog.save_settings.assert_called_once()
+
+
+    def test_cancel_unchanged_does_not_set_required_vars(self):
+        # A same-value set fires the loader's write trace and
+        # replaces the status line, so a no-edit Cancel must
+        # not set the required vars at all (Greptile, Rev 5).
+        dialog = self.make(("good-cache", "good-stats", "", ""))
+        dialog.close()
+        self.assertEqual(dialog.cache_var.set_calls, 0)
+        self.assertEqual(dialog.stats_var.set_calls, 0)
+        dialog.save_settings.assert_not_called()
+
+    def test_optional_browse_then_cancel_discards_typed_required(self):
+        # An optional-path Browse saves all four live values,
+        # so picking the already-configured Courses folder
+        # after typing a bad Cache must not leave the typed
+        # path on disk when Cancel restores it (Greptile).
+        dialog = self.make(
+            ("good-cache", "good-stats", "", "my-courses"))
+        dialog._picker_saved = False
+        dialog.cache_var.set("typed-bad")
+        with mock.patch(
+                "itgmania_library.data_paths_dialog.filedialog") as fd:
+            fd.askdirectory.return_value = "my-courses"
+            dialog.choose_courses()
+        dialog.save_settings.reset_mock()
+        dialog.close()
+        self.assertEqual(dialog.cache_var.get(), "good-cache")
+        dialog.save_settings.assert_called_once()
+
+    def test_install_browse_then_cancel_discards_typed_required(self):
+        # Same rule through the Install Songs folder picker.
+        with tempfile.TemporaryDirectory() as tmp:
+            songs = Path(tmp) / "Songs"
+            songs.mkdir()
+            dialog = self.make(
+                ("good-cache", "good-stats", str(songs), ""))
+            dialog._picker_saved = False
+            dialog.stats_var.set("typed-bad")
+            with mock.patch(
+                    "itgmania_library.data_paths_dialog.filedialog"
+            ) as fd:
+                fd.askopenfilename.return_value = ""
+                fd.askdirectory.return_value = tmp
+                dialog.choose_install_songs()
+            dialog.save_settings.reset_mock()
+            dialog.close()
+            self.assertEqual(dialog.stats_var.get(), "good-stats")
+            dialog.save_settings.assert_called_once()
+
+
+    def test_install_exe_browse_then_cancel_discards_typed(self):
+        # The exe branch of the Install Songs picker saves the
+        # same way, so it carries the same Cancel rule.
+        dialog = self.make(
+            ("good-cache", "good-stats", "install-songs", ""))
+        dialog._picker_saved = False
+        dialog.cache_var.set("typed-bad")
+        with mock.patch(
+                "itgmania_library.data_paths_dialog.filedialog") as fd, \
+                mock.patch(
+                    "itgmania_library.data_paths_dialog"
+                    ".install_songs_dir_for_exe",
+                    return_value=Path("install-songs")):
+            fd.askopenfilename.return_value = "ITGmania.exe"
+            dialog.choose_install_songs()
+        dialog.save_settings.reset_mock()
+        dialog.close()
+        self.assertEqual(dialog.cache_var.get(), "good-cache")
+        dialog.save_settings.assert_called_once()
 
 
 if __name__ == "__main__":

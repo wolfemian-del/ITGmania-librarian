@@ -52,6 +52,9 @@ from itgmania_library import theme
 from itgmania_library.advanced_search import AdvancedSearch
 from itgmania_library.course_builder import CourseBuilder
 from itgmania_library.data_paths_dialog import DataPathsDialog
+from itgmania_library.library_course_management import (
+    resolve_courses_dir,
+)
 from itgmania_library.library_filter import (
     LibraryFilter,
     compute_choices,
@@ -373,6 +376,11 @@ class LibraryApp:
         self.install_songs_var = tk.StringVar(value=self.saved_settings.get(
             "install_songs_dir", ""))
         self._watch_install_songs()
+        # The Courses folder (Proposal 0040): empty means "derive
+        # it" from the cache path, then the install root. A
+        # settings file predating the key loads with "".
+        self.courses_var = tk.StringVar(value=self.saved_settings.get(
+            "courses_dir", ""))
         self.search_var = tk.StringVar()
         # The dropdown pick sets (proposal 0032), read from settings
         # here and handed to the filter in _build; the filter owns
@@ -522,11 +530,13 @@ class LibraryApp:
         self._data_paths_dialog = DataPathsDialog(
             self.root, self.cache_var, self.stats_var,
             getattr(self, "install_songs_var", None),
+            getattr(self, "courses_var", None),
             load_callback=self.load_data,
             save_settings=self._save_settings,
             button_factory=self._button, entry_factory=self._entry,
             dpi_scale=self._dpi_scale,
-            paths_match_loaded=self._paths_match_loaded)
+            paths_match_loaded=self._paths_match_loaded,
+            courses_dir_provider=self._courses_dir_provider)
 
     def _init_loader(self):
         """Build the loader, report discarded settings, and start the loader.
@@ -552,7 +562,8 @@ class LibraryApp:
             report_discarded_settings=self._report_discarded_settings,
             save_settings=self._save_settings,
             dialog=self._data_paths_dialog,
-            had_saved_paths="cache_dir" in saved or "stats_file" in saved,
+            had_saved_paths=bool(saved.get("cache_dir")
+                                 or saved.get("stats_file")),
             root=self.root)
         self._report_discarded_settings()
         self._loader.start()
@@ -662,7 +673,9 @@ class LibraryApp:
             chart_choices=lambda: compute_choices(
                 self._library_rows_for_course())[1:],
             display_order_rows=lambda: self._table.sorted_rows(
-                self._library_rows_for_course()))
+                self._library_rows_for_course()),
+            courses_dir_provider=self._courses_dir_provider,
+            open_data_paths=self.open_data_paths_dialog)
         # The Advanced Search component (advanced_search.py): it edits the search variable's
         # text through its field form; the Advanced… button below calls its open_dialog directly.
         self.advanced_search_geometry = self._valid_advanced_search_geometry(
@@ -1118,6 +1131,35 @@ class LibraryApp:
         """
         return self.install_songs_var.get()
 
+    def _courses_dir_value(self):
+        """The Courses folder to persist (Proposal 0040).
+
+        The dialog's variable, seeded the same way; a bare
+        instance in a test may not have built it, which reads as
+        the empty "derive it" value.
+        """
+        courses_var = getattr(self, "courses_var", None)
+        return courses_var.get() if courses_var is not None else ""
+
+    def _courses_dir_provider(self):
+        """The resolved (courses folder, source) at call time.
+
+        The shell owns this wiring (Proposal 0040, section 4.1):
+        computed from the path variables and the provenance-known
+        install root on every call, so editing Data paths takes
+        effect without a reload and nothing is cached.
+        """
+        cache_var = getattr(self, "cache_var", None)
+        install_var = getattr(self, "install_songs_var", None)
+        saved = (install_var.get().strip()
+                 if install_var is not None else "")
+        _songs_dir, install_root = find_install_songs_dir(
+            saved or None)
+        return resolve_courses_dir(
+            self._courses_dir_value(),
+            cache_var.get() if cache_var is not None else "",
+            install_root)
+
     def _sync_filter_controls(self):
         """Show the filter's pick sets in the filter-bar controls, silently.
 
@@ -1178,8 +1220,11 @@ class LibraryApp:
             "cache_dir": self.cache_var.get(),
             "stats_file": self.stats_var.get(),
             "install_songs_dir": self._install_songs_dir_value(),
+            "courses_dir": self._courses_dir_value(),
             "column_order": layout["column_order"],
-            "column_visibility": {column: variable.get() for column, variable in self.column_visibility.items()},
+            "column_visibility": {
+                column: variable.get()
+                for column, variable in self.column_visibility.items()},
             "column_widths": layout["column_widths"],
             "sort_keys": layout["sort_keys"],
             "show_distribution": self.show_distribution_panel.get(),

@@ -22,8 +22,22 @@ from itgmania_library.library_sources import invalid_paths_note
 from itgmania_library.window_placement import WindowPlacement
 
 
+def _is_dir(path):
+    try:
+        return Path(path).is_dir()
+    except OSError:
+        return False
+
+
+def _is_file(path):
+    try:
+        return Path(path).is_file()
+    except OSError:
+        return False
+
+
 class DataPathsDialog:
-    """The dialog where the two library paths are edited.
+    """The dialog where the library paths are edited.
 
     parent:             the root window, for the Toplevel
     cache_var:          the cache-path variable, shared with the app and
@@ -32,6 +46,8 @@ class DataPathsDialog:
     install_songs_var:  the install Songs-folder variable, shared the
                         same way; empty means "not set, discover it"
                         (Proposal 0025, D6)
+    courses_var:        the Courses-folder variable, shared the same
+                        way; empty means "derive it" (Proposal 0040)
     load_callback:      a zero-argument callable, invoked when the user
                         presses Load (today's load_data)
     save_settings:      callable, invoked when a path is chosen
@@ -42,6 +58,10 @@ class DataPathsDialog:
     paths_match_loaded: a zero-argument callable returning whether the
                         dialog's paths match the loaded snapshot's sources
                         (the loader's paths_match_loaded)
+    courses_dir_provider: () -> (path, source), the shell's resolved
+                        courses folder, for the Courses Browse
+                        starting folder; None starts wherever the
+                        folder dialog last was
     """
 
     # The dialog's note texts (UI redesign): the first-run note is the
@@ -60,18 +80,21 @@ class DataPathsDialog:
                                           "pick the ITGmania install folder, or a Songs folder.")
 
     def __init__(self, parent, cache_var, stats_var, install_songs_var,
-                 load_callback, save_settings, button_factory,
-                 entry_factory, dpi_scale, paths_match_loaded):
+                 courses_var, load_callback, save_settings,
+                 button_factory, entry_factory, dpi_scale,
+                 paths_match_loaded, *, courses_dir_provider=None):
         self.parent = parent
         self.cache_var = cache_var
         self.stats_var = stats_var
         self.install_songs_var = install_songs_var
+        self.courses_var = courses_var
         self.load_callback = load_callback
         self.save_settings = save_settings
         self.button_factory = button_factory
         self.entry_factory = entry_factory
         self.dpi_scale = dpi_scale
         self.paths_match_loaded = paths_match_loaded
+        self._courses_dir_provider = courses_dir_provider
         # The window and its note line while it is open, and whether the
         # first-run popup has already shown this session (it never reappears
         # after being dismissed).
@@ -79,6 +102,8 @@ class DataPathsDialog:
         self._data_paths_note = None
         self._data_paths_form = None
         self._data_paths_popup_shown = False
+        self._opened_paths = None
+        self._picker_saved = False
 
     def open(self, note=None):
         """Open the Data paths dialog — the one place the paths are edited.
@@ -86,17 +111,21 @@ class DataPathsDialog:
         Modal: a local grab keeps the main window unusable until the dialog is
         dismissed (Cancel, the X button, or Escape), so the app never sits
         behind an unanswered first-run question. The dialog does not remember
-        its geometry: it is a fixed small form, sized for three path rows.
+        its geometry: it is a fixed small form, sized for four path rows.
         """
         if self._data_paths_window is not None and self._data_paths_window.winfo_exists():
             self._data_paths_window.lift()
             self._data_paths_window.focus_force()
             return
+        self._opened_paths = (self.cache_var.get(), self.stats_var.get(),
+                              self.install_songs_var.get(),
+                              self.courses_var.get())
+        self._picker_saved = False
         window = tk.Toplevel(self.parent)
         self._data_paths_window = window
         window.title("Where is your library?")
         window.geometry(
-            WindowPlacement(self.parent, self.dpi_scale).geometry_for_open("560x300"))
+            WindowPlacement(self.parent, self.dpi_scale).geometry_for_open("560x340"))
         window.resizable(False, False)
         window.configure(bg=theme.BG_WINDOW)
         window.transient(self.parent)
@@ -121,6 +150,11 @@ class DataPathsDialog:
         # The install Songs folder is optional: empty means "discover it"
         # (Proposal 0025, D6), and Load never requires it.
         self._path_row(form, "Install Songs", self.install_songs_var, self.choose_install_songs)
+        # The Courses folder is optional the same way: empty means
+        # "derive it" (Proposal 0040), Load never requires it, and
+        # clearing the row returns to derivation.
+        self._path_row(form, "Courses", self.courses_var,
+                       self.choose_courses)
 
         btn_row = tk.Frame(window, bg=theme.BG_WINDOW, padx=scale_pixels(18, self.dpi_scale))
         btn_row.pack(fill="x", pady=(scale_pixels(14, self.dpi_scale), scale_pixels(16, self.dpi_scale)))
@@ -134,8 +168,8 @@ class DataPathsDialog:
         window.grab_set()
         # Focus the entry that needs an answer: the invalid side, or the cache
         # entry when both are missing or both are fine.
-        cache_ok = bool(self.cache_var.get()) and Path(self.cache_var.get()).is_dir()
-        stats_ok = bool(self.stats_var.get()) and Path(self.stats_var.get()).is_file()
+        cache_ok = bool(self.cache_var.get()) and _is_dir(self.cache_var.get())
+        stats_ok = bool(self.stats_var.get()) and _is_file(self.stats_var.get())
         target = stats_entry if cache_ok and not stats_ok else cache_entry
         target.focus_force()
 
@@ -160,8 +194,42 @@ class DataPathsDialog:
         else:
             note.pack_forget()
 
-    def close(self):
-        """Dismiss the Data paths dialog without loading."""
+    def close(self, keep_required=False):
+        """Dismiss the Data paths dialog without loading.
+
+        Cancel (including Escape and the X button) restores the
+        required Cache and Stats rows to their values when the
+        dialog opened, so an accidental edit cannot overwrite
+        good saved paths. Typed optional Install Songs and
+        Courses edits are kept and saved when they differ, so a
+        typed or cleared Courses row does not silently revert on
+        restart. Load passes keep_required=True: it has already
+        validated the typed required paths. Nothing is saved
+        when nothing kept differs, so a first-run Cancel writes
+        no empty path keys. Any Browse saves all four live
+        values at once, so Cancel saves again after restoring,
+        or a discarded typed path would survive in the
+        settings file. A required row already holding its
+        opened value is not set again: a same-value set still
+        fires the loader's write trace, which would replace
+        the current status line on a no-edit Cancel.
+        """
+        opened = getattr(self, "_opened_paths", None)
+        if opened is not None:
+            if not keep_required:
+                if self.cache_var.get() != opened[0]:
+                    self.cache_var.set(opened[0])
+                if self.stats_var.get() != opened[1]:
+                    self.stats_var.set(opened[1])
+            current = (self.cache_var.get(), self.stats_var.get(),
+                       self.install_songs_var.get(),
+                       self.courses_var.get())
+            if current != opened or getattr(self, "_picker_saved", False):
+                save = getattr(self, "save_settings", None)
+                if save is not None:
+                    save()
+            self._opened_paths = None
+            self._picker_saved = False
         window = getattr(self, "_data_paths_window", None)
         if window is not None and window.winfo_exists():
             if window.grab_status():
@@ -197,8 +265,8 @@ class DataPathsDialog:
             return
         if snapshot_loaded:
             return
-        cache_ok = bool(self.cache_var.get()) and Path(self.cache_var.get()).is_dir()
-        stats_ok = bool(self.stats_var.get()) and Path(self.stats_var.get()).is_file()
+        cache_ok = bool(self.cache_var.get()) and _is_dir(self.cache_var.get())
+        stats_ok = bool(self.stats_var.get()) and _is_file(self.stats_var.get())
         if cache_ok and stats_ok:
             return
         self._data_paths_popup_shown = True
@@ -212,6 +280,7 @@ class DataPathsDialog:
         path = filedialog.askdirectory(title="Select the ITGmania Cache/Songs folder")
         if path:
             self.cache_var.set(path)
+            self._picker_saved = True
             self.save_settings()
 
     def choose_stats(self):
@@ -220,6 +289,7 @@ class DataPathsDialog:
                                                                                        ("All files", "*.*")])
         if path:
             self.stats_var.set(path)
+            self._picker_saved = True
             self.save_settings()
 
     def choose_install_songs(self):
@@ -242,6 +312,7 @@ class DataPathsDialog:
             songs = install_songs_dir_for_exe(exe)
             if songs is not None:
                 self.install_songs_var.set(str(songs))
+                self._picker_saved = True
                 self.save_settings()
             else:
                 self.set_note(self._INSTALL_SONGS_INVALID_EXE_NOTE)
@@ -258,7 +329,28 @@ class DataPathsDialog:
         else:
             self.set_note(self._INSTALL_SONGS_INVALID_FOLDER_NOTE)
             return
+        self._picker_saved = True
         self.save_settings()
+
+    def choose_courses(self):
+        """Pick the Courses folder (Proposal 0040).
+
+        The picker starts in the currently resolved folder when
+        one exists — the derived folder included, so choosing the
+        folder the app already found is one click. Leaving the
+        row empty means "derive it".
+        """
+        options = {}
+        provider = getattr(self, "_courses_dir_provider", None)
+        resolved = provider()[0] if provider is not None else None
+        if resolved and _is_dir(resolved):
+            options["initialdir"] = resolved
+        path = filedialog.askdirectory(
+            title="Select the Courses folder", **options)
+        if path:
+            self.courses_var.set(path)
+            self._picker_saved = True
+            self.save_settings()
 
     def _path_row(self, parent, label, variable, command):
         row = tk.Frame(parent, bg=theme.BG_PANEL)
@@ -281,5 +373,5 @@ class DataPathsDialog:
         if not cache.is_dir() or not stats.is_file():
             self.set_note(invalid_paths_note(cache, stats))
             return
-        self.close()
+        self.close(keep_required=True)
         self.load_callback()

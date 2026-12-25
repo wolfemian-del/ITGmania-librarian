@@ -1274,6 +1274,45 @@ class LiveDataPathsDialogTests(unittest.TestCase):
         self.assertFalse(window.winfo_exists())
         self.assertIsNone(application._data_paths_dialog._data_paths_window)
 
+    def test_dialog_has_four_path_rows_including_courses(self):
+        # Proposal 0040 stage 1: the Courses row joins the three
+        # existing rows, bound to the shared courses variable, in
+        # the taller 560x340 window.
+        root = self.make_root()
+        _dir, cache_dir, _stats = self.make_settings()
+        cache_dir.mkdir(parents=True)
+        application = app.LibraryApp(root)
+        application.open_data_paths_dialog()
+        root.update_idletasks()
+        root.update()
+        window = application._data_paths_dialog._data_paths_window
+        # The canonical 560x340, scaled by the display factor:
+        # everything requested fits inside it.
+        self.assertGreaterEqual(
+            window.winfo_width(), window.winfo_reqwidth())
+        self.assertGreaterEqual(
+            window.winfo_height(), window.winfo_reqheight())
+        labels = [text for text in self.all_label_texts(window)
+                  if text]
+        self.assertEqual(labels, [
+            "Cache / Songs", "Player Stats.xml",
+            "Install Songs", "Courses"])
+
+        def entries(widget):
+            found = []
+            for child in widget.winfo_children():
+                if isinstance(child, app.tk.Entry):
+                    found.append(child)
+                found.extend(entries(child))
+            return found
+
+        rows = entries(window)
+        self.assertEqual(len(rows), 4)
+        rows[3].insert(0, "/my/courses")
+        self.assertEqual(
+            application.courses_var.get(), "/my/courses")
+        self.find_button(window, "Cancel").invoke()
+
     def test_dialog_is_modal_and_dismisses_with_escape(self):
         root = self.make_root()
         # Usable paths, so the deferred startup load does not open the
@@ -1368,8 +1407,8 @@ class LiveDataPathsDialogTests(unittest.TestCase):
         self.assertEqual(application._data_paths_dialog._data_paths_note.cget("text"), "")
         # And when the dialog opens with the paths already moved, the differ
         # note is there from the start, not only after a later edit.
-        application.cache_var.set("/somewhere/else")
         self.find_button(application._data_paths_dialog._data_paths_window, "Cancel").invoke()
+        application.cache_var.set("/somewhere/else")
         application.open_data_paths_dialog()
         self.assertEqual(application._data_paths_dialog._data_paths_note.cget("text"),
                          dialog.DataPathsDialog._DATA_PATHS_DIFFER_NOTE)
@@ -3362,8 +3401,13 @@ class StartupWiringTests(unittest.TestCase):
         self.assertIs(loaded.root, instance.root)
 
     def test_had_saved_paths_follows_the_saved_path_keys(self):
-        for saved, expected in (({}, False), ({"cache_dir": "x"}, True),
-                                ({"stats_file": "y"}, True)):
+        for saved, expected in (
+                ({}, False), ({"cache_dir": "x"}, True),
+                ({"stats_file": "y"}, True),
+                # Empty required keys beside a saved optional row
+                # are still a first run, not dead saved paths.
+                ({"cache_dir": "", "stats_file": "",
+                  "courses_dir": "z"}, False)):
             instance = self.make_shell(saved)
             instance._report_discarded_settings = Mock()
             instance._init_loader()
@@ -6891,6 +6935,7 @@ class LiveProfileSelectorTests(unittest.TestCase):
             # settings.json on disk still points at the old profile ...
             saved = json.loads(self.settings_path.read_text(encoding="utf-8"))
             self.assertEqual(saved["stats_file"], str(self.stats_a))
+
             # ... while the snapshot names the new one.
             result = application._snapshot_store.read(
                 str(self.cache_dir), str(self.stats_a))
@@ -7037,3 +7082,109 @@ class LiveProfileSelectorTests(unittest.TestCase):
             self.assertFalse(application._loader._switch_in_flight)
             saved = json.loads(self.settings_path.read_text(encoding="utf-8"))
             self.assertEqual(saved["stats_file"], str(self.stats_a))
+class CoursesDirShellTests(unittest.TestCase):
+    """Proposal 0040 stage 1: the courses_dir setting's seeding,
+    saving, and the shell's provider wiring."""
+
+    def make_instance(self, courses="", cache="", install=""):
+        instance = object.__new__(app.LibraryApp)
+        instance.courses_var = Mock(get=Mock(return_value=courses))
+        instance.cache_var = Mock(get=Mock(return_value=cache))
+        instance.install_songs_var = Mock(
+            get=Mock(return_value=install))
+        return instance
+
+    def test_courses_var_seeded_from_settings(self):
+        for saved, expected in (
+                ({"courses_dir": "/my/courses"}, "/my/courses"),
+                ({}, "")):
+            with self.subTest(saved=saved):
+                instance = object.__new__(app.LibraryApp)
+                instance.saved_settings = saved
+                fake_tk = Mock()
+                fake_tk.StringVar.side_effect = (
+                    lambda value="": Mock(
+                        get=Mock(return_value=value)))
+                fake_tk.BooleanVar.side_effect = (
+                    lambda value=False: Mock(
+                        get=Mock(return_value=value)))
+                with patch.object(app, "tk", fake_tk):
+                    instance._init_variables()
+                self.assertEqual(
+                    instance.courses_var.get(), expected)
+
+    def test_save_settings_writes_courses_dir(self):
+        with tempfile.TemporaryDirectory() as directory:
+            settings_path = Path(directory) / "settings.json"
+            instance = self.make_instance(courses="/my/courses")
+            instance.stats_var = Mock(
+                get=Mock(return_value="/stats.xml"))
+            instance.column_visibility = {
+                col: Mock(get=Mock(return_value=True))
+                for col in app.HEADERS}
+            instance._table = _mock_table()
+            instance.show_distribution_panel = Mock(
+                get=Mock(return_value=False))
+            instance.distribution_metric = Mock(
+                get=Mock(return_value="Meter"))
+            instance._filter = Mock(
+                pack_picks=Mock(return_value=frozenset()),
+                type_picks=Mock(return_value=frozenset()),
+                difficulty_picks=Mock(return_value=frozenset()),
+                playlist_picks=Mock(return_value=frozenset()))
+            instance.course_geometry = None
+            instance.advanced_search_geometry = None
+            instance.song_page_geometry = None
+            instance._settings_store = stores.SettingsStore(
+                settings_path)
+            instance._settings_store.load()
+            instance._save_settings()
+            saved = json.loads(
+                settings_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["courses_dir"], "/my/courses")
+
+    def test_provider_derives_from_cache_before_install(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            cache_dir = base / "user" / "Cache" / "Songs"
+            cache_dir.mkdir(parents=True)
+            user_courses = base / "user" / "Courses"
+            user_courses.mkdir()
+            install_root = base / "install"
+            (install_root / "Courses").mkdir(parents=True)
+            instance = self.make_instance(cache=str(cache_dir))
+            with patch.object(
+                    app, "find_install_songs_dir",
+                    return_value=(install_root / "Songs",
+                                  install_root)):
+                self.assertEqual(
+                    instance._courses_dir_provider(),
+                    (str(user_courses), "cache"))
+
+    def test_provider_uses_the_provenance_install_root(self):
+        with tempfile.TemporaryDirectory() as directory:
+            install_root = Path(directory) / "install"
+            (install_root / "Courses").mkdir(parents=True)
+            instance = self.make_instance(
+                install=str(install_root / "Songs"))
+            with patch.object(
+                    app, "find_install_songs_dir",
+                    return_value=(install_root / "Songs",
+                                  install_root)) as find:
+                self.assertEqual(
+                    instance._courses_dir_provider(),
+                    (str(install_root / "Courses"), "install"))
+            find.assert_called_once_with(
+                str(install_root / "Songs"))
+
+    def test_provider_setting_wins_and_nothing_found(self):
+        instance = self.make_instance(courses="/chosen/courses")
+        with patch.object(
+                app, "find_install_songs_dir",
+                return_value=(None, None)):
+            self.assertEqual(
+                instance._courses_dir_provider(),
+                ("/chosen/courses", "setting"))
+            instance.courses_var.get.return_value = ""
+            self.assertEqual(
+                instance._courses_dir_provider(), (None, None))
