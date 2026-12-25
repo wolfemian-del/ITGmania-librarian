@@ -2,8 +2,8 @@
 
 Headless: the dialog is built bare or with Mock widgets, so these run
 without a display. The live dialog tests stay in
-tests/test_library_librarian.py — the windows-ui job runs exactly two test
-files, and a new file would need a workflow edit only the owner can make.
+tests/test_library_librarian.py, which the windows-ui job runs; this
+file is covered by the ubuntu jobs, which run the whole suite.
 """
 
 import json

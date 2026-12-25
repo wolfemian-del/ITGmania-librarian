@@ -2,9 +2,9 @@
 
 The header wording is pinned headlessly; the list, Open, Refresh,
 and "Set folder…" behaviour runs live under Tk and skips without
-a display, so this file must be in the windows-ui CI job or those
-tests run nowhere in CI — the workflow edit is the owner's manual
-step, named in the implementation PR.
+a display, so this file is in the windows-ui CI job (added by the
+owner, since the app bot has no Workflows permission) or those tests
+would run nowhere in CI.
 """
 
 import os
