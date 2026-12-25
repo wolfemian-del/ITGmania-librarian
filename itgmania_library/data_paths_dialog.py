@@ -206,15 +206,21 @@ class DataPathsDialog:
         restart. Load passes keep_required=True: it has already
         validated the typed required paths. Nothing is saved
         when nothing kept differs, so a first-run Cancel writes
-        no empty path keys. A required-path Browse saves at
-        once, so Cancel saves again after restoring, or the
-        picked path would survive in the settings file.
+        no empty path keys. Any Browse saves all four live
+        values at once, so Cancel saves again after restoring,
+        or a discarded typed path would survive in the
+        settings file. A required row already holding its
+        opened value is not set again: a same-value set still
+        fires the loader's write trace, which would replace
+        the current status line on a no-edit Cancel.
         """
         opened = getattr(self, "_opened_paths", None)
         if opened is not None:
             if not keep_required:
-                self.cache_var.set(opened[0])
-                self.stats_var.set(opened[1])
+                if self.cache_var.get() != opened[0]:
+                    self.cache_var.set(opened[0])
+                if self.stats_var.get() != opened[1]:
+                    self.stats_var.set(opened[1])
             current = (self.cache_var.get(), self.stats_var.get(),
                        self.install_songs_var.get(),
                        self.courses_var.get())
@@ -306,6 +312,7 @@ class DataPathsDialog:
             songs = install_songs_dir_for_exe(exe)
             if songs is not None:
                 self.install_songs_var.set(str(songs))
+                self._picker_saved = True
                 self.save_settings()
             else:
                 self.set_note(self._INSTALL_SONGS_INVALID_EXE_NOTE)
@@ -322,6 +329,7 @@ class DataPathsDialog:
         else:
             self.set_note(self._INSTALL_SONGS_INVALID_FOLDER_NOTE)
             return
+        self._picker_saved = True
         self.save_settings()
 
     def choose_courses(self):
@@ -341,6 +349,7 @@ class DataPathsDialog:
             title="Select the Courses folder", **options)
         if path:
             self.courses_var.set(path)
+            self._picker_saved = True
             self.save_settings()
 
     def _path_row(self, parent, label, variable, command):

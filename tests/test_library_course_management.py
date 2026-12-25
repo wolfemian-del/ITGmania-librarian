@@ -300,9 +300,11 @@ class Revision1PanelTests(unittest.TestCase):
         write_course(self.base / "Group.hg" / "d.crs", "D")
         write_course(self.base / "Other.HG" / "e.crs", "E")
         expected = ["._y.crs", "g.crs", "keep.crs"]
-        if os.name != "nt":
-            # .SVN is kept (case-exact); on Windows it is the
-            # same folder as Group.svn, so it cannot coexist.
+        if not (self.base / "Group.SVN").exists():
+            # .SVN is kept (case-exact). Where Group.SVN already
+            # exists it is the same folder as Group.svn — a
+            # case-insensitive volume (Windows, default macOS) —
+            # so the two cannot coexist there.
             write_course(self.base / "Group.SVN" / "c.crs", "C")
             expected.append("c.crs")
         names = sorted(c.filename for c in scan_courses(
