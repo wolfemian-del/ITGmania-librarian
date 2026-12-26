@@ -3991,6 +3991,42 @@ class LibraryAppExitTests(unittest.TestCase):
         instance._close_app()
         instance.song_page.save_window_geometry.assert_not_called()
 
+    def test_approved_exit_closes_data_paths_before_geometry_saves(self):
+        # #417: the dialog edits the live path variables, so an
+        # approved exit dismisses it as Cancel before any
+        # geometry save can capture an unfinished required-path
+        # edit into settings.
+        instance = self.make_app(builder_answer=True)
+        instance._data_paths_dialog = Mock()
+        instance.advanced_search = Mock()
+        instance.song_page = Mock()
+        instance._save_main_window_geometry = Mock()
+        manager = Mock()
+        manager.attach_mock(instance.course_builder, "builder")
+        manager.attach_mock(instance._data_paths_dialog, "dialog")
+        manager.attach_mock(instance.advanced_search, "search")
+        manager.attach_mock(instance.song_page, "page")
+        manager.attach_mock(instance._save_main_window_geometry, "main")
+        manager.attach_mock(instance.root, "root")
+        instance._close_app()
+        names = [call[0] for call in manager.mock_calls]
+        self.assertEqual(names.count("dialog.close"), 1)
+        self.assertLess(names.index("builder.confirm_discard_for_app_exit"),
+                        names.index("dialog.close"))
+        for later in ("builder.save_window_geometry",
+                      "search.save_window_geometry",
+                      "page.save_window_geometry", "main", "root.destroy"):
+            self.assertLess(names.index("dialog.close"),
+                            names.index(later), later)
+
+    def test_cancelled_exit_does_not_touch_the_data_paths_dialog(self):
+        # An aborted exit leaves the dialog exactly as it was.
+        instance = self.make_app(builder_answer=False)
+        instance._data_paths_dialog = Mock()
+        instance._close_app()
+        instance._data_paths_dialog.close.assert_not_called()
+        instance.root.destroy.assert_not_called()
+
 
 class SongPageGeometrySettingsTests(unittest.TestCase):
     """The song page's remembered place in settings (Proposal 0016, D5)."""

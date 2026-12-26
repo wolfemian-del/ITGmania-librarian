@@ -103,7 +103,7 @@ class DataPathsDialog:
         self._data_paths_form = None
         self._data_paths_popup_shown = False
         self._opened_paths = None
-        self._picker_saved = False
+        self._saved_while_open = False
 
     def open(self, note=None):
         """Open the Data paths dialog — the one place the paths are edited.
@@ -120,7 +120,7 @@ class DataPathsDialog:
         self._opened_paths = (self.cache_var.get(), self.stats_var.get(),
                               self.install_songs_var.get(),
                               self.courses_var.get())
-        self._picker_saved = False
+        self._saved_while_open = False
         window = tk.Toplevel(self.parent)
         self._data_paths_window = window
         window.title("Where is your library?")
@@ -194,6 +194,27 @@ class DataPathsDialog:
         else:
             note.pack_forget()
 
+    def note_external_stats(self, stats_file):
+        """Rebase the opened Stats baseline on a profile switch (#416).
+
+        The dialog can be opened while a switch is in flight; the
+        delivery then sets stats_var and saves settings underneath
+        it. Without this, Cancel would restore the old profile's
+        Stats over the switch (or save nothing and leave a typed
+        Cache the delivery's save captured). Rebasing the opened
+        Stats entry makes Cancel keep the new profile's path, and
+        the saved-while-open flag makes it save once after
+        restoring, so the box and the settings file agree. A
+        typed Stats edit is overwritten by the delivery either
+        way. Nothing happens when the dialog is closed.
+        """
+        opened = getattr(self, "_opened_paths", None)
+        if opened is None:
+            return
+        self._opened_paths = (opened[0], stats_file,
+                              opened[2], opened[3])
+        self._saved_while_open = True
+
     def close(self, keep_required=False):
         """Dismiss the Data paths dialog without loading.
 
@@ -207,9 +228,13 @@ class DataPathsDialog:
         validated the typed required paths. Nothing is saved
         when nothing kept differs, so a first-run Cancel writes
         no empty path keys. Any Browse saves all four live
-        values at once, so Cancel saves again after restoring,
-        or a discarded typed path would survive in the
-        settings file. A required row already holding its
+        values at once, and a profile switch delivering while
+        the dialog is open saves too (note_external_stats
+        rebases the Stats baseline), so Cancel saves again
+        after restoring, or a discarded typed path would
+        survive in the settings file. Closing the app with
+        the dialog open dismisses it this same way (#417).
+        A required row already holding its
         opened value is not set again: a same-value set still
         fires the loader's write trace, which would replace
         the current status line on a no-edit Cancel.
@@ -224,12 +249,12 @@ class DataPathsDialog:
             current = (self.cache_var.get(), self.stats_var.get(),
                        self.install_songs_var.get(),
                        self.courses_var.get())
-            if current != opened or getattr(self, "_picker_saved", False):
+            if current != opened or getattr(self, "_saved_while_open", False):
                 save = getattr(self, "save_settings", None)
                 if save is not None:
                     save()
             self._opened_paths = None
-            self._picker_saved = False
+            self._saved_while_open = False
         window = getattr(self, "_data_paths_window", None)
         if window is not None and window.winfo_exists():
             if window.grab_status():
@@ -280,7 +305,7 @@ class DataPathsDialog:
         path = filedialog.askdirectory(title="Select the ITGmania Cache/Songs folder")
         if path:
             self.cache_var.set(path)
-            self._picker_saved = True
+            self._saved_while_open = True
             self.save_settings()
 
     def choose_stats(self):
@@ -289,7 +314,7 @@ class DataPathsDialog:
                                                                                        ("All files", "*.*")])
         if path:
             self.stats_var.set(path)
-            self._picker_saved = True
+            self._saved_while_open = True
             self.save_settings()
 
     def choose_install_songs(self):
@@ -312,7 +337,7 @@ class DataPathsDialog:
             songs = install_songs_dir_for_exe(exe)
             if songs is not None:
                 self.install_songs_var.set(str(songs))
-                self._picker_saved = True
+                self._saved_while_open = True
                 self.save_settings()
             else:
                 self.set_note(self._INSTALL_SONGS_INVALID_EXE_NOTE)
@@ -329,7 +354,7 @@ class DataPathsDialog:
         else:
             self.set_note(self._INSTALL_SONGS_INVALID_FOLDER_NOTE)
             return
-        self._picker_saved = True
+        self._saved_while_open = True
         self.save_settings()
 
     def choose_courses(self):
@@ -349,7 +374,7 @@ class DataPathsDialog:
             title="Select the Courses folder", **options)
         if path:
             self.courses_var.set(path)
-            self._picker_saved = True
+            self._saved_while_open = True
             self.save_settings()
 
     def _path_row(self, parent, label, variable, command):

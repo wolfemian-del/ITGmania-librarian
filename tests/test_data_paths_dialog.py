@@ -367,7 +367,7 @@ class DataPathsCloseTests(unittest.TestCase):
 
     def test_browse_then_cancel_restores_saved_required(self):
         dialog = self.make(("good-cache", "good-stats", "", ""))
-        dialog._picker_saved = False
+        dialog._saved_while_open = False
         with mock.patch(
                 "itgmania_library.data_paths_dialog.filedialog") as fd:
             fd.askopenfilename.return_value = "picked-stats"
@@ -392,7 +392,7 @@ class DataPathsCloseTests(unittest.TestCase):
                 settings = Path(tmp) / "settings.json"
                 dialog = self.make(
                     ("good-cache", "good-stats", "", ""))
-                dialog._picker_saved = False
+                dialog._saved_while_open = False
 
                 def save():
                     settings.write_text(json.dumps({
@@ -439,7 +439,7 @@ class DataPathsCloseTests(unittest.TestCase):
         # path on disk when Cancel restores it (Greptile).
         dialog = self.make(
             ("good-cache", "good-stats", "", "my-courses"))
-        dialog._picker_saved = False
+        dialog._saved_while_open = False
         dialog.cache_var.set("typed-bad")
         with mock.patch(
                 "itgmania_library.data_paths_dialog.filedialog") as fd:
@@ -457,7 +457,7 @@ class DataPathsCloseTests(unittest.TestCase):
             songs.mkdir()
             dialog = self.make(
                 ("good-cache", "good-stats", str(songs), ""))
-            dialog._picker_saved = False
+            dialog._saved_while_open = False
             dialog.stats_var.set("typed-bad")
             with mock.patch(
                     "itgmania_library.data_paths_dialog.filedialog"
@@ -476,7 +476,7 @@ class DataPathsCloseTests(unittest.TestCase):
         # same way, so it carries the same Cancel rule.
         dialog = self.make(
             ("good-cache", "good-stats", "install-songs", ""))
-        dialog._picker_saved = False
+        dialog._saved_while_open = False
         dialog.cache_var.set("typed-bad")
         with mock.patch(
                 "itgmania_library.data_paths_dialog.filedialog") as fd, \
@@ -489,6 +489,82 @@ class DataPathsCloseTests(unittest.TestCase):
         dialog.save_settings.reset_mock()
         dialog.close()
         self.assertEqual(dialog.cache_var.get(), "good-cache")
+        dialog.save_settings.assert_called_once()
+
+    def test_switch_delivery_then_cancel_keeps_new_stats(self):
+        # #416 plain: the dialog opened during a switch, the
+        # delivery set the new Stats and saved; Cancel must keep
+        # the new profile's path and save once, not restore the
+        # old Stats in the box over the new one in the file.
+        dialog = self.make(("good-cache", "old-stats", "", ""))
+        dialog.note_external_stats("new-stats")
+        dialog.stats_var.set("new-stats")
+        dialog.close()
+        self.assertEqual(dialog.cache_var.get(), "good-cache")
+        self.assertEqual(dialog.stats_var.get(), "new-stats")
+        dialog.save_settings.assert_called_once()
+
+    def test_switch_delivery_then_cancel_discards_typed_cache_in_file(self):
+        # #416 typed-Cache variant, end to end through a real
+        # settings file: the delivery's save captures the typed
+        # bad Cache, so Cancel must save again after restoring
+        # or the bad path survives on disk.
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = Path(tmp) / "settings.json"
+            dialog = self.make(("good-cache", "old-stats", "", ""))
+
+            def save():
+                settings.write_text(json.dumps({
+                    "cache_dir": dialog.cache_var.get(),
+                    "stats_file": dialog.stats_var.get(),
+                }))
+
+            dialog.save_settings = save
+            save()
+            dialog.cache_var.set("typed-bad")
+            dialog.note_external_stats("new-stats")
+            dialog.stats_var.set("new-stats")
+            save()  # the delivery's save, typed Cache included
+            self.assertEqual(
+                json.loads(settings.read_text())["cache_dir"],
+                "typed-bad")
+            dialog.close()
+            saved = json.loads(settings.read_text())
+            self.assertEqual(saved["cache_dir"], "good-cache")
+            self.assertEqual(saved["stats_file"], "new-stats")
+            self.assertEqual(dialog.cache_var.get(), "good-cache")
+            self.assertEqual(dialog.stats_var.get(), "new-stats")
+
+    def test_switch_delivery_then_cancel_keeps_optional_and_new_stats(self):
+        # #416 optional variant: Cancel's kept-difference save
+        # must write the new Stats, not silently undo the
+        # switch's persistence.
+        dialog = self.make(("good-cache", "old-stats", "", ""))
+        dialog.courses_var.set("my-courses")
+        dialog.note_external_stats("new-stats")
+        dialog.stats_var.set("new-stats")
+        dialog.close()
+        self.assertEqual(dialog.stats_var.get(), "new-stats")
+        self.assertEqual(dialog.courses_var.get(), "my-courses")
+        dialog.save_settings.assert_called_once()
+
+    def test_external_stats_note_while_closed_is_a_no_op(self):
+        dialog = self.make(("good-cache", "old-stats", "", ""))
+        dialog._opened_paths = None
+        dialog.note_external_stats("new-stats")
+        self.assertIsNone(dialog._opened_paths)
+        dialog.close()
+        self.assertEqual(dialog.stats_var.get(), "old-stats")
+        dialog.save_settings.assert_not_called()
+
+    def test_load_close_after_switch_delivery_keeps_required(self):
+        dialog = self.make(("good-cache", "old-stats", "", ""))
+        dialog.cache_var.set("typed-cache")
+        dialog.note_external_stats("new-stats")
+        dialog.stats_var.set("new-stats")
+        dialog.close(keep_required=True)
+        self.assertEqual(dialog.cache_var.get(), "typed-cache")
+        self.assertEqual(dialog.stats_var.get(), "new-stats")
         dialog.save_settings.assert_called_once()
 
 
