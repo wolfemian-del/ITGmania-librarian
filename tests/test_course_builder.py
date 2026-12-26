@@ -3012,6 +3012,35 @@ class CourseBuilderDetailsTests(unittest.TestCase):
                 builder._details_vars["banner"].get(),
                 "banner.png")
 
+    @unittest.skipIf(os.name == "nt",
+                     "symlink creation needs privilege there")
+    def test_browse_details_image_through_linked_subfolder(self):
+        # The image subfolder is a link to elsewhere:
+        # Browse keeps the spelled remainder the game
+        # will traverse, not the link target's location.
+        with tempfile.TemporaryDirectory() as directory:
+            courses = Path(directory) / "Courses"
+            courses.mkdir()
+            (courses / "mine.crs").write_bytes(
+                b"#COURSE:Mine;\n#SONG:Pack/Alpha:Hard:;\n")
+            shared_art = Path(directory) / "shared" / "art"
+            shared_art.mkdir(parents=True)
+            (shared_art / "banner.png").write_bytes(b"png")
+            (courses / "art").symlink_to(
+                shared_art, target_is_directory=True)
+            builder = self._builder()
+            builder._current_path = str(courses / "mine.crs")
+            builder._details_vars = {"banner": _TitleVar()}
+            mock_fd = Mock(askopenfilename=Mock(
+                return_value=str(
+                    courses / "art" / "banner.png")))
+            with patch.object(course_builder, "filedialog",
+                              mock_fd):
+                builder._browse_details_image("banner")
+            self.assertEqual(
+                builder._details_vars["banner"].get(),
+                "art/banner.png")
+
     def test_open_seeds_details_and_edit_dirties_then_cleans(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "mine.crs"

@@ -572,6 +572,9 @@ class CourseOperationTests(unittest.TestCase):
         self.assertIn("Delete is unavailable", reason)
         self.assertIn("pywin32", reason)
         self.assertTrue(path.exists())
+
+    @unittest.skipIf(os.name == "nt",
+                     "symlink creation needs privilege there")
     def test_symlinked_file_and_group_refused_but_listed(self):
         real = write_course(
             Path(self.tmp.name) / "real.crs", "Real")
@@ -687,6 +690,14 @@ class CourseOperationTests(unittest.TestCase):
         # plus one more character of the filename.
         parts, spelled = management._root_relative_parts(
             os.sep, os.sep + "mine.crs")
+        self.assertEqual(parts, ["mine.crs"])
+        self.assertTrue(spelled)
+        # A drive root keeps its separator too: without
+        # the guard the prefix gains a second separator
+        # and the textual match misses.
+        drive_root = "C:" + os.sep
+        parts, spelled = management._root_relative_parts(
+            drive_root, drive_root + "mine.crs")
         self.assertEqual(parts, ["mine.crs"])
         self.assertTrue(spelled)
 

@@ -2445,11 +2445,13 @@ class CourseBuilder:
 
     def _browse_details_image(self, field):
         """Pick a banner/background image, relativized (Proposal 0037)."""
-        # The picker starts in the folder as spelled; the
-        # relative path is computed between the real folders,
-        # so a course folder reached through a link (or a
-        # mapped drive) and an image picked under that same
-        # spelling still relativize to the plain filename,
+        # The picker starts in the folder as spelled. An
+        # image picked under that spelling keeps the spelled
+        # remainder, so a linked subfolder stays named as
+        # the game will traverse it; otherwise the relative
+        # path is computed between the real folders, so a
+        # course folder reached through a link (or a mapped
+        # drive) still relativizes to the plain filename,
         # and a current path through a link followed by ".."
         # does not relativize against a different folder.
         folder = os.path.dirname(self._current_path)
@@ -2465,6 +2467,19 @@ class CourseBuilder:
             os.path.basename(path))
         relative = relative_course_path(
             resolved_image, os.path.realpath(folder))
+        # A ".." in either spelling would make the textual
+        # prefix name a different folder than the OS
+        # resolves, so only keep the spelled remainder
+        # when neither path has one.
+        if folder and ".." not in folder.replace(
+                "\\", "/").split("/") and ".." not in path.replace(
+                    "\\", "/").split("/"):
+            under = os.path.join(
+                os.path.normcase(os.path.abspath(folder)), "")
+            picked = os.path.abspath(path)
+            if os.path.normcase(picked).startswith(under):
+                relative = picked[len(under):].replace(
+                    os.sep, "/")
         if relative is None:
             messagebox.showerror(
                 "Cannot use that image",
