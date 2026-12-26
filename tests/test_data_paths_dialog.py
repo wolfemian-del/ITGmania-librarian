@@ -603,6 +603,20 @@ class DataPathsCloseTests(unittest.TestCase):
         self.assertEqual(dialog.cache_var.get(), "")
         dialog.save_settings.assert_not_called()
 
+    def test_first_run_detected_cache_cancel_typed_saves_nothing(self):
+        # The usual first run: setup pre-fills the cache row
+        # from auto-detection but finds no Stats.xml, so the
+        # opened values are (cache, "", "", ""). Restoring a
+        # typed Stats row must not save, or the next start
+        # reports saved paths that no longer exist although
+        # the user never saved any.
+        dialog = self.make(("detected-cache", "", "", ""))
+        dialog.stats_var.set("typed")
+        dialog.close()
+        self.assertEqual(dialog.cache_var.get(), "detected-cache")
+        self.assertEqual(dialog.stats_var.get(), "")
+        dialog.save_settings.assert_not_called()
+
     def test_load_close_after_switch_delivery_keeps_required(self):
         dialog = self.make(("good-cache", "old-stats", "", ""))
         dialog.cache_var.set("typed-cache")

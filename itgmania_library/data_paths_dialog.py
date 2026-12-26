@@ -238,9 +238,10 @@ class DataPathsDialog:
         course builder window saving its geometry on a
         delivery or its own close writes all four live
         values too — so Cancel also saves whenever it
-        actually restored a required row, unless every
-        opened value was empty (a first-run Cancel still
-        writes no empty path keys). Closing the app with
+        actually restored a required row, unless either
+        required row opened empty (a first-run Cancel, even
+        with an auto-detected cache and no Stats.xml yet,
+        still writes no path keys). Closing the app with
         the dialog open dismisses it this same way (#417).
         A required row already holding its
         opened value is not set again: a same-value set still
@@ -250,7 +251,7 @@ class DataPathsDialog:
         opened = getattr(self, "_opened_paths", None)
         if opened is not None:
             restored = (
-                not keep_required and any(opened)
+                not keep_required and all(opened[:2])
                 and (self.cache_var.get(),
                      self.stats_var.get()) != opened[:2])
             if not keep_required:
