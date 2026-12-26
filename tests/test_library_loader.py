@@ -3257,6 +3257,11 @@ class SwitchDeliveryTests(_SwitchFixture, unittest.TestCase):
                          (str(self.cache_dir), str(self.stats_b)))
         self.assertEqual(instance.stats_var.get(), str(self.stats_b))
         instance.save_settings.assert_called_once()
+        # #416: the delivery rebases an open Data paths dialog's
+        # Stats baseline, so its Cancel cannot restore the old
+        # profile over the switch.
+        instance.dialog.note_external_stats.assert_called_once_with(
+            str(self.stats_b))
         instance.on_switch_succeeded.assert_called_once_with(str(self.stats_b))
         instance.on_switch_failed.assert_not_called()
         # The snapshot on disk records the new profile: a fresh read
@@ -3814,6 +3819,8 @@ class LoadDuringSwitchTests(_SwitchFixture, unittest.TestCase):
         self.assertFalse(instance._switch_in_flight)
         self.assertEqual(instance.stats_var.get(), str(self.stats_a))
         instance.on_switch_failed.assert_called_once_with(str(self.stats_b))
+        # #416: a failed switch never rebases the dialog.
+        instance.dialog.note_external_stats.assert_not_called()
         with patch.object(loader.threading, "Thread") as mock_thread:
             instance.load_data()
         mock_thread.assert_called_once()
