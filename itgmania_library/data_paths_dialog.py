@@ -232,7 +232,15 @@ class DataPathsDialog:
         the dialog is open saves too (note_external_stats
         rebases the Stats baseline), so Cancel saves again
         after restoring, or a discarded typed path would
-        survive in the settings file. Closing the app with
+        survive in the settings file. Other saves can also
+        land while the dialog is open without the dialog
+        knowing — a moved song page, Advanced Search, or
+        course builder window saving its geometry on a
+        delivery or its own close writes all four live
+        values too — so Cancel also saves whenever it
+        actually restored a required row, unless every
+        opened value was empty (a first-run Cancel still
+        writes no empty path keys). Closing the app with
         the dialog open dismisses it this same way (#417).
         A required row already holding its
         opened value is not set again: a same-value set still
@@ -241,6 +249,10 @@ class DataPathsDialog:
         """
         opened = getattr(self, "_opened_paths", None)
         if opened is not None:
+            restored = (
+                not keep_required and any(opened)
+                and (self.cache_var.get(),
+                     self.stats_var.get()) != opened[:2])
             if not keep_required:
                 if self.cache_var.get() != opened[0]:
                     self.cache_var.set(opened[0])
@@ -249,7 +261,8 @@ class DataPathsDialog:
             current = (self.cache_var.get(), self.stats_var.get(),
                        self.install_songs_var.get(),
                        self.courses_var.get())
-            if current != opened or getattr(self, "_saved_while_open", False):
+            if (restored or current != opened
+                    or getattr(self, "_saved_while_open", False)):
                 save = getattr(self, "save_settings", None)
                 if save is not None:
                     save()

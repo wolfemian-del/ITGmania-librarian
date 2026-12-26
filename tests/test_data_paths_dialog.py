@@ -557,6 +557,52 @@ class DataPathsCloseTests(unittest.TestCase):
         self.assertEqual(dialog.stats_var.get(), "old-stats")
         dialog.save_settings.assert_not_called()
 
+    def test_cancel_after_external_save_discards_typed_required(self):
+        # A save the dialog does not know about — a moved song
+        # page, Advanced Search, or course builder window
+        # saving its geometry while the dialog is open —
+        # captures a typed required path into the settings
+        # file. Cancel restores the box, so it must save
+        # again or the mistyped path survives on disk and the
+        # next start uses it (Claude, PR #420 Revision 1).
+        for var_name, key in (("cache_var", "cache_dir"),
+                              ("stats_var", "stats_file")):
+            with self.subTest(var=var_name), \
+                    tempfile.TemporaryDirectory() as tmp:
+                settings = Path(tmp) / "settings.json"
+                dialog = self.make(
+                    ("good-cache", "good-stats", "", ""))
+
+                def save():
+                    settings.write_text(json.dumps({
+                        "cache_dir": dialog.cache_var.get(),
+                        "stats_file": dialog.stats_var.get(),
+                    }))
+
+                dialog.save_settings = save
+                save()
+                getattr(dialog, var_name).set("typed-bad")
+                save()  # the external geometry save
+                self.assertEqual(
+                    json.loads(settings.read_text())[key],
+                    "typed-bad")
+                dialog.close()
+                saved = json.loads(settings.read_text())
+                self.assertEqual(saved["cache_dir"], "good-cache")
+                self.assertEqual(saved["stats_file"], "good-stats")
+                self.assertEqual(dialog.cache_var.get(), "good-cache")
+                self.assertEqual(dialog.stats_var.get(), "good-stats")
+
+    def test_first_run_cancel_typed_saves_nothing(self):
+        # Restoring to all-empty opened values must not write
+        # empty path keys: a first-run Cancel still saves
+        # nothing, even after typing.
+        dialog = self.make(("", "", "", ""))
+        dialog.cache_var.set("typed")
+        dialog.close()
+        self.assertEqual(dialog.cache_var.get(), "")
+        dialog.save_settings.assert_not_called()
+
     def test_load_close_after_switch_delivery_keeps_required(self):
         dialog = self.make(("good-cache", "old-stats", "", ""))
         dialog.cache_var.set("typed-cache")
