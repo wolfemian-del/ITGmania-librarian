@@ -59,6 +59,7 @@ from itgmania_library.library_course import (
     validate_queue,
     write_course_bytes_atomically,
 )
+from itgmania_library.library_course_management import same_path
 from itgmania_library.library_format import format_duration, number
 from itgmania_library.library_geometry import (
     scale_pixels,
@@ -2444,8 +2445,16 @@ class CourseBuilder:
 
     def _browse_details_image(self, field):
         """Pick a banner/background image, relativized (Proposal 0037)."""
-        folder = os.path.dirname(
-            os.path.abspath(self._current_path))
+        # The picker starts in the folder as spelled. An
+        # image picked under that spelling keeps the spelled
+        # remainder, so a linked subfolder stays named as
+        # the game will traverse it; otherwise the relative
+        # path is computed between the real folders, so a
+        # course folder reached through a link (or a mapped
+        # drive) still relativizes to the plain filename,
+        # and a current path through a link followed by ".."
+        # does not relativize against a different folder.
+        folder = os.path.dirname(self._current_path)
         path = filedialog.askopenfilename(
             parent=self._details_dialog or self.window,
             title="Choose image", initialdir=folder,
@@ -2453,7 +2462,24 @@ class CourseBuilder:
                        ("All files", "*.*")])
         if not path:
             return
-        relative = relative_course_path(path, folder)
+        resolved_image = os.path.join(
+            os.path.realpath(os.path.dirname(path)),
+            os.path.basename(path))
+        relative = relative_course_path(
+            resolved_image, os.path.realpath(folder))
+        # A ".." in either spelling would make the textual
+        # prefix name a different folder than the OS
+        # resolves, so only keep the spelled remainder
+        # when neither path has one.
+        if folder and ".." not in folder.replace(
+                "\\", "/").split("/") and ".." not in path.replace(
+                    "\\", "/").split("/"):
+            under = os.path.join(
+                os.path.normcase(os.path.abspath(folder)), "")
+            picked = os.path.abspath(path)
+            if os.path.normcase(picked).startswith(under):
+                relative = picked[len(under):].replace(
+                    os.sep, "/")
         if relative is None:
             messagebox.showerror(
                 "Cannot use that image",
@@ -2491,8 +2517,26 @@ class CourseBuilder:
             return path
         return None
 
+    def _course_renamed(self, old_path, new_path):
+        """The open course was renamed in Manage courses.
+
+        Only the current path and heading move; baselines,
+        bytes, and dirty state are untouched, because the
+        file's contents did not change (Proposal 0040,
+        section 4.4). The next Save writes to the new name
+        under the usual external-change check.
+        """
+        # The dialog compared before the operation (samefile,
+        # so a symlinked root still recognised the open
+        # course); after the rename the old path is gone and
+        # that comparison cannot be repeated here.
+        if not getattr(self, "_current_path", None):
+            return
+        self._current_path = new_path
+        self._update_heading_and_save_button()
+
     def open_course_management(self):
-        """Open Manage courses… (Proposal 0040 stage 1).
+        """Open Manage courses… (Proposal 0040).
 
         The dialog is built lazily on first use, supplying this
         builder's own methods as its callbacks; it holds no
@@ -2509,6 +2553,9 @@ class CourseBuilder:
                 dpi_scale=self._dpi_scale,
                 courses_dir_provider=provider,
                 open_course=self._open_course_path,
+                current_path=lambda: getattr(
+                    self, "_current_path", None),
+                on_renamed=self._course_renamed,
                 open_data_paths=getattr(
                     self, "_open_data_paths", None))
             self._management_dialog = dialog
@@ -2676,7 +2723,7 @@ class CourseBuilder:
             # the dialog last was (PR #392 panel); that rule wins
             # over the courses folder (Proposal 0040, section 4.5).
             options["initialdir"] = os.path.dirname(
-                os.path.abspath(self._current_path))
+                self._current_path)
         else:
             # Save new starts in the resolved courses folder when
             # one exists (Proposal 0040, section 4.5).
@@ -2696,9 +2743,9 @@ class CourseBuilder:
             relative = [value for value in
                         (details.banner, details.background)
                         if value and not value.startswith("/")]
-            old_folder = os.path.normcase(os.path.abspath(
+            old_folder = os.path.normcase(os.path.realpath(
                 os.path.dirname(self._current_path)))
-            new_folder = os.path.normcase(os.path.abspath(
+            new_folder = os.path.normcase(os.path.realpath(
                 os.path.dirname(path)))
             if relative and old_folder != new_folder \
                     and not messagebox.askyesno(
@@ -2756,8 +2803,7 @@ class CourseBuilder:
         try:
             return os.path.samefile(first, second)
         except OSError:
-            return (os.path.normcase(os.path.abspath(first))
-                    == os.path.normcase(os.path.abspath(second)))
+            return same_path(first, second)
 
     def append_to_existing(self):
         # Append serializes generated lines, so it has no honest line

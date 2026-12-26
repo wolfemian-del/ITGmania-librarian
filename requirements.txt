@@ -1,9 +1,16 @@
-# Pillow is required (Proposal 0025): the pack/series tree's banner detail strip and the
-# song page both load images through it — it decodes PNG, JPEG, GIF and BMP and scales
+# Pillow is required (Proposal 0025): the pack/series tree's banner detail strip and
+# the song page both load images through it — it decodes PNG, JPEG, GIF and BMP and scales
 # them to their display size, which Tk's PhotoImage cannot do (it is PNG/GIF only and
 # subsamples by integer factors). matplotlib only adds the distribution charts in the
 # Distribution side panel, and pygame-ce only adds the song page's Play preview (without
-# it Play stays disabled and everything else works).
+# it Play stays disabled and everything else works). Manage courses' Recycle Bin
+# delete (Proposal 0040 stage 2, amended 2026-12-25) uses pywin32 directly on
+# Windows — the app's own IFileOperation call, whose progress sink refuses a
+# delete Windows cannot recycle — and send2trash[nativelib] elsewhere. Without
+# the platform package Delete is disabled with the reason shown; everything
+# else works.
 Pillow>=12,<14
 matplotlib
 pygame-ce>=2.5.8
+pywin32; sys_platform == "win32"
+send2trash[nativelib]; sys_platform != "win32"
