@@ -2446,9 +2446,12 @@ class CourseBuilder:
     def _browse_details_image(self, field):
         """Pick a banner/background image, relativized (Proposal 0037)."""
         # The picker starts in the folder as spelled; the
-        # relative path is computed from the real folder, so
-        # a current path through a link followed by ".." does
-        # not relativize against a different folder.
+        # relative path is computed between the real folders,
+        # so a course folder reached through a link (or a
+        # mapped drive) and an image picked under that same
+        # spelling still relativize to the plain filename,
+        # and a current path through a link followed by ".."
+        # does not relativize against a different folder.
         folder = os.path.dirname(self._current_path)
         path = filedialog.askopenfilename(
             parent=self._details_dialog or self.window,
@@ -2457,8 +2460,11 @@ class CourseBuilder:
                        ("All files", "*.*")])
         if not path:
             return
+        resolved_image = os.path.join(
+            os.path.realpath(os.path.dirname(path)),
+            os.path.basename(path))
         relative = relative_course_path(
-            path, os.path.realpath(folder))
+            resolved_image, os.path.realpath(folder))
         if relative is None:
             messagebox.showerror(
                 "Cannot use that image",

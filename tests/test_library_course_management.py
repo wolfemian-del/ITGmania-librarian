@@ -681,6 +681,44 @@ class CourseOperationTests(unittest.TestCase):
         self.assertFalse(
             (self.root / "Group" / "mine (copy).crs").exists())
 
+    def test_root_relative_parts_at_filesystem_root(self):
+        # A courses folder at the filesystem root: the
+        # prefix is the separator itself, not separator
+        # plus one more character of the filename.
+        parts, spelled = management._root_relative_parts(
+            os.sep, os.sep + "mine.crs")
+        self.assertEqual(parts, ["mine.crs"])
+        self.assertTrue(spelled)
+
+    def test_redirected_group_refused_root_spelling_rewritten(
+            self):
+        # Browse stores forward slashes on Windows, so the
+        # configured root's spelling differs from the listed
+        # paths Path(root) produces; the boundary must apply
+        # the same rewrite or the realpath fallback names the
+        # junction's target group and containment passes.
+        # "/." is the portable spelling Path rewrites away.
+        path = write_course(
+            self.root / "Group" / "mine.crs", "Mine")
+        write_course(self.root / "Sibling" / "mine.crs", "Sib")
+        real_realpath = os.path.realpath
+        for target in (self.root / "Sibling", self.root):
+            def redirected(candidate, target=target):
+                if str(candidate).endswith("Group"):
+                    return str(target)
+                return real_realpath(candidate)
+
+            with self.subTest(target=target), mock.patch.object(
+                    management.os.path, "realpath", redirected):
+                with self.assertRaises(
+                        management.CourseManagementError):
+                    management.rename_course(
+                        str(self.root) + os.sep + ".",
+                        str(path), "yours")
+            self.assertTrue(path.exists())
+            self.assertFalse(
+                (self.root / "Group" / "yours.crs").exists())
+
     @unittest.skipUnless(os.name == "nt", "Windows junction")
     def test_junctioned_group_refused(self):
         import subprocess
@@ -777,10 +815,12 @@ class CourseOperationTests(unittest.TestCase):
         # collision, not a spelling change.
         path = write_course(self.root / "mine.crs", "Mine")
         alias = self.root / "Mine.crs"
-        os.link(path, alias)
-        names = [entry.name for entry in os.scandir(self.root)]
-        if len(names) < 2:
+        if alias.exists():
+            # The other spelling already resolves to this
+            # file; linking it would raise FileExistsError
+            # before any skip could run (windows-ui).
             self.skipTest("case-insensitive volume")
+        os.link(path, alias)
         with self.assertRaises(management.CourseManagementError):
             management.rename_course(
                 str(self.root), str(path), "Mine")

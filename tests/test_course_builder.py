@@ -1,4 +1,5 @@
 """Tests for the course builder component (course_builder.py)."""
+import os
 import tempfile
 from collections import namedtuple
 import unittest
@@ -2983,6 +2984,33 @@ class CourseBuilderDetailsTests(unittest.TestCase):
             {"description": "a:b", "lives": "2"})
         self.assertIsNone(error)
         self.assertEqual(details.lives, 2)
+
+    @unittest.skipIf(os.name == "nt",
+                     "symlink creation needs privilege there")
+    def test_browse_details_image_through_linked_folder(self):
+        # The course folder is reached through a link and
+        # the image is picked under that spelling: the field
+        # gets the plain filename, not a path back out
+        # through the link's target.
+        with tempfile.TemporaryDirectory() as directory:
+            real = Path(directory) / "real"
+            real.mkdir()
+            (real / "mine.crs").write_bytes(
+                b"#COURSE:Mine;\n#SONG:Pack/Alpha:Hard:;\n")
+            (real / "banner.png").write_bytes(b"png")
+            linked = Path(directory) / "linked"
+            linked.symlink_to(real, target_is_directory=True)
+            builder = self._builder()
+            builder._current_path = str(linked / "mine.crs")
+            builder._details_vars = {"banner": _TitleVar()}
+            mock_fd = Mock(askopenfilename=Mock(
+                return_value=str(linked / "banner.png")))
+            with patch.object(course_builder, "filedialog",
+                              mock_fd):
+                builder._browse_details_image("banner")
+            self.assertEqual(
+                builder._details_vars["banner"].get(),
+                "banner.png")
 
     def test_open_seeds_details_and_edit_dirties_then_cleans(self):
         with tempfile.TemporaryDirectory() as directory:

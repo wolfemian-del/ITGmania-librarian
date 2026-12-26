@@ -559,6 +559,29 @@ def _validated_target(root, path):
     return os.path.join(parent_text, parts[-1])
 
 
+def _scan_spelling(text):
+    """A path spelled as Path(text) spells it in the scan.
+
+    Separators become os.sep and "." and empty segments
+    vanish, except a leading double separator (a UNC
+    share); ".." segments are kept for the OS to resolve.
+    Written out rather than Path(text) so the rewrite does
+    not depend on the running platform's path flavour.
+    """
+    text = str(text).replace("/", os.sep)
+    if text.startswith(os.sep * 2):
+        prefix = os.sep * 2
+    elif text.startswith(os.sep):
+        prefix = os.sep
+    else:
+        prefix = ""
+    parts = [part for part in text.split(os.sep)
+             if part not in ("", ".")]
+    if not parts:
+        return prefix or "."
+    return prefix + os.sep.join(parts)
+
+
 def _root_relative_parts(root_text, path_text):
     """The path's parts under the root, and how they were got.
 
@@ -575,11 +598,23 @@ def _root_relative_parts(root_text, path_text):
     spelled parent separately, since realpath collapses a
     group link back to the root.
     """
-    root_trimmed = root_text.rstrip(os.sep)
+    # The scan lists paths under Path(root), which rewrites
+    # the spelling (forward slashes from Browse become
+    # backslashes on Windows, "." segments and duplicate
+    # separators vanish); apply the same rewrite to both
+    # spellings here or the prefix misses, the realpath
+    # fallback collapses a junction group to its target,
+    # and the group check below never sees the junction's
+    # own name. ".." segments stay: the OS resolves those.
+    root_trimmed = _scan_spelling(root_text).rstrip(os.sep)
     if root_trimmed.endswith(":"):
         root_trimmed += os.sep
-    if path_text.startswith(root_trimmed + os.sep):
-        relative = path_text[len(root_trimmed) + 1:]
+    path_spelling = _scan_spelling(path_text)
+    prefix = root_trimmed
+    if not prefix.endswith(os.sep):
+        prefix += os.sep
+    if path_spelling.startswith(prefix):
+        relative = path_spelling[len(prefix):]
         return relative.split(os.sep), True
     parent = os.path.realpath(os.path.dirname(path_text))
     relative = os.path.relpath(
