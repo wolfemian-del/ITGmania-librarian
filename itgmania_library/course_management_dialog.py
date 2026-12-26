@@ -28,9 +28,13 @@ except ImportError:
 from itgmania_library import theme
 from itgmania_library.library_course_management import (
     CourseManagementError,
+    delete_confirmation,
     delete_course,
+    delete_outcome_message,
     duplicate_course,
+    rename_confirmation,
     rename_course,
+    same_path,
     scan_courses,
     trash_unavailable_reason,
     validate_course_stem,
@@ -61,86 +65,6 @@ _ONE_FOLDER_NOTE = (
 _STALE_CACHE_NOTE = (
     "The game may keep showing old contents from its cache "
     "under a reused name until Reload Songs/Courses.")
-
-
-def _suffix_neighbours(course, courses):
-    """Other scanned courses whose filename ends with this one.
-
-    Course scores are reassigned to the first course whose path
-    merely ends with the old filename, so a listed neighbour
-    like Hard Stamina.crs can inherit Stamina.crs's scores
-    (Proposal 0040, section 5) — as can the same filename in
-    another group. The check covers the selected folder only,
-    which is what the scan has.
-    """
-    folded = course.filename.casefold()
-    return [other.filename for other in courses
-            if other.path != course.path
-            and other.filename.casefold().endswith(folded)]
-
-
-def _score_consequence(course, courses, new_filename=None):
-    """The score wording for a rename/delete confirmation.
-
-    Scores are filed under the file's path. A case-only rename
-    gets no warning at all, neighbour included, since the game
-    matches course paths ignoring case. A rename whose new
-    filename ends with the old one can carry the scores over
-    by the same suffix match. Otherwise the scores generally
-    stop showing under the course and a later file given the
-    old name inherits them; a suffix neighbour can be handed
-    them, with one of two score lists for the same difficulty
-    possibly lost.
-    """
-    filename = course.filename
-    if (new_filename is not None
-            and new_filename.casefold() == filename.casefold()):
-        return ""
-    parts = []
-    if (new_filename is not None
-            and new_filename.casefold().endswith(
-                filename.casefold())):
-        parts.append(
-            "Course high scores are filed under the file's "
-            "path. The new filename ends with the old one, so "
-            "the scores may carry over to the new name by the "
-            "game's suffix match.")
-    else:
-        parts.append(
-            "Course high scores are filed under the file's "
-            "path, so this course's scores will generally no "
-            "longer show under it, and a later file given the "
-            "old name will inherit them.")
-    neighbours = _suffix_neighbours(course, courses)
-    if neighbours:
-        names = ", ".join(neighbours)
-        parts.append(
-            f"{names} is also listed: the orphaned scores can "
-            "be handed to it, and one of the two score lists "
-            "for the same difficulty can be lost.")
-    return " ".join(parts)
-
-
-def _rename_confirmation(course, new_filename, courses):
-    text = (f"Rename {course.filename} to {new_filename}?")
-    consequence = _score_consequence(
-        course, courses, new_filename)
-    if consequence:
-        text += "\n\n" + consequence
-    return text
-
-
-def _delete_confirmation(course, courses):
-    text = (f"Delete {course.filename}?\n\n{course.path}\n\n"
-            "The file will be sent to the Recycle Bin.\n\n"
-            + _score_consequence(course, courses))
-    return text
-
-
-def _same_path(first, second):
-    """Normalized-path equality, the samefile fallback."""
-    return (os.path.normcase(os.path.abspath(first))
-            == os.path.normcase(os.path.abspath(second)))
 
 
 class CourseManagementDialog:
@@ -349,10 +273,23 @@ class CourseManagementDialog:
                 "", "end", iid=str(index),
                 values=(title, course.group, course.filename,
                         entries))
-            if (selected_path is not None
-                    and _same_path(course.path, selected_path)):
-                self._tree.selection_set(str(index))
-                self._tree.focus(str(index))
+        # Exact spelling first: in a case-sensitive folder
+        # Mine.crs and mine.crs are different courses, and a
+        # case-folded match must not select the wrong one.
+        chosen = None
+        if selected_path is not None:
+            for index, course in enumerate(self._files):
+                if course.path == selected_path:
+                    chosen = index
+                    break
+            if chosen is None:
+                for index, course in enumerate(self._files):
+                    if same_path(course.path, selected_path):
+                        chosen = index
+                        break
+        if chosen is not None:
+            self._tree.selection_set(str(chosen))
+            self._tree.focus(str(chosen))
         status = self._status_text(scan)
         if (self._trash_reason
                 and source not in (None, "install")):
@@ -473,23 +410,41 @@ class CourseManagementDialog:
         Compared before the operation, by samefile first with a
         normalized-path fallback, so a course opened through its
         real folder is still recognised when managed through a
-        symlinked root (Proposal 0040, section 4.4).
+        symlinked root (Proposal 0040, section 4.4) — but a
+        hard link under another name is not the open course.
         """
         current = self._current_path()
         if not current:
             return False
         try:
-            return os.path.samefile(path, current)
+            if not os.path.samefile(path, current):
+                return False
         except OSError:
-            return _same_path(path, current)
+            return same_path(path, current)
+        # Same file is not enough: a hard link under another
+        # name is a different course file, and renaming or
+        # deleting that name must not redirect or block the
+        # open course. The open course is the same name in
+        # the same real folder, however the root was spelled.
+        return (
+            os.path.basename(path).casefold()
+            == os.path.basename(current).casefold()
+            and os.path.normcase(os.path.realpath(
+                os.path.dirname(path)))
+            == os.path.normcase(os.path.realpath(
+                os.path.dirname(current))))
 
     def _rename_selected(self):
         course = self._selected_course()
         if course is None or not self._mutations_allowed():
             return self._refuse_mutation()
         stem = self._prompt_new_stem(course)
-        if stem is None:
+        if stem is None or self._window is None:
             return None
+        if stem.casefold().endswith(".crs") and len(stem) > 4:
+            # Typing the extension is natural; it is kept from
+            # the old filename, not doubled.
+            stem = stem[:-4]
         try:
             validate_course_stem(stem)
         except CourseManagementError as exc:
@@ -501,7 +456,7 @@ class CourseManagementDialog:
             return None
         if not messagebox.askyesno(
                 "Rename course",
-                _rename_confirmation(
+                rename_confirmation(
                     course, new_filename, self._files),
                 parent=self._window):
             return None
@@ -553,16 +508,19 @@ class CourseManagementDialog:
             return None
         if not messagebox.askyesno(
                 "Delete course",
-                _delete_confirmation(course, self._files),
+                delete_confirmation(course, self._files),
                 parent=self._window):
             return None
         try:
-            delete_course(self._root, course.path)
+            outcome = delete_course(self._root, course.path)
         except CourseManagementError as exc:
             return self._operation_failed(exc)
+        # Success is announced only for the recycled row; a
+        # permanent deletion is reported as itself.
         self.refresh(
             select_path="",
-            note=f"Sent {course.filename} to the Recycle Bin.")
+            note=delete_outcome_message(
+                outcome, course.filename, exists=False))
         return course.path
 
     def _operation_failed(self, exc):
@@ -626,9 +584,14 @@ class CourseManagementDialog:
         entry.selection_range(0, "end")
         entry.focus_set()
         window.grab_set()
-        self._window.wait_window(window)
-        if self._window.winfo_exists():
-            self._window.grab_set()
+        manager = self._window
+        manager.wait_window(window)
+        # The manager itself may have been closed while the
+        # prompt was up; then there is nothing to hand the
+        # grab back to.
+        if (self._window is manager
+                and manager.winfo_exists()):
+            manager.grab_set()
         return result[0] if result else None
 
     def _open_double_clicked(self, event):

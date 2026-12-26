@@ -19,10 +19,12 @@ from itgmania_library import library_course_management as management
 from itgmania_library import theme
 from itgmania_library.course_management_dialog import (
     CourseManagementDialog,
-    _delete_confirmation,
-    _rename_confirmation,
 )
-from itgmania_library.library_course_management import CourseFile
+from itgmania_library.library_course_management import (
+    CourseFile,
+    delete_confirmation as _delete_confirmation,
+    rename_confirmation as _rename_confirmation,
+)
 from tests.test_library_course_management import write_course
 
 
@@ -446,6 +448,7 @@ class CourseManagementOperationLiveTests(
         def fake_trash(root, target):
             trashed.append((root, target))
             Path(target).unlink()
+            return "recycled"
 
         with mock.patch.object(
                 dialog_module, "delete_course", fake_trash), \
@@ -503,15 +506,109 @@ class CourseManagementOperationLiveTests(
         self.current[0] = str(path)
         dialog = self.open_dialog()
         self.select(dialog, "mine.crs")
+        # Answering Yes matters: with No, delete would not be
+        # called even if the open-course check were broken.
         with mock.patch.object(
                 dialog_module, "delete_course") as delete, \
                 mock.patch.object(
                     dialog_module.messagebox, "askyesno",
-                    return_value=False), \
+                    return_value=True), \
                 mock.patch.object(
-                    dialog_module.messagebox, "showwarning"):
+                    dialog_module.messagebox, "showwarning"
+                ) as warning:
             dialog._buttons["Delete…"].invoke()
         delete.assert_not_called()
+        self.assertIn("Close it first",
+                      warning.call_args.args[1])
+        self.assertTrue(path.exists())
+
+    def test_hard_link_alias_is_not_the_open_course(self):
+        path = write_course(self.courses / "mine.crs", "Mine")
+        alias = self.courses / "alias.crs"
+        os.link(path, alias)
+        self.current[0] = str(path)
+        dialog = self.open_dialog()
+        self.select(dialog, "alias.crs")
+        dialog._prompt_new_stem = lambda course: "renamed"
+        with mock.patch.object(
+                dialog_module.messagebox, "askyesno",
+                return_value=True):
+            dialog._buttons["Rename…"].invoke()
+        self.root.update()
+        # The builder still points at mine.crs; only the alias
+        # name moved.
+        self.assertEqual(self.renamed, [])
+        self.assertTrue(path.exists())
+        self.assertTrue(
+            (self.courses / "renamed.crs").exists())
+        self.select(dialog, "renamed.crs")
+        with mock.patch.object(
+                dialog_module, "delete_course",
+                return_value="recycled") as delete, \
+                mock.patch.object(
+                    dialog_module.messagebox, "askyesno",
+                    return_value=True), \
+                mock.patch.object(
+                    dialog_module.messagebox, "showwarning"
+                ) as warning:
+            dialog._buttons["Delete…"].invoke()
+        delete.assert_called_once()
+        warning.assert_not_called()
+
+    def test_delete_permanent_outcome_reported_as_itself(self):
+        path = write_course(self.courses / "mine.crs", "Mine")
+        dialog = self.open_dialog()
+        self.select(dialog, "mine.crs")
+        with mock.patch.object(
+                dialog_module, "delete_course",
+                return_value="permanently-deleted"), \
+                mock.patch.object(
+                    dialog_module.messagebox, "askyesno",
+                    return_value=True):
+            dialog._buttons["Delete…"].invoke()
+        self.root.update()
+        self.assertIn("deleted permanently",
+                      dialog._status_var.get())
+        self.assertNotIn("Sent mine.crs to the Recycle Bin",
+                         dialog._status_var.get())
+
+    def test_rename_typed_extension_not_doubled(self):
+        write_course(self.courses / "mine.crs", "Mine")
+        dialog = self.open_dialog()
+        self.select(dialog, "mine.crs")
+        dialog._prompt_new_stem = lambda course: "yours.crs"
+        with mock.patch.object(
+                dialog_module.messagebox, "askyesno",
+                return_value=True):
+            dialog._buttons["Rename…"].invoke()
+        self.root.update()
+        self.assertTrue((self.courses / "yours.crs").exists())
+        self.assertFalse(
+            (self.courses / "yours.crs.crs").exists())
+
+    def test_refresh_selects_exact_case_variant(self):
+        write_course(self.courses / "Mine.crs", "Aardvark")
+        lower = write_course(self.courses / "mine.crs", "Zebra")
+        names = [entry.name
+                 for entry in os.scandir(self.courses)]
+        if len(names) < 2:
+            self.skipTest("case-insensitive volume")
+        dialog = self.open_dialog()
+        dialog.refresh(select_path=str(lower))
+        self.root.update()
+        self.assertEqual(dialog._selected_path(), str(lower))
+
+    def test_close_manager_during_rename_prompt(self):
+        path = write_course(self.courses / "mine.crs", "Mine")
+        dialog = self.open_dialog()
+        self.select(dialog, "mine.crs")
+        course = dialog._selected_course()
+        self.root.after(50, dialog.close)
+        result = dialog._prompt_new_stem(course)
+        self.root.update()
+        self.assertIsNone(result)
+        self.assertIsNone(dialog._window)
+        self.assertTrue(path.exists())
 
     def test_install_derived_mutations_disabled_and_refused(self):
         path = write_course(self.courses / "bundled.crs", "B")

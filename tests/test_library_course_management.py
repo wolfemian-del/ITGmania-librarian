@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 from itgmania_library import library_course_management as management
+from itgmania_library import library_recycle_bin as recycle_bin
 from itgmania_library.library_course_management import (
     resolve_courses_dir,
     scan_courses,
@@ -360,7 +361,8 @@ class CourseOperationTests(unittest.TestCase):
                "a\\b", "a|b", "a?b", "a*b", "a\tb", "name.",
                "name ", "CON", "con.old", "PRN", "AUX", "NUL",
                "COM1", "lpt9.txt", "._hidden", "ignore-mine",
-               "IGNORE-mine"]
+               "IGNORE-mine", "COM\u00b9", "LPT\u00b2",
+               "COM0", "LPT0", "NUL .old", "conin$"]
         for stem in bad:
             with self.subTest(stem=stem):
                 with self.assertRaises(
@@ -473,60 +475,102 @@ class CourseOperationTests(unittest.TestCase):
     def test_delete_sends_exactly_the_selected_file(self):
         path = write_course(self.root / "mine.crs", "Mine")
         other = write_course(self.root / "other.crs", "Other")
-        trashed = []
+        sent = []
+
+        def fake_recycle(target):
+            sent.append(target)
+            Path(target).unlink()
+            return recycle_bin.RecycleResult(
+                "recycled", False, 0, True, False, False)
+
         with mock.patch.object(
-                management, "_load_trash",
-                return_value=trashed.append):
-            management.delete_course(str(self.root), str(path))
-        self.assertEqual(trashed, [str(path)])
+                management.library_recycle_bin, "recycle_delete",
+                fake_recycle), \
+                mock.patch.object(
+                    management, "_load_send2trash",
+                    return_value=lambda target: (
+                        sent.append(target),
+                        Path(target).unlink())):
+            outcome = management.delete_course(
+                str(self.root), str(path))
+        self.assertEqual(outcome, "recycled")
+        self.assertEqual(sent, [str(path)])
         self.assertTrue(other.exists())
 
+    def test_delete_permanent_outcome_returned_not_success(self):
+        path = write_course(self.root / "mine.crs", "Mine")
+        result = recycle_bin.RecycleResult(
+            "permanently-deleted", False, 0, False, False, False)
+        with mock.patch.object(management.os, "name", "nt"), \
+                mock.patch.object(
+                    management.library_recycle_bin,
+                    "recycle_delete", return_value=result):
+            outcome = management.delete_course(
+                str(self.root), str(path))
+        self.assertEqual(outcome, "permanently-deleted")
+
+    def test_delete_refused_outcome_raises_its_wording(self):
+        path = write_course(self.root / "mine.crs", "Mine")
+        result = recycle_bin.RecycleResult(
+            "refused", True, None, False, None, True)
+        with mock.patch.object(management.os, "name", "nt"), \
+                mock.patch.object(
+                    management.library_recycle_bin,
+                    "recycle_delete", return_value=result):
+            with self.assertRaises(
+                    management.CourseManagementError) as caught:
+                management.delete_course(
+                    str(self.root), str(path))
+        self.assertIn("was not deleted", str(caught.exception))
+        self.assertTrue(path.exists())
     def test_delete_failure_reports_and_never_unlinks(self):
         path = write_course(self.root / "mine.crs", "Mine")
 
         def failing_trash(target):
             raise OSError("no recycle bin on this volume")
 
+        failed = recycle_bin.RecycleResult(
+            "failed", False, None, False, None, True)
         with mock.patch.object(
-                management, "_load_trash",
-                return_value=failing_trash), \
+                management.library_recycle_bin, "recycle_delete",
+                return_value=failed), \
+                mock.patch.object(
+                    management, "_load_send2trash",
+                    return_value=failing_trash), \
                 mock.patch.object(os, "unlink") as unlink, \
                 mock.patch.object(os, "remove") as remove:
             with self.assertRaises(
                     management.CourseManagementError) as caught:
                 management.delete_course(
                     str(self.root), str(path))
-        self.assertIn("Recycle Bin", str(caught.exception))
+        self.assertIn("Could not delete mine.crs",
+                      str(caught.exception))
+        self.assertIn("still there", str(caught.exception))
         unlink.assert_not_called()
         remove.assert_not_called()
         self.assertTrue(path.exists())
-
-    def test_delete_unavailable_when_safe_backend_missing(self):
-        # The top-level package imports but the modern backend
-        # does not: Delete refuses, legacy never called.
+    def test_delete_unavailable_when_backend_missing(self):
+        # pywin32 missing on Windows: Delete refuses with the
+        # reason, and send2trash is never reached there.
         path = write_course(self.root / "mine.crs", "Mine")
-        real_import = management.importlib.import_module
-
-        def guarded_import(name):
-            if name == "send2trash.win.modern":
-                raise ImportError("no pywin32")
-            return real_import(name)
-
-        with mock.patch.object(
-                management.os, "name", "nt"), \
+        with mock.patch.object(management.os, "name", "nt"), \
                 mock.patch.object(
-                    management.importlib, "import_module",
-                    guarded_import):
+                    management.library_recycle_bin,
+                    "unavailable_reason",
+                    return_value="no pywin32"), \
+                mock.patch.object(
+                    management.library_recycle_bin,
+                    "recycle_delete",
+                    side_effect=recycle_bin.RecycleUnavailable(
+                        "no pywin32")):
             reason = management.trash_unavailable_reason()
             with self.assertRaises(
                     management.CourseManagementError):
                 management.delete_course(
                     str(self.root), str(path))
         self.assertIn("Delete is unavailable", reason)
+        self.assertIn("pywin32", reason)
         self.assertTrue(path.exists())
-
-    @unittest.skipIf(os.name == "nt",
-                     "symlink creation needs privilege there")
     def test_symlinked_file_and_group_refused_but_listed(self):
         real = write_course(
             Path(self.tmp.name) / "real.crs", "Real")
@@ -624,14 +668,323 @@ class CourseOperationTests(unittest.TestCase):
                 str(junction / "grouped.crs"))
         self.assertTrue((outside / "grouped.crs").exists())
 
-    @unittest.skipUnless(os.name == "nt", "Windows backend pin")
-    def test_send2trash_modern_backend_imports(self):
-        # After pip install -r requirements.txt the safe
-        # backend must import on Windows (Proposal 0040, §6).
-        from send2trash.win.modern import send2trash
-        self.assertTrue(callable(send2trash))
-        self.assertIsNone(management.trash_unavailable_reason())
+    @unittest.skipUnless(os.name == "nt", "Windows rename")
+    def test_rename_collision_created_after_validation_windows(
+            self):
+        # The destination appears after the pre-check;
+        # os.rename itself must refuse and keep its bytes.
+        path = write_course(self.root / "mine.crs", "Mine")
+        other = write_course(self.root / "yours.crs", "Yours")
+        before = other.read_bytes()
+        with mock.patch.object(
+                management.os.path, "lexists",
+                return_value=False):
+            with self.assertRaises(
+                    management.CourseManagementError):
+                management.rename_course(
+                    str(self.root), str(path), "yours")
+        self.assertTrue(path.exists())
+        self.assertEqual(other.read_bytes(), before)
 
+    def test_rename_into_ignore_marker_refused(self):
+        path = write_course(self.root / "mine.crs", "Mine")
+        (self.root / "ignore-yours.crs").write_text(
+            "marker", encoding="utf-8")
+        with self.assertRaises(management.CourseManagementError):
+            management.rename_course(
+                str(self.root), str(path), "yours")
+        self.assertTrue(path.exists())
+        self.assertFalse((self.root / "yours.crs").exists())
+
+    def test_duplicate_skips_ignore_marker_name(self):
+        path = write_course(self.root / "mine.crs", "Mine")
+        (self.root / "ignore-mine (copy).crs").write_text(
+            "marker", encoding="utf-8")
+        new = management.duplicate_course(
+            str(self.root), str(path))
+        self.assertEqual(
+            new, str(self.root / "mine (copy 2).crs"))
+
+    def test_case_variant_collision_refused(self):
+        # On a case-sensitive folder Mine.crs is a different
+        # course from mine.crs and must not be replaced; on a
+        # case-insensitive one the two cannot coexist.
+        path = write_course(self.root / "mine.crs", "Mine")
+        other = write_course(self.root / "Mine.crs", "Other")
+        names = [entry.name for entry in os.scandir(self.root)]
+        if len(names) < 2:
+            self.skipTest("case-insensitive volume")
+        before = other.read_bytes()
+        with self.assertRaises(management.CourseManagementError):
+            management.rename_course(
+                str(self.root), str(path), "Mine")
+        self.assertEqual(other.read_bytes(), before)
+        self.assertTrue(path.exists())
+
+    def test_case_only_rename_on_case_insensitive_volume(self):
+        # Simulate default macOS/Windows volumes: the new
+        # spelling already resolves to the same file, so it
+        # is a spelling change, not a collision.
+        path = write_course(self.root / "mine.crs", "Mine")
+        renamed = []
+        with mock.patch.object(
+                management.os.path, "lexists",
+                return_value=True), \
+                mock.patch.object(
+                    management.os.path, "samefile",
+                    return_value=True), \
+                mock.patch.object(
+                    management.os, "rename",
+                    lambda src, dst: renamed.append((src, dst))):
+            new = management.rename_course(
+                str(self.root), str(path), "Mine")
+        self.assertEqual(new, str(self.root / "Mine.crs"))
+        self.assertEqual(
+            renamed, [(str(path), str(self.root / "Mine.crs"))])
+
+    @unittest.skipIf(os.name == "nt",
+                     "symlink creation needs privilege there")
+    def test_root_through_link_and_dotdot_agrees_with_scan(self):
+        # base/link -> other/child, so base/link/../Courses is
+        # other/Courses to the OS; textual ".." removal would
+        # name base/Courses, a different folder whose
+        # same-named file must not be touched.
+        base = Path(self.tmp.name) / "base"
+        other = Path(self.tmp.name) / "other"
+        listed = write_course(
+            other / "Courses" / "mine.crs", "Listed")
+        decoy = write_course(
+            base / "Courses" / "mine.crs", "Decoy")
+        (other / "child").mkdir(parents=True)
+        base.mkdir(parents=True, exist_ok=True)
+        (base / "link").symlink_to(
+            other / "child", target_is_directory=True)
+        spelled_root = str(base / "link" / ".." / "Courses")
+        scan = scan_courses(spelled_root)
+        self.assertEqual(
+            [course.path for course in scan.files],
+            [str(listed)])
+        new = management.rename_course(
+            spelled_root, scan.files[0].path, "yours")
+        self.assertTrue(Path(new).exists())
+        self.assertFalse(listed.exists())
+        self.assertTrue(decoy.exists())
+
+
+class RecycleOutcomeTests(unittest.TestCase):
+    """Proposal 0040 section 4.3 outcome table, stubbed sink."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "mine.crs"
+        self.path.write_bytes(b"course")
+
+    def run_delete(self, stub, **kwargs):
+        return recycle_bin.recycle_delete(
+            str(self.path), _operation=stub, **kwargs)
+
+    def test_recycled_row(self):
+        def stub(sink, path):
+            sink.PreDeleteItem(0x80, None)
+            sink.PostDeleteItem(0x80, None, 0, object())
+            Path(path).unlink()
+            return False
+        result = self.run_delete(stub)
+        self.assertEqual(result.outcome, "recycled")
+
+    def test_recycled_evidence_but_file_present_is_failed(self):
+        def stub(sink, path):
+            sink.PostDeleteItem(0x80, None, 0, object())
+            return False
+        self.assertEqual(self.run_delete(stub).outcome, "failed")
+
+    def test_veto_refuses_and_records(self):
+        def stub(sink, path):
+            sink.PreDeleteItem(0, None)
+            return False
+        result = self.run_delete(stub)
+        self.assertEqual(result.outcome, "refused")
+        self.assertTrue(result.vetoed)
+        self.assertTrue(self.path.exists())
+
+    def test_sink_veto_raises_not_just_records(self):
+        # Returning an error code is the send2trash bug: the
+        # veto must raise so pywin32 turns it into a failure.
+        sink = recycle_bin._RecycleSink()
+        with self.assertRaises(RuntimeError):
+            sink.PreDeleteItem(0, None)
+        self.assertTrue(sink.vetoed)
+        sink.PreDeleteItem(0x80, None)
+
+    def test_veto_then_perform_error_still_refused(self):
+        def stub(sink, path):
+            try:
+                sink.PreDeleteItem(0, None)
+            except RuntimeError:
+                raise OSError("PerformOperations failed")
+            return False
+        self.assertEqual(self.run_delete(stub).outcome, "refused")
+
+    def test_veto_but_file_gone_is_no_confirmed_result(self):
+        def stub(sink, path):
+            try:
+                sink.PreDeleteItem(0, None)
+            except RuntimeError:
+                Path(path).unlink()
+                raise
+            return False
+        self.assertEqual(
+            self.run_delete(stub).outcome,
+            "no-confirmed-result")
+
+    def test_permanent_row(self):
+        def stub(sink, path):
+            sink.PreDeleteItem(0x282, None)
+            sink.PostDeleteItem(0x282, None, 0x270008, None)
+            Path(path).unlink()
+            return False
+        self.assertEqual(
+            self.run_delete(stub).outcome,
+            "permanently-deleted")
+
+    def test_permissive_sink_reports_permanent(self):
+        def stub(sink, path):
+            sink.PreDeleteItem(0, None)
+            sink.PostDeleteItem(0, None, 0, None)
+            Path(path).unlink()
+            return False
+        result = self.run_delete(stub, _veto=False)
+        self.assertEqual(
+            result.outcome, "permanently-deleted")
+        self.assertFalse(result.vetoed)
+
+    def test_gone_without_confirmation_rows(self):
+        cases = {
+            "no callback": lambda sink, path: False,
+            "failed hrDelete": lambda sink, path: (
+                sink.PostDeleteItem(0, None, -2147467259, None),
+                False)[1],
+            "aborted": lambda sink, path: (
+                sink.PostDeleteItem(0x80, None, 0, object()),
+                True)[1],
+            "unknown abort": lambda sink, path: (
+                sink.PostDeleteItem(0, None, 0, None), None)[1],
+        }
+        for name, behaviour in cases.items():
+            with self.subTest(case=name):
+                self.path.write_bytes(b"course")
+
+                def stub(sink, path, behaviour=behaviour):
+                    aborted = behaviour(sink, path)
+                    Path(path).unlink()
+                    return aborted
+                self.assertEqual(
+                    self.run_delete(stub).outcome,
+                    "no-confirmed-result")
+
+    def test_present_without_confirmation_is_failed(self):
+        cases = {
+            "no callback": lambda sink, path: False,
+            "failed hrDelete": lambda sink, path: (
+                sink.PostDeleteItem(0, None, -2147467259, None),
+                False)[1],
+            "aborted": lambda sink, path: True,
+        }
+        for name, behaviour in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(
+                    self.run_delete(behaviour).outcome, "failed")
+                self.assertTrue(self.path.exists())
+
+    def test_error_before_perform(self):
+        def failing(sink, path):
+            raise OSError("setup failed")
+        self.assertEqual(
+            self.run_delete(failing).outcome, "failed")
+
+        def failing_gone(sink, path):
+            Path(path).unlink()
+            raise OSError("setup failed")
+        self.assertEqual(
+            self.run_delete(failing_gone).outcome,
+            "no-confirmed-result")
+
+    def test_unknown_existence_is_failed_not_gone(self):
+        def stub(sink, path):
+            sink.PostDeleteItem(0x80, None, 0, object())
+            return False
+        with mock.patch.object(
+                recycle_bin, "_file_exists", return_value=None):
+            result = self.run_delete(stub)
+        self.assertEqual(result.outcome, "failed")
+        message = recycle_bin.delete_outcome_message(
+            result.outcome, "mine.crs", result.exists)
+        self.assertIn("could not be told", message)
+
+    def test_outcome_wordings(self):
+        cases = [
+            ("recycled", False,
+             "Sent mine.crs to the Recycle Bin."),
+            ("refused", True, "was not deleted"),
+            ("permanently-deleted", False,
+             "deleted permanently"),
+            ("no-confirmed-result", False, "no longer there"),
+            ("failed", True, "still there"),
+        ]
+        for outcome, exists, fragment in cases:
+            with self.subTest(outcome=outcome):
+                self.assertIn(
+                    fragment,
+                    recycle_bin.delete_outcome_message(
+                        outcome, "mine.crs", exists))
+
+
+@unittest.skipUnless(os.name == "nt", "Windows recycle pin")
+class WindowsRecyclePinTests(unittest.TestCase):
+    """Proposal 0040 section 6: the strict Windows pin.
+
+    Runs in windows-ui through this file. The UNC control
+    fails, never skips, if the share is unreachable.
+    """
+
+    def test_pywin32_loads_recycles_local_refuses_unc(self):
+        self.assertIsNone(management.trash_unavailable_reason())
+        with tempfile.TemporaryDirectory() as tmp:
+            local = Path(tmp) / "throwaway.crs"
+            local.write_bytes(b"local")
+            result = recycle_bin.recycle_delete(str(local))
+            self.assertEqual(result.outcome, "recycled")
+            self.assertTrue(result.recycled_item)
+            self.assertFalse(local.exists())
+
+            drive, rest = os.path.splitdrive(tmp)
+            if not drive.endswith(":"):
+                self.fail(f"no drive letter for {tmp}")
+            unc_dir = "\\\\localhost\\" + drive[0] + "$" + rest
+            refused = Path(unc_dir) / "refused.crs"
+            # Writing through the share is the reachability
+            # check: an unreachable share errors here, which
+            # fails the test rather than skipping it.
+            refused.write_bytes(b"refused-bytes")
+            try:
+                result = recycle_bin.recycle_delete(
+                    str(refused))
+                self.assertEqual(result.outcome, "refused")
+                self.assertTrue(result.vetoed)
+                self.assertEqual(
+                    refused.read_bytes(), b"refused-bytes")
+            finally:
+                if refused.exists():
+                    refused.unlink()
+
+            permissive = Path(unc_dir) / "permissive.crs"
+            permissive.write_bytes(b"permissive")
+            result = recycle_bin.recycle_delete(
+                str(permissive), _veto=False)
+            self.assertEqual(
+                result.outcome, "permanently-deleted")
+            self.assertFalse(permissive.exists())
 
 if __name__ == "__main__":
     unittest.main()

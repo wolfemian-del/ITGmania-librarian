@@ -18,7 +18,11 @@ import shutil
 import stat
 from pathlib import Path
 
+from itgmania_library import library_recycle_bin
 from itgmania_library.library_course import parse_course_document
+from itgmania_library.library_recycle_bin import (
+    delete_outcome_message,
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -120,6 +124,11 @@ def scan_courses(root):
     if not stat.S_ISDIR(root_stat.st_mode):
         return CourseScan(
             (), reason=f"The courses folder is not a folder: {root}")
+    # Normalise the root once, so the listed paths and the
+    # operations agree even when the configured path goes
+    # through a link followed by "..": the OS resolves that
+    # to a different folder than textual ".." removal does.
+    root_path = Path(os.path.realpath(root_path))
     try:
         root_entries = list(os.scandir(root_path))
     except OSError as exc:
@@ -170,9 +179,14 @@ class CourseManagementError(Exception):
 # Windows reserved device names, refused before the first dot:
 # CON.old is as reserved as CON (Proposal 0040, section 4.3).
 _RESERVED_STEMS = frozenset(
-    ["CON", "PRN", "AUX", "NUL"]
-    + [f"COM{number}" for number in range(1, 10)]
-    + [f"LPT{number}" for number in range(1, 10)])
+    ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+    + [f"COM{number}" for number in range(0, 10)]
+    + [f"LPT{number}" for number in range(0, 10)])
+
+# Windows also reserves the superscript spellings COM\u00b9,
+# COM\u00b2, COM\u00b3 and the LPT equivalents.
+_SUPERSCRIPT_DIGITS = str.maketrans(
+    "\u00b9\u00b2\u00b3", "123")
 
 _FORBIDDEN_STEM_CHARS = '<>:"/\\|?*'
 
@@ -181,34 +195,57 @@ def rename_course(root, path, new_stem):
     """Rename a course file, keeping its extension as spelled.
 
     The new stem is validated against Windows filename rules and
-    the names the game hides. An existing destination is never
-    replaced, including one created after validation: on Windows
-    os.rename itself refuses it; on POSIX the source is linked
-    to the destination (os.link fails if it exists, however
-    recently it appeared) and then unlinked, so a crash leaves
-    both names, never a replaced course. Where os.link is
+    the names the game hides, including an existing
+    ignore-<new name> marker beside it, which would hide the
+    renamed course from the game and this list alike. An
+    existing destination is never replaced, including one
+    created after validation: on Windows os.rename itself
+    refuses it; on POSIX the source is linked to the
+    destination (os.link fails if it exists, however recently
+    it appeared) and then unlinked, so a crash leaves both
+    names, never a replaced course. Where os.link is
     unsupported the failure is reported, never a fallback to
     os.rename. A case-only rename is allowed and changes the
-    on-disk spelling. Returns the new path.
+    on-disk spelling, including on case-insensitive volumes
+    where the destination spelling already resolves to the
+    same file. Returns the new path.
     """
     source = _validated_target(root, path)
     validate_course_stem(new_stem)
     filename = os.path.basename(source)
+    folder = os.path.dirname(source)
     destination = os.path.join(
-        os.path.dirname(source), new_stem + filename[-4:])
+        folder, new_stem + filename[-4:])
     if destination == source:
         return source
-    case_only = (os.path.normcase(destination)
-                 == os.path.normcase(source))
-    if not case_only and os.path.lexists(destination):
+    if _ignore_marker_exists(
+            folder, os.path.basename(destination)):
+        raise CourseManagementError(
+            f"ignore-{os.path.basename(destination)} is in "
+            "that folder, so the game would hide a course "
+            "with the new name. Remove the marker first, or "
+            "choose another name.")
+    folded_equal = (destination.casefold()
+                    == source.casefold())
+    destination_exists = os.path.lexists(destination)
+    same_file = False
+    if destination_exists:
+        try:
+            same_file = os.path.samefile(source, destination)
+        except OSError:
+            same_file = False
+    if destination_exists and not same_file:
         raise CourseManagementError(
             f"A file named {os.path.basename(destination)} "
             "already exists in that folder.")
+    # A destination that already resolves to the source itself
+    # is a case-only spelling change on a case-insensitive
+    # volume; os.rename changes the spelling and there is no
+    # other course to replace. Everywhere else the
+    # no-replace primitive below guards the race.
+    spelling_only = folded_equal and same_file
     try:
-        if case_only or os.name == "nt":
-            # A case-only rename names the same file, so there
-            # is no other course to replace; on Windows rename
-            # refuses an existing destination outright.
+        if spelling_only or os.name == "nt":
             os.rename(source, destination)
         else:
             os.link(source, destination)
@@ -217,7 +254,7 @@ def rename_course(root, path, new_stem):
             except OSError as exc:
                 raise CourseManagementError(
                     "The course now has both its old and new "
-                    f"names: the new name was created but the "
+                    "names: the new name was created but the "
                     f"old one could not be removed ({exc})."
                 ) from exc
     except FileExistsError as exc:
@@ -230,8 +267,6 @@ def rename_course(root, path, new_stem):
         raise CourseManagementError(
             f"The course could not be renamed: {exc}") from exc
     return destination
-
-
 def duplicate_course(root, path):
     """Copy a course's exact bytes beside it, exclusively.
 
@@ -258,6 +293,12 @@ def duplicate_course(root, path):
                       else f" (copy {number})")
             destination = os.path.join(
                 folder, f"{stem}{suffix}{extension}")
+            if _ignore_marker_exists(
+                    folder, os.path.basename(destination)):
+                # The copy would be hidden by the marker;
+                # the next free name is the first usable one.
+                number += 1
+                continue
             try:
                 copy = open(destination, "xb")
             except FileExistsError:
@@ -286,60 +327,81 @@ def duplicate_course(root, path):
 def delete_course(root, path):
     """Send a course file to the Recycle Bin.
 
-    On Windows only through send2trash.win.modern, imported
-    directly: the top-level send2trash chooses its backend at
-    import and silently binds a legacy fallback that can
-    destroy a file permanently on a drive with no Recycle Bin
-    (Proposal 0040, section 3). A failure is reported and never
-    retried by unlinking; whether the file remains after a
-    native failure is the caller's to observe, not promised
-    here.
+    On Windows through the app's own IFileOperation wrapper
+    (library_recycle_bin), never send2trash: its sink's veto
+    does not stop a permanent delete where Windows cannot
+    recycle (Proposal 0040, section 3 as amended). Returns
+    the outcome, "recycled" or "permanently-deleted"; the
+    refused, no-confirmed-result, and failed outcomes raise
+    CourseManagementError carrying the section 4.4 wording,
+    so success is announced only for the recycled row. Off
+    Windows the top-level send2trash function is the backend
+    and a call returning normally counts as recycled. A
+    failure is reported and never retried by unlinking.
     """
     source = _validated_target(root, path)
-    trash = _load_trash()
+    filename = os.path.basename(source)
+    if os.name == "nt":
+        try:
+            result = library_recycle_bin.recycle_delete(source)
+        except library_recycle_bin.RecycleUnavailable as exc:
+            raise CourseManagementError(
+                _trash_unavailable_message(exc)) from exc
+        if result.outcome in ("recycled",
+                              "permanently-deleted"):
+            return result.outcome
+        raise CourseManagementError(delete_outcome_message(
+            result.outcome, filename, result.exists))
+    trash = _load_send2trash()
     try:
         trash(source)
     except OSError as exc:
-        raise CourseManagementError(
-            "The course could not be sent to the Recycle Bin: "
-            f"{exc}. It has not been deleted any other way."
-        ) from exc
-
-
+        exists = library_recycle_bin._file_exists(source)
+        raise CourseManagementError(delete_outcome_message(
+            "failed", filename, exists)) from exc
+    return "recycled"
 def trash_unavailable_reason():
     """Why Delete is unavailable, or None when it can run.
 
     The import check is the only preflight: whether a
-    particular volume can recycle is not detectable in advance,
-    so a volume-specific failure is reported when Delete is
-    attempted (Proposal 0040, section 4.4).
+    particular volume can recycle is not detectable in
+    advance, so a volume-specific failure is reported when
+    Delete is attempted (Proposal 0040, section 4.4).
     """
+    if os.name == "nt":
+        reason = library_recycle_bin.unavailable_reason()
+        if reason is not None:
+            return _trash_unavailable_message(reason)
+        return None
     try:
-        _load_trash()
+        _load_send2trash()
     except CourseManagementError as exc:
         return str(exc)
     return None
 
 
-def _load_trash():
-    """The safe trash function, or CourseManagementError.
+def _trash_unavailable_message(detail):
+    backend = ("pywin32" if os.name == "nt"
+               else "send2trash[nativelib]")
+    return (
+        f"Delete is unavailable: {backend} could not be "
+        f"loaded ({detail}). Run pip install -r "
+        "requirements.txt, then reopen Manage courses.")
+
+
+def _load_send2trash():
+    """The off-Windows trash function, or an error.
 
     Lazy and guarded, so a missing package disables Delete
-    instead of crashing startup.
+    instead of crashing startup. Never called on Windows,
+    where neither send2trash backend is reachable.
     """
-    module_name = ("send2trash.win.modern" if os.name == "nt"
-                   else "send2trash")
     try:
-        module = importlib.import_module(module_name)
+        module = importlib.import_module("send2trash")
     except ImportError as exc:
         raise CourseManagementError(
-            "Delete is unavailable: the send2trash package's "
-            "safe Recycle Bin backend could not be loaded "
-            f"({exc}). Run pip install -r requirements.txt, "
-            "then reopen Manage courses.") from exc
+            _trash_unavailable_message(exc)) from exc
     return module.send2trash
-
-
 def validate_course_stem(stem):
     """A new filename stem the game and Windows both accept."""
     if not stem or not str(stem).strip():
@@ -355,7 +417,11 @@ def validate_course_stem(stem):
     if stem.endswith((".", " ")):
         raise CourseManagementError(
             "The new name cannot end with a dot or a space.")
-    if stem.split(".", 1)[0].upper() in _RESERVED_STEMS:
+    # DOS device parsing trims the part before the first dot,
+    # so "NUL .old" is as reserved as "NUL".
+    head = stem.split(".", 1)[0].strip().upper().translate(
+        _SUPERSCRIPT_DIGITS)
+    if head in _RESERVED_STEMS:
         raise CourseManagementError(
             f"{stem} is a reserved Windows device name.")
     if stem.startswith("._"):
@@ -384,27 +450,28 @@ def _validated_target(root, path):
     group, back to the root, or out of the tree (a Windows
     junction included: is_symlink does not report junctions)
     is refused. The root itself may be a symlink when the user
-    set it explicitly; containment is stated relative to it.
-    This protects against stale selections and filesystem
-    changes made before revalidation, not a concurrent process
+    set it explicitly; containment is stated relative to it,
+    and a root spelled through a link followed by ".." is
+    resolved by the OS, never by textual ".." removal, which
+    would name a different folder than the scan listed. This
+    protects against stale selections and filesystem changes
+    made before revalidation, not a concurrent process
     swapping a checked folder between validation and mutation.
-    Returns the target as an absolute path.
+    Returns the target in its real folder.
     """
     if not root or not path:
         raise CourseManagementError(
             "No course is selected in a courses folder.")
-    root_abs = os.path.abspath(str(root))
-    path_abs = os.path.abspath(str(path))
-    relative = os.path.relpath(path_abs, root_abs)
-    parts = relative.split(os.sep)
-    if (os.path.isabs(relative) or ".." in parts
-            or len(parts) > 2
+    root_text = str(root)
+    path_text = str(path)
+    parts = _root_relative_parts(root_text, path_text)
+    if (parts is None or len(parts) > 2
             or not _is_course_filename(parts[-1])):
         raise CourseManagementError(
             "That file is not a course in the selected folder "
             "or one of its group folders.")
     try:
-        source_stat = os.lstat(path_abs)
+        source_stat = os.lstat(path_text)
     except FileNotFoundError as exc:
         raise CourseManagementError(
             f"{parts[-1]} no longer exists. Refresh the list."
@@ -417,9 +484,10 @@ def _validated_target(root, path):
             f"{parts[-1]} is not a regular file (it may be a "
             "link), so it cannot be renamed, duplicated, or "
             "deleted here. It can still be opened.")
+    parent_text = os.path.dirname(path_text)
     if len(parts) == 2:
         try:
-            group_stat = os.lstat(os.path.dirname(path_abs))
+            group_stat = os.lstat(parent_text)
         except OSError as exc:
             raise CourseManagementError(
                 f"The group folder {parts[0]} could not be "
@@ -430,10 +498,10 @@ def _validated_target(root, path):
                 "a folder, so its courses cannot be renamed, "
                 "duplicated, or deleted here. They can still "
                 "be opened.")
-    expected_parent = os.path.realpath(root_abs)
+    expected_parent = os.path.realpath(root_text)
     if len(parts) == 2:
         expected_parent = os.path.join(expected_parent, parts[0])
-    actual_parent = os.path.realpath(os.path.dirname(path_abs))
+    actual_parent = os.path.realpath(parent_text)
     if (os.path.normcase(actual_parent)
             != os.path.normcase(expected_parent)):
         raise CourseManagementError(
@@ -442,9 +510,134 @@ def _validated_target(root, path):
             "a link or junction), so it cannot be renamed, "
             "duplicated, or deleted here. It can still be "
             "opened.")
-    return path_abs
+    return os.path.join(actual_parent, parts[-1])
 
 
+def _root_relative_parts(root_text, path_text):
+    """The path's parts under the root, or None when outside.
+
+    The scan hands back root-joined paths, so a textual prefix
+    is the honest relative form: it keeps a root spelled
+    through a link followed by ".." intact for the OS to
+    resolve, where abspath would collapse the ".." as text
+    and name another folder. A path spelled some other way
+    (the real folder while the root is a link) falls back to
+    the absolute-path comparison.
+    """
+    root_trimmed = root_text.rstrip(os.sep)
+    if root_trimmed.endswith(":"):
+        root_trimmed += os.sep
+    if path_text.startswith(root_trimmed + os.sep):
+        relative = path_text[len(root_trimmed) + 1:]
+        return relative.split(os.sep)
+    # Resolve both folders through the OS and compare those:
+    # the scan lists real paths under a normalised root, while
+    # the root may still be spelled through a link and "..".
+    parent = os.path.realpath(os.path.dirname(path_text))
+    relative = os.path.relpath(
+        parent, os.path.realpath(root_text))
+    filename = os.path.basename(path_text)
+    if relative == ".":
+        return [filename]
+    parts = relative.split(os.sep)
+    if os.path.isabs(relative) or ".." in parts:
+        return None
+    return parts + [filename]
+
+
+def _ignore_marker_exists(folder, filename):
+    """Whether an ignore-<filename> marker hides this name.
+
+    The engine matches the marker case-insensitively, so the
+    folder listing is compared casefolded.
+    """
+    wanted = ("ignore-" + filename).casefold()
+    try:
+        entries = os.scandir(folder)
+    except OSError:
+        return False
+    with entries:
+        return any(entry.name.casefold() == wanted
+                   for entry in entries)
+
+
+def same_path(first, second):
+    """Normalized-path equality, the samefile fallback."""
+    return (os.path.normcase(os.path.abspath(first))
+            == os.path.normcase(os.path.abspath(second)))
+
+
+def suffix_neighbours(course, courses):
+    """Other scanned courses whose filename ends with this one.
+
+    Course scores are reassigned to the first course whose path
+    merely ends with the old filename, so a listed neighbour
+    like Hard Stamina.crs can inherit Stamina.crs's scores
+    (Proposal 0040, section 5) — as can the same filename in
+    another group. The check covers the selected folder only,
+    which is what the scan has.
+    """
+    folded = course.filename.casefold()
+    return [other.filename for other in courses
+            if other.path != course.path
+            and other.filename.casefold().endswith(folded)]
+
+
+def score_consequence(course, courses, new_filename=None):
+    """The score wording for a rename/delete confirmation.
+
+    Scores are filed under the file's path. A case-only rename
+    gets no warning at all, neighbour included, since the game
+    matches course paths ignoring case. A rename whose new
+    filename ends with the old one can carry the scores over
+    by the same suffix match. Otherwise the scores generally
+    stop showing under the course and a later file given the
+    old name inherits them; a suffix neighbour can be handed
+    them, with one of two score lists for the same difficulty
+    possibly lost.
+    """
+    filename = course.filename
+    if (new_filename is not None
+            and new_filename.casefold() == filename.casefold()):
+        return ""
+    parts = []
+    if (new_filename is not None
+            and new_filename.casefold().endswith(
+                filename.casefold())):
+        parts.append(
+            "Course high scores are filed under the file's "
+            "path. The new filename ends with the old one, so "
+            "the scores may carry over to the new name by the "
+            "game's suffix match.")
+    else:
+        parts.append(
+            "Course high scores are filed under the file's "
+            "path, so this course's scores will generally no "
+            "longer show under it, and a later file given the "
+            "old name will inherit them.")
+    neighbours = suffix_neighbours(course, courses)
+    if neighbours:
+        names = ", ".join(neighbours)
+        parts.append(
+            f"{names} is also listed: the orphaned scores can "
+            "be handed to it, and one of the two score lists "
+            "for the same difficulty can be lost.")
+    return " ".join(parts)
+
+
+def rename_confirmation(course, new_filename, courses):
+    text = f"Rename {course.filename} to {new_filename}?"
+    consequence = score_consequence(
+        course, courses, new_filename)
+    if consequence:
+        text += "\n\n" + consequence
+    return text
+
+
+def delete_confirmation(course, courses):
+    return (f"Delete {course.filename}?\n\n{course.path}\n\n"
+            "The file will be sent to the Recycle Bin.\n\n"
+            + score_consequence(course, courses))
 def _is_course_filename(name):
     return name.casefold().endswith(".crs")
 
