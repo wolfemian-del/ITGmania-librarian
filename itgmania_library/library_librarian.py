@@ -924,10 +924,17 @@ class LibraryApp:
         The Advanced Search dialog needs no prompt; its geometry is
         captured the same way (issue #98). The main window's own place is
         captured the same way (Proposal 0023): only when the owner moved,
-        resized or maximized it since it opened."""
+        resized or maximized it since it opened. The Data paths dialog
+        is dismissed as Cancel first (#417): its rows edit the live
+        path variables, so any geometry save below would otherwise
+        capture an unfinished required-path edit into settings."""
         if self.course_builder is not None:
             if not self.course_builder.confirm_discard_for_app_exit():
                 return
+        dialog = getattr(self, "_data_paths_dialog", None)
+        if dialog is not None:
+            dialog.close()
+        if self.course_builder is not None:
             self.course_builder.save_window_geometry()
         if self.advanced_search is not None:
             self.advanced_search.save_window_geometry()

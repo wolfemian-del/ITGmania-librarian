@@ -1428,6 +1428,12 @@ class LibraryLoader:
         if source_paths:
             self.loaded_source_paths = source_paths
         if stats_file is not None:
+            # The Data paths dialog can be open over this delivery
+            # (opened during the switch); rebase its opened Stats
+            # baseline before the save below, so its Cancel keeps
+            # the new profile instead of restoring the old one
+            # over it (#416). A no-op when the dialog is closed.
+            self.dialog.note_external_stats(stats_file)
             self.stats_var.set(stats_file)
         settings_error = self.save_settings()
         callback = getattr(self, "on_switch_succeeded", None)
