@@ -124,11 +124,13 @@ def scan_courses(root):
     if not stat.S_ISDIR(root_stat.st_mode):
         return CourseScan(
             (), reason=f"The courses folder is not a folder: {root}")
-    # Normalise the root once, so the listed paths and the
-    # operations agree even when the configured path goes
-    # through a link followed by "..": the OS resolves that
-    # to a different folder than textual ".." removal does.
-    root_path = Path(os.path.realpath(root_path))
+    # Listed paths keep the configured root's spelling (a
+    # mapped drive, a short 8.3 name, a link): realpath here
+    # would rewrite all three in the list, the Delete
+    # confirmation, and the opened course's path. Containment
+    # is still decided by realpath in _validated_target, and
+    # the OS resolves a link followed by ".." when listing,
+    # so the folder listed is the folder operations act on.
     try:
         root_entries = list(os.scandir(root_path))
     except OSError as exc:
@@ -241,9 +243,24 @@ def rename_course(root, path, new_stem):
     # A destination that already resolves to the source itself
     # is a case-only spelling change on a case-insensitive
     # volume; os.rename changes the spelling and there is no
-    # other course to replace. Everywhere else the
-    # no-replace primitive below guards the race.
+    # other course to replace. But when both spellings are
+    # real entries in the folder (a hard link under the other
+    # case on a case-sensitive volume), the destination is a
+    # different name for the file and renaming onto it would
+    # silently keep both names; refuse it as a collision.
+    # Everywhere else the no-replace primitive below guards
+    # the race.
     spelling_only = folded_equal and same_file
+    if spelling_only:
+        try:
+            entries = os.listdir(folder)
+        except OSError:
+            entries = []
+        if (filename in entries
+                and os.path.basename(destination) in entries):
+            raise CourseManagementError(
+                f"A file named {os.path.basename(destination)} "
+                "already exists in that folder.")
     try:
         if spelling_only or os.name == "nt":
             os.rename(source, destination)
@@ -457,14 +474,18 @@ def _validated_target(root, path):
     protects against stale selections and filesystem changes
     made before revalidation, not a concurrent process
     swapping a checked folder between validation and mutation.
-    Returns the target in its real folder.
+    Returns the target spelled as it was listed, under the
+    configured root, so a rename's new path and the builder's
+    heading keep that spelling; containment above is the
+    realpath check, not the spelling returned.
     """
     if not root or not path:
         raise CourseManagementError(
             "No course is selected in a courses folder.")
     root_text = str(root)
     path_text = str(path)
-    parts = _root_relative_parts(root_text, path_text)
+    parts, spelled_under_root = _root_relative_parts(
+        root_text, path_text)
     if (parts is None or len(parts) > 2
             or not _is_course_filename(parts[-1])):
         raise CourseManagementError(
@@ -498,6 +519,31 @@ def _validated_target(root, path):
                 "a folder, so its courses cannot be renamed, "
                 "duplicated, or deleted here. They can still "
                 "be opened.")
+    if len(parts) == 1 and not spelled_under_root:
+        # A path spelled some other way can still arrive
+        # through a group folder linked back to the root:
+        # realpath collapses that link, so the relative form
+        # looks root-level. The spelled parent is a link
+        # whose own parent resolves to the root; refuse it
+        # as the group link it is. A link to the root from
+        # outside the root is the explicit-root case and
+        # stays allowed.
+        try:
+            parent_stat = os.lstat(parent_text)
+        except OSError:
+            parent_stat = None
+        if (parent_stat is not None
+                and not stat.S_ISDIR(parent_stat.st_mode)
+                and os.path.normcase(os.path.realpath(
+                    os.path.dirname(parent_text)))
+                == os.path.normcase(
+                    os.path.realpath(root_text))):
+            raise CourseManagementError(
+                f"The group folder "
+                f"{os.path.basename(parent_text)} is a link "
+                "or not a folder, so its courses cannot be "
+                "renamed, duplicated, or deleted here. They "
+                "can still be opened.")
     expected_parent = os.path.realpath(root_text)
     if len(parts) == 2:
         expected_parent = os.path.join(expected_parent, parts[0])
@@ -510,39 +556,41 @@ def _validated_target(root, path):
             "a link or junction), so it cannot be renamed, "
             "duplicated, or deleted here. It can still be "
             "opened.")
-    return os.path.join(actual_parent, parts[-1])
+    return os.path.join(parent_text, parts[-1])
 
 
 def _root_relative_parts(root_text, path_text):
-    """The path's parts under the root, or None when outside.
+    """The path's parts under the root, and how they were got.
 
-    The scan hands back root-joined paths, so a textual prefix
-    is the honest relative form: it keeps a root spelled
-    through a link followed by ".." intact for the OS to
-    resolve, where abspath would collapse the ".." as text
-    and name another folder. A path spelled some other way
-    (the real folder while the root is a link) falls back to
-    the absolute-path comparison.
+    Returns (parts, spelled_under_root); parts is None when
+    the path is outside. The scan hands back paths spelled
+    under the configured root, so a textual prefix is the
+    honest relative form: it keeps a root spelled through a
+    link followed by ".." intact for the OS to resolve, where
+    abspath would collapse the ".." as text and name another
+    folder, and it keeps a group folder's own name visible to
+    the link check. A path spelled some other way (the real
+    folder while the root is a link) falls back to comparing
+    the resolved folders, and the caller then checks the
+    spelled parent separately, since realpath collapses a
+    group link back to the root.
     """
     root_trimmed = root_text.rstrip(os.sep)
     if root_trimmed.endswith(":"):
         root_trimmed += os.sep
     if path_text.startswith(root_trimmed + os.sep):
         relative = path_text[len(root_trimmed) + 1:]
-        return relative.split(os.sep)
-    # Resolve both folders through the OS and compare those:
-    # the scan lists real paths under a normalised root, while
-    # the root may still be spelled through a link and "..".
+        return relative.split(os.sep), True
     parent = os.path.realpath(os.path.dirname(path_text))
     relative = os.path.relpath(
         parent, os.path.realpath(root_text))
     filename = os.path.basename(path_text)
     if relative == ".":
-        return [filename]
+        return [filename], False
     parts = relative.split(os.sep)
     if os.path.isabs(relative) or ".." in parts:
-        return None
-    return parts + [filename]
+        return None, False
+    return parts + [filename], False
 
 
 def _ignore_marker_exists(folder, filename):
@@ -562,7 +610,23 @@ def _ignore_marker_exists(folder, filename):
 
 
 def same_path(first, second):
-    """Normalized-path equality, the samefile fallback."""
+    """Normalized-path equality, the samefile fallback.
+
+    A path spelled through a link followed by ".." must not
+    be collapsed as text: abspath would name a different
+    folder and could call two different files the same.
+    Such spellings compare as written (made absolute by
+    joining the working directory); the rest normalize.
+    """
+    def spelled(path):
+        text = str(path)
+        if not os.path.isabs(text):
+            text = os.path.join(os.getcwd(), text)
+        return os.path.normcase(text)
+
+    if (".." in str(first).split(os.sep)
+            or ".." in str(second).split(os.sep)):
+        return spelled(first) == spelled(second)
     return (os.path.normcase(os.path.abspath(first))
             == os.path.normcase(os.path.abspath(second)))
 

@@ -506,6 +506,11 @@ class CourseManagementOperationLiveTests(
         self.current[0] = str(path)
         dialog = self.open_dialog()
         self.select(dialog, "mine.crs")
+        # The listed path keeps the linked root's spelling
+        # while the builder holds the real one, so a text
+        # comparison in place of samefile would miss it.
+        self.assertEqual(
+            dialog._selected_path(), str(linked / "mine.crs"))
         # Answering Yes matters: with No, delete would not be
         # called even if the open-course check were broken.
         with mock.patch.object(

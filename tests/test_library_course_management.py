@@ -8,6 +8,7 @@ temporary directory trees.
 import builtins
 import os
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -630,6 +631,34 @@ class CourseOperationTests(unittest.TestCase):
         self.assertTrue(Path(new).exists())
         self.assertFalse(path.exists())
 
+    @unittest.skipIf(os.name == "nt",
+                     "symlink creation needs privilege there")
+    def test_group_loop_refused_through_symlinked_root(self):
+        # Courses/Loop -> Courses, with the root itself set
+        # through a link: renaming Loop/mine.crs would rename
+        # the root copy, which section 4.3 refuses, however
+        # the path is spelled.
+        path = write_course(self.root / "mine.crs", "Mine")
+        (self.root / "Loop").symlink_to(
+            self.root, target_is_directory=True)
+        linked_root = Path(self.tmp.name) / "LinkedCourses"
+        linked_root.symlink_to(
+            self.root, target_is_directory=True)
+        scan = scan_courses(str(linked_root))
+        listed = [course.path for course in scan.files
+                  if course.group == "Loop"]
+        self.assertEqual(
+            listed, [str(linked_root / "Loop" / "mine.crs")])
+        for target in (listed[0],
+                       str(self.root / "Loop" / "mine.crs")):
+            with self.subTest(target=target):
+                with self.assertRaises(
+                        management.CourseManagementError):
+                    management.rename_course(
+                        str(linked_root), target, "yours")
+        self.assertTrue(path.exists())
+        self.assertFalse((self.root / "yours.crs").exists())
+
     def test_redirected_group_refused_by_containment(self):
         # A junction lstats as a plain directory, so only the
         # realpath containment formula refuses it; simulate the
@@ -742,6 +771,22 @@ class CourseOperationTests(unittest.TestCase):
         self.assertEqual(
             renamed, [(str(path), str(self.root / "Mine.crs"))])
 
+    def test_case_variant_hard_link_refused(self):
+        # Both spellings are real entries (one file, two
+        # names) on a case-sensitive volume; that is a
+        # collision, not a spelling change.
+        path = write_course(self.root / "mine.crs", "Mine")
+        alias = self.root / "Mine.crs"
+        os.link(path, alias)
+        names = [entry.name for entry in os.scandir(self.root)]
+        if len(names) < 2:
+            self.skipTest("case-insensitive volume")
+        with self.assertRaises(management.CourseManagementError):
+            management.rename_course(
+                str(self.root), str(path), "Mine")
+        self.assertTrue(path.exists())
+        self.assertTrue(alias.exists())
+
     @unittest.skipIf(os.name == "nt",
                      "symlink creation needs privilege there")
     def test_root_through_link_and_dotdot_agrees_with_scan(self):
@@ -761,11 +806,15 @@ class CourseOperationTests(unittest.TestCase):
             other / "child", target_is_directory=True)
         spelled_root = str(base / "link" / ".." / "Courses")
         scan = scan_courses(spelled_root)
+        # Listed and returned paths keep the configured
+        # spelling; only containment resolves it.
         self.assertEqual(
             [course.path for course in scan.files],
-            [str(listed)])
+            [os.path.join(spelled_root, "mine.crs")])
         new = management.rename_course(
             spelled_root, scan.files[0].path, "yours")
+        self.assertEqual(
+            new, os.path.join(spelled_root, "yours.crs"))
         self.assertTrue(Path(new).exists())
         self.assertFalse(listed.exists())
         self.assertTrue(decoy.exists())
@@ -870,6 +919,9 @@ class RecycleOutcomeTests(unittest.TestCase):
                 True)[1],
             "unknown abort": lambda sink, path: (
                 sink.PostDeleteItem(0, None, 0, None), None)[1],
+            "unknown abort, recycled item": lambda sink, path: (
+                sink.PostDeleteItem(0x80, None, 0, object()),
+                None)[1],
         }
         for name, behaviour in cases.items():
             with self.subTest(case=name):
@@ -921,6 +973,89 @@ class RecycleOutcomeTests(unittest.TestCase):
         message = recycle_bin.delete_outcome_message(
             result.outcome, "mine.crs", result.exists)
         self.assertIn("could not be told", message)
+
+    def test_windows_operation_wraps_sink_in_policy(self):
+        # Cross _windows_operation itself with fake pywin32
+        # modules whose gateway looks up _InvokeEx_, as the
+        # real one does: the plain sink has none, so passing
+        # it unwrapped fails every callback on Windows
+        # (PR #418 Revision 1). The flags and the parsing
+        # name's intact ".." are pinned on the same run.
+        calls = {}
+
+        class ComError(Exception):
+            pass
+
+        class Policy:
+            def __init__(self, sink):
+                self.sink = sink
+
+            def _InvokeEx_(self, name, *args):
+                return getattr(self.sink, name)(*args)
+
+        class FileOp:
+            def SetOperationFlags(self, flags):
+                calls["flags"] = flags
+
+            def DeleteItem(self, item, wrapped):
+                calls["item"] = item
+                calls["wrapped"] = wrapped
+
+            def PerformOperations(self):
+                gateway = calls["wrapped"]
+                gateway._InvokeEx_("StartOperations")
+                gateway._InvokeEx_("PreDeleteItem", 0x80, None)
+                gateway._InvokeEx_(
+                    "PostDeleteItem", 0x80, None, 0, object())
+                gateway._InvokeEx_("FinishOperations", 0)
+                Path(calls["parsing_name"]).unlink()
+
+            def GetAnyOperationsAborted(self):
+                return False
+
+        def wrap_object(obj, iid):
+            if not hasattr(obj, "_InvokeEx_"):
+                raise AttributeError("_InvokeEx_")
+            calls["iid"] = iid
+            return obj
+
+        def parsing_name(name, _bind, iid):
+            calls["parsing_name"] = name
+            return ("item", name)
+
+        pythoncom = types.SimpleNamespace(
+            CLSCTX_ALL=23, CoInitialize=lambda: None,
+            CoUninitialize=lambda: None,
+            CoCreateInstance=lambda *args: FileOp(),
+            WrapObject=wrap_object)
+        pywintypes = types.SimpleNamespace(com_error=ComError)
+        shell = types.SimpleNamespace(
+            CLSID_FileOperation="clsid",
+            IID_IFileOperation="iid-op",
+            IID_IFileOperationProgressSink="iid-sink",
+            IID_IShellItem="iid-item",
+            SHCreateItemFromParsingName=parsing_name)
+        shellcon = types.SimpleNamespace(
+            FOF_NOCONFIRMATION=0x10, FOF_NOERRORUI=0x400,
+            FOF_SILENT=0x4, FOFX_EARLYFAILURE=0x100000)
+        policy = types.SimpleNamespace(DefaultPolicy=Policy)
+        spelled = os.path.join(
+            self.tmp.name, "link", "..", "mine.crs")
+        Path(self.tmp.name, "link").mkdir()
+        Path(self.tmp.name, "mine.crs").write_bytes(b"course")
+        with mock.patch.object(
+                recycle_bin, "_load_pywin32",
+                return_value=(pythoncom, pywintypes, shell,
+                              shellcon, policy)):
+            result = recycle_bin.recycle_delete(spelled)
+        self.assertEqual(result.outcome, "recycled")
+        self.assertEqual(calls["iid"], "iid-sink")
+        self.assertEqual(
+            calls["flags"],
+            0x10 | 0x400 | 0x4 | 0x100000
+            | recycle_bin._FOFX_RECYCLEONDELETE
+            | recycle_bin._FOFX_ADDUNDORECORD)
+        self.assertEqual(calls["parsing_name"], spelled)
 
     def test_outcome_wordings(self):
         cases = [

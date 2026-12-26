@@ -260,9 +260,11 @@ def _load_pywin32():
         shell = importlib.import_module("win32com.shell.shell")
         shellcon = importlib.import_module(
             "win32com.shell.shellcon")
+        policy = importlib.import_module(
+            "win32com.server.policy")
     except ImportError as exc:
         raise RecycleUnavailable(str(exc)) from exc
-    return pythoncom, pywintypes, shell, shellcon
+    return pythoncom, pywintypes, shell, shellcon, policy
 
 
 def unavailable_reason():
@@ -279,6 +281,20 @@ def unavailable_reason():
     return None
 
 
+def _parsing_name(path):
+    """An absolute spelling for the shell, ".." intact.
+
+    os.path.abspath removes ".." as text, which names a
+    different folder when the path goes through a link
+    followed by ".."; joining the working directory leaves
+    the components for the OS to resolve, and keeps a mapped
+    drive or short-name spelling as configured.
+    """
+    if os.path.isabs(path):
+        return path
+    return os.path.join(os.getcwd(), path)
+
+
 def _windows_operation(sink, path):
     """The native IFileOperation call; returns aborted/None.
 
@@ -287,7 +303,8 @@ def _windows_operation(sink, path):
     error is caught here so GetAnyOperationsAborted is still
     consulted. Either way the table decides.
     """
-    pythoncom, pywintypes, shell, shellcon = _load_pywin32()
+    (pythoncom, pywintypes, shell, shellcon,
+     policy) = _load_pywin32()
     sink._make_veto_error = lambda: pywintypes.com_error(
         _E_ABORT, "Windows cannot recycle this file", None,
         None)
@@ -316,9 +333,15 @@ def _windows_operation(sink, path):
             | _FOFX_ADDUNDORECORD)
         fileop.SetOperationFlags(flags)
         item = shell.SHCreateItemFromParsingName(
-            os.path.abspath(path), None, shell.IID_IShellItem)
+            _parsing_name(path), None, shell.IID_IShellItem)
+        # The gateway calls _InvokeEx_ on the object it is
+        # handed; that method comes from pywin32's policy
+        # wrapper, not from the sink itself. Passing the plain
+        # sink makes every callback fail (Codex, PR #418
+        # Revision 1, on real Windows).
         wrapped = pythoncom.WrapObject(
-            sink, shell.IID_IFileOperationProgressSink)
+            policy.DefaultPolicy(sink),
+            shell.IID_IFileOperationProgressSink)
         fileop.DeleteItem(item, wrapped)
         try:
             fileop.PerformOperations()

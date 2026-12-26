@@ -18,7 +18,7 @@ The screenshot above is a Linux render of the main window with a small synthetic
 
 ## Run
 
-Install Python 3.10 or newer with Tcl/Tk, then install the requirements — one command, which installs Pillow, `pywin32`, and the two optional packages:
+Install Python 3.10 or newer with Tcl/Tk, then install the requirements — one command, which installs Pillow, the Recycle Bin package for your platform (`pywin32` on Windows, `send2trash` elsewhere), and the two optional packages:
 
 ```powershell
 pip install -r requirements.txt

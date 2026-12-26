@@ -59,6 +59,7 @@ from itgmania_library.library_course import (
     validate_queue,
     write_course_bytes_atomically,
 )
+from itgmania_library.library_course_management import same_path
 from itgmania_library.library_format import format_duration, number
 from itgmania_library.library_geometry import (
     scale_pixels,
@@ -2444,8 +2445,11 @@ class CourseBuilder:
 
     def _browse_details_image(self, field):
         """Pick a banner/background image, relativized (Proposal 0037)."""
-        folder = os.path.dirname(
-            os.path.abspath(self._current_path))
+        # The picker starts in the folder as spelled; the
+        # relative path is computed from the real folder, so
+        # a current path through a link followed by ".." does
+        # not relativize against a different folder.
+        folder = os.path.dirname(self._current_path)
         path = filedialog.askopenfilename(
             parent=self._details_dialog or self.window,
             title="Choose image", initialdir=folder,
@@ -2453,7 +2457,8 @@ class CourseBuilder:
                        ("All files", "*.*")])
         if not path:
             return
-        relative = relative_course_path(path, folder)
+        relative = relative_course_path(
+            path, os.path.realpath(folder))
         if relative is None:
             messagebox.showerror(
                 "Cannot use that image",
@@ -2697,7 +2702,7 @@ class CourseBuilder:
             # the dialog last was (PR #392 panel); that rule wins
             # over the courses folder (Proposal 0040, section 4.5).
             options["initialdir"] = os.path.dirname(
-                os.path.abspath(self._current_path))
+                self._current_path)
         else:
             # Save new starts in the resolved courses folder when
             # one exists (Proposal 0040, section 4.5).
@@ -2717,9 +2722,9 @@ class CourseBuilder:
             relative = [value for value in
                         (details.banner, details.background)
                         if value and not value.startswith("/")]
-            old_folder = os.path.normcase(os.path.abspath(
+            old_folder = os.path.normcase(os.path.realpath(
                 os.path.dirname(self._current_path)))
-            new_folder = os.path.normcase(os.path.abspath(
+            new_folder = os.path.normcase(os.path.realpath(
                 os.path.dirname(path)))
             if relative and old_folder != new_folder \
                     and not messagebox.askyesno(
@@ -2777,8 +2782,7 @@ class CourseBuilder:
         try:
             return os.path.samefile(first, second)
         except OSError:
-            return (os.path.normcase(os.path.abspath(first))
-                    == os.path.normcase(os.path.abspath(second)))
+            return same_path(first, second)
 
     def append_to_existing(self):
         # Append serializes generated lines, so it has no honest line
