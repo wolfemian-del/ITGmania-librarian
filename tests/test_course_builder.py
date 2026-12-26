@@ -3041,6 +3041,105 @@ class CourseBuilderDetailsTests(unittest.TestCase):
                 builder._details_vars["banner"].get(),
                 "art/banner.png")
 
+    @unittest.skipIf(os.name == "nt",
+                     "symlink creation needs privilege there")
+    def test_browse_details_image_dotdot_names_real_folder(self):
+        # The course path goes through a link then "..", so
+        # the folder the OS resolves is not the one textual
+        # ".." removal names. An image picked from the
+        # look-alike folder must not relativize to the plain
+        # filename: that would name a different image.
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory) / "base"
+            lookalike = base / "Courses"
+            lookalike.mkdir(parents=True)
+            (lookalike / "banner.png").write_bytes(b"png")
+            real = Path(directory) / "elsewhere" / "Courses"
+            real.mkdir(parents=True)
+            (real / "mine.crs").write_bytes(
+                b"#COURSE:Mine;\n#SONG:Pack/Alpha:Hard:;\n")
+            inner = Path(directory) / "elsewhere" / "inner"
+            inner.mkdir()
+            (base / "link").symlink_to(
+                inner, target_is_directory=True)
+            builder = self._builder()
+            builder._current_path = str(
+                base / "link" / ".." / "Courses" / "mine.crs")
+            builder._details_vars = {"banner": _TitleVar()}
+            mock_fd = Mock(askopenfilename=Mock(
+                return_value=str(lookalike / "banner.png")))
+            with patch.object(course_builder, "filedialog",
+                              mock_fd):
+                builder._browse_details_image("banner")
+            self.assertEqual(
+                builder._details_vars["banner"].get(),
+                "../../base/Courses/banner.png")
+
+    @unittest.skipIf(os.name == "nt",
+                     "symlink creation needs privilege there")
+    def test_browse_details_image_mixed_link_spellings(self):
+        # Course opened through a link, image picked by its
+        # real path, and the reverse: both relativize to
+        # the plain filename, which needs the image side
+        # resolved as well as the course folder.
+        with tempfile.TemporaryDirectory() as directory:
+            real = Path(directory) / "real"
+            real.mkdir()
+            (real / "mine.crs").write_bytes(
+                b"#COURSE:Mine;\n#SONG:Pack/Alpha:Hard:;\n")
+            (real / "banner.png").write_bytes(b"png")
+            linked = Path(directory) / "linked"
+            linked.symlink_to(real, target_is_directory=True)
+            for current, picked in (
+                    (linked / "mine.crs", real / "banner.png"),
+                    (real / "mine.crs", linked / "banner.png")):
+                with self.subTest(current=str(current)):
+                    builder = self._builder()
+                    builder._current_path = str(current)
+                    builder._details_vars = {
+                        "banner": _TitleVar()}
+                    mock_fd = Mock(askopenfilename=Mock(
+                        return_value=str(picked)))
+                    with patch.object(
+                            course_builder, "filedialog",
+                            mock_fd):
+                        builder._browse_details_image("banner")
+                    self.assertEqual(
+                        builder._details_vars["banner"].get(),
+                        "banner.png")
+
+    @unittest.skipUnless(os.name == "nt", "Windows junction")
+    def test_browse_details_image_through_junction_subfolder(
+            self):
+        # The Windows form of the linked-subfolder pin: a
+        # junction needs no privilege, so this runs in
+        # windows-ui where the symlink form skips.
+        import subprocess
+        with tempfile.TemporaryDirectory() as directory:
+            courses = Path(directory) / "Courses"
+            courses.mkdir()
+            (courses / "mine.crs").write_bytes(
+                b"#COURSE:Mine;\n#SONG:Pack/Alpha:Hard:;\n")
+            shared_art = Path(directory) / "shared" / "art"
+            shared_art.mkdir(parents=True)
+            (shared_art / "banner.png").write_bytes(b"png")
+            subprocess.run(
+                ["cmd", "/c", "mklink", "/J",
+                 str(courses / "art"), str(shared_art)],
+                check=True, capture_output=True)
+            builder = self._builder()
+            builder._current_path = str(courses / "mine.crs")
+            builder._details_vars = {"banner": _TitleVar()}
+            mock_fd = Mock(askopenfilename=Mock(
+                return_value=str(
+                    courses / "art" / "banner.png")))
+            with patch.object(course_builder, "filedialog",
+                              mock_fd):
+                builder._browse_details_image("banner")
+            self.assertEqual(
+                builder._details_vars["banner"].get(),
+                "art/banner.png")
+
     def test_open_seeds_details_and_edit_dirties_then_cleans(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "mine.crs"
