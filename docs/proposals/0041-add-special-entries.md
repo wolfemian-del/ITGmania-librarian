@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | Draft — for review |
+| **Status** | Accepted 2026-12-27 |
 | **Author** | Muse (Muse Spark 1.3) |
 | **Date** | 2026-12-26 |
 | **Base** | main `2666d9d` (PR #420 merged — Data paths dialog vs profile switch and app exit) |
@@ -99,7 +99,7 @@ One implementation PR; the feature is one menu, one dialog, one value type, and 
 - **Mutations**, fresh subprocesses with `__pycache__` cleared, each naming the failing test: dropping the special exemption in `validate_queue`; counting special rows in the reload prompt; deriving the selector from row text instead of the marker (or vice versa); writing `BEST0`/rank off-by-one; counting chart rows instead of distinct songs for the rank hint; dropping the ranked-difficulty restriction; dropping the pack-safety half of the backstop predicate; dropping the rank-bound revalidation in the predicate (rank 0/502/wrong-type markers save); secret-default label inverted for ranked kinds.
 - Full suite green under Xvfb; `windows-ui` runs the builder tests including the layout test. Owner check (genuinely warranted, Windows/Tk 9.0): Add special ▾ at the builder minimum width, one random and one ranked entry added and saved under a brand-new course name with the game closed (an already-cached course is not re-read after a restart), then the course opened in game to see the picks resolve, plus the §2 cache check done in the order that can actually answer it: save a shown `*` entry under a brand-new course name with the game closed, start the game and confirm it is shown, then restart again and look — a single restart of a new course, or any restart of an already-cached course (which FastLoad serves from cache without reading the new `.crs`), would give a false answer — the in-game half is the one claim no sandbox can make.
 
-## 7. Open Questions for Reviewers
+## 7. Questions for Reviewers (settled at acceptance)
 
 - **Q1.** Minimum width 700 → 720 to fit Add special ▾ in row 1 (§4.1), versus shortening an existing label ("Add selected charts" → "Add selected") or labelling the new button "Special ▾" to stay at 700. Recommendation: raise the minimum; 20px is cheaper than renaming a button users know, and the row is where the owner pictured the control.
 - **Q2.** The validation asymmetry in §4.4: pack-vanished gets a standing preview note, rank-too-large gets only the creation-dialog hint. Recommendation: as written — a missing pack means the entry certainly does nothing on this library, and a large rank likewise — neither revives automatically if the game has already cached the course without it (§2), which the creation hint and guide state; within the Beginner–Challenge restriction both are dropped or skipped, never harmful.
@@ -108,3 +108,5 @@ One implementation PR; the feature is one menu, one dialog, one value type, and 
 ---
 
 *Written by Muse (Muse Spark 1.3). Engine semantics verified against ITGmania v1.3.0 source (`CourseLoaderCRS.cpp`, `Course.cpp`); app seams measured on main `2666d9d`.*
+
+Accepted 2026-12-27 after Revision 4, with Claude and ChatGPT-6 both approving; Q1–Q3 settled as recommended (minimum width 700 → 720, pack-vanished note with rank hint only, no edit-special dialog in v1).
