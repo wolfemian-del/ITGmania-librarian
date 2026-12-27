@@ -1878,6 +1878,8 @@ class EntrySettingsTests(unittest.TestCase):
                 ("Pack/Alpha", "shown"), ("*", "hidden"),
                 ("Pack/*", "hidden"), ("Pack/foo*", "hidden"),
                 ("BEST1", "shown"), ("BESTfoo", "shown"),
+                ("WORST1", "shown"), ("GRADEBEST1", "shown"),
+                ("GRADEWORST1", "shown"),
                 ("best1", "shown")]:
             with self.subTest(path=path):
                 self.assertEqual(
@@ -2685,6 +2687,20 @@ class SpecialEntryTests(unittest.TestCase):
         return [(issue.kind, issue.severity)
                 for issue in data.validate_queue(entries, library)]
 
+    def test_new_public_names_in_all(self):
+        # Proposal 0041 section 6: the new public names are in
+        # __all__ (the import-surface pin in
+        # test_import_surface.py covers that they resolve).
+        for name in (
+                "SPECIAL_ENTRY_KINDS", "SpecialEntry",
+                "parse_special_rank", "row_special_entry",
+                "special_entry_error", "special_entry_report",
+                "special_entry_row", "special_entry_selector",
+                "special_meter_text", "special_pack_error",
+                "special_pack_names", "special_rank_hint"):
+            with self.subTest(name=name):
+                self.assertIn(name, data.__all__)
+
     def test_selector_label_and_row_fields_for_all_kinds(self):
         cases = [
             (data.SpecialEntry("random"), "9", "*"),
@@ -2737,9 +2753,12 @@ class SpecialEntryTests(unittest.TestCase):
             "BEST of 2020", "WORST", "GRADEBEST x", "GRADEWORST",
             "Pack;Name", "Pack:Name", "Pack//Name", "Pack\nName",
             "Pack\\", "Pack/Name", "Pack\\Name",
-            # Leading/trailing space or tab is trimmed by the
-            # reader: " BEST Mix/*" reopens as a ranked pick.
-            " BEST Mix", "\tPack", "Pack ", "Pack\t",
+            # Leading whitespace is stripped by this builder's
+            # field reader on reopening, Unicode spaces
+            # included: "\u3000WORST/*" would reopen as the
+            # ranked pick WORST/*.
+            " BEST Mix", "\tPack", "\u3000WORST", "\u00a0X",
+            "\u2003Pack",
         ]
         for pack in unsafe:
             with self.subTest(pack=pack):
@@ -2749,6 +2768,18 @@ class SpecialEntryTests(unittest.TestCase):
         self.assertIsNone(data.special_pack_error("best of 2020"))
         row = self.row("pack-random", pack="best of 2020")
         self.assertEqual(row["Course path"], "best of 2020/*")
+        # The refusal names the builder, not the game: the game
+        # does not trim the selector.
+        error = data.special_pack_error(" BEST Mix")
+        self.assertIn("this builder would lose", error)
+        self.assertNotIn("game trims", error)
+        # A trailing space or tab survives inside the selector,
+        # before "/*", in both readers, so it is allowed.
+        for pack in ("Pack ", "Pack\t", "Pack\u3000"):
+            with self.subTest(pack=pack):
+                self.assertIsNone(data.special_pack_error(pack))
+                row = self.row("pack-random", pack=pack)
+                self.assertEqual(row["Course path"], pack + "/*")
 
     def test_ranked_difficulty_restriction(self):
         for difficulty in ("Edit", "9", "3..6", "medium"):
@@ -3040,26 +3071,49 @@ class SpecialEntryTests(unittest.TestCase):
         ranked["_entry_settings"] = data.EntrySettings(secret="hide")
         self.assertEqual(data.course_song_lines([ranked]),
                          ["#SONG:BEST1:Medium:noshowcourse;"])
-        body = data.format_new_course(
-            "T", data.course_song_lines(
-                [self.row("pack-random", pack="Pack")]))
-        _doc, opened = _open(body.encode())
-        self.assertEqual(
-            opened[0]["_course_entry"].classification, "random-pick")
-        self.assertEqual(opened[0]["Difficulty"], "Medium")
+        # Every kind saves and reopens as the same pick.
+        for kind, fields in [
+                ("random", {}),
+                ("pack-random", {"pack": "Pack"}),
+                ("most-played", {"rank": 1}),
+                ("least-played", {"rank": 2}),
+                ("best-grades", {"rank": 3}),
+                ("worst-grades", {"rank": 4})]:
+            with self.subTest(kind=kind):
+                created = self.row(kind, **fields)
+                body = data.format_new_course(
+                    "T", data.course_song_lines([created]))
+                _doc, opened = _open(body.encode())
+                self.assertEqual(
+                    opened[0]["_course_entry"].classification,
+                    "random-pick")
+                self.assertEqual(
+                    opened[0]["Title"],
+                    "Random pick \u2014 " + created["Course path"])
+                self.assertEqual(opened[0]["Difficulty"], "Medium")
 
     def test_under_open_document_slots_and_append_lines(self):
         document, rows = _open(
             b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
             b"#SONG:Pack/Beta:Medium:;\n")
         special = self.row("most-played", rank=1)
+        concrete = [b"#SONG:Pack/Alpha:Hard:;",
+                    b"#SONG:Pack/Beta:Medium:;"]
         for index in (0, 1, 2):
             with self.subTest(index=index):
                 queue = list(rows)
                 queue.insert(index, special)
                 out = data.serialize_course_document(
                     document, queue, document.title)
-                self.assertIn(b"#SONG:BEST1:Medium:;", out)
+                # Position, not mere presence: a serializer that
+                # always appended (or prepended) the special
+                # line would fail two of the three slots.
+                expected = list(concrete)
+                expected.insert(index, b"#SONG:BEST1:Medium:;")
+                self.assertEqual(
+                    [line for line in out.splitlines()
+                     if line.startswith(b"#SONG:")],
+                    expected)
         mixed = [chart("Pack", "Alpha"), special]
         self.assertEqual(data.course_song_lines(mixed), [
             "#SONG:Pack/Alpha:Hard:;", "#SONG:BEST1:Medium:;"])

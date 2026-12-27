@@ -4239,6 +4239,11 @@ class CourseBuilderSpecialEntryTests(unittest.TestCase):
         mock_mb.askyesno.assert_not_called()
         self.assertIsNone(builder._last_removal)
         self.assertEqual(len(builder.entries), 1)
+        self.assertEqual(
+            builder.entries[0]["_special_entry"],
+            library_course.SpecialEntry("pack-random", pack="Gone"))
+        self.assertEqual(
+            builder.entries[0]["Course path"], "Gone/*")
         # The special row keeps its selection across the reload.
         builder.tree.selection_set.assert_called_with("0")
         # The refresh ran and the pack-vanished note shows.
@@ -4261,6 +4266,13 @@ class CourseBuilderSpecialEntryTests(unittest.TestCase):
         self.assertIn("1 queued chart(s)", description)
         self.assertIn("Special entries are kept", description)
         self.assertEqual(builder.entries, [special])
+        # Identity, not just count: the kept row is this pick.
+        self.assertEqual(
+            builder.entries[0]["_special_entry"],
+            special["_special_entry"])
+        self.assertEqual(
+            builder.entries[0]["Course path"],
+            special["Course path"])
         # Selected at index 1 before the clear, index 0 after.
         builder.tree.selection_set.assert_called_with("0")
 
@@ -4292,6 +4304,14 @@ class CourseBuilderSpecialEntryTests(unittest.TestCase):
             titles = [row["Title"] for row in builder.entries]
             self.assertIn("Random pick — Gone/*", titles)
             self.assertNotIn("Beta", titles)
+            kept = [row for row in builder.entries
+                    if row.get("_special_entry") is not None]
+            self.assertEqual(len(kept), 1)
+            self.assertEqual(
+                kept[0]["_special_entry"],
+                library_course.SpecialEntry(
+                    "pack-random", pack="Gone"))
+            self.assertEqual(kept[0]["Course path"], "Gone/*")
             # The special row was selected at index 2 and the
             # removal shifts it to index 1, still selected.
             builder.tree.selection_set.assert_called_with("1")

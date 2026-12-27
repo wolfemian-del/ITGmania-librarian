@@ -290,23 +290,27 @@ def special_entry_selector(special: SpecialEntry) -> str:
 def special_pack_error(pack) -> str | None:
     """Why a pack name cannot be written as ``<pack>/*``, or None.
 
-    No spelling survives the game's reader for these shapes
-    (Proposal 0041 section 3): the unsafe-text shapes, a blank
-    name, leading/trailing space or tab (the reader trims the
-    selector, so `` BEST Mix/*`` reopens as a ranked pick and
-    ``Pack /*`` names a different group), a first
-    non-space/tab ``#``, and an exact-case ranked
-    prefix, which the engine reads as a ranked pick before it
-    reaches the group-random branch. A path separator is also
-    refused: it would make the selector three pieces, which
-    the game drops as an invalid group random.
+    No spelling survives for these shapes (Proposal 0041
+    section 3): the unsafe-text shapes, a blank name, leading
+    whitespace of any kind (this builder's field reader strips
+    every Unicode space, so a name starting with one reopens
+    without it -- `` BEST Mix/*`` and an ideographic-space
+    ``WORST/*`` alike -- while the game does not trim the
+    selector; a trailing space survives inside the selector,
+    before ``/*``, and is allowed), a first non-space/tab
+    ``#``, and an exact-case ranked prefix, which the engine
+    reads as a ranked pick before it reaches the group-random
+    branch. A path separator is also refused: it would make
+    the selector three pieces, which the game drops when no
+    group matches the first piece and otherwise loads with no
+    pack restriction.
     """
     if not isinstance(pack, str) or not pack.strip():
         return "Choose a pack for the random pick."
-    if pack != pack.strip(" \t"):
-        return ("That pack name starts or ends with a space "
-                "or tab, which the game trims when it reads "
-                "the entry, so it cannot be written safely.")
+    if pack[:1].isspace():
+        return ("That pack name starts with whitespace, which "
+                "this builder would lose when it reopens the "
+                "course, so it cannot be written safely.")
     if "/" in pack or "\\" in pack:
         return ("That pack name contains a path separator, so "
                 "the game would not read it as one pack.")
