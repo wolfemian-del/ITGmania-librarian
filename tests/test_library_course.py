@@ -2726,6 +2726,10 @@ class SpecialEntryTests(unittest.TestCase):
                 self.assertIsNone(rank)
                 self.assertIn("1 to 501", error)
         self.assertEqual(data.parse_special_rank(" 501 "), (501, None))
+        # Zero-padding past Python's int digit limit is still
+        # rank 1, not a ValueError in the change callback.
+        self.assertEqual(
+            data.parse_special_rank("0" * 5000 + "1"), (1, None))
 
     def test_pack_safety_refusals_and_lowercase_accepted(self):
         unsafe = [
@@ -2733,6 +2737,9 @@ class SpecialEntryTests(unittest.TestCase):
             "BEST of 2020", "WORST", "GRADEBEST x", "GRADEWORST",
             "Pack;Name", "Pack:Name", "Pack//Name", "Pack\nName",
             "Pack\\", "Pack/Name", "Pack\\Name",
+            # Leading/trailing space or tab is trimmed by the
+            # reader: " BEST Mix/*" reopens as a ranked pick.
+            " BEST Mix", "\tPack", "Pack ", "Pack\t",
         ]
         for pack in unsafe:
             with self.subTest(pack=pack):
@@ -2754,6 +2761,9 @@ class SpecialEntryTests(unittest.TestCase):
 
     def test_meter_text_and_reversed_range(self):
         self.assertEqual(data.special_meter_text("9", "9"), ("9", None))
+        self.assertEqual(
+            data.special_meter_text("0" * 5000 + "1", "9"),
+            ("1..9", None))
         self.assertEqual(
             data.special_meter_text("3", "6"), ("3..6", None))
         for low, high in (("6", "3"), ("0", "9"), ("9", "100"),
@@ -2892,8 +2902,17 @@ class SpecialEntryTests(unittest.TestCase):
         created_max = self.row("most-played", rank=501)
         self.assertIn(("duplicates", "note"),
                       self.kinds([created_max, opened[0]]))
+        # A zero-padded ranked selector keys by its rank
+        # without hitting Python's int digit limit on open.
+        _doc, opened = _open(
+            ("#COURSE:T;\n#SONG:BEST" + "0" * 5000
+             + "2:Medium:;\n").encode())
+        self.assertIn(("duplicates", "note"),
+                      self.kinds([created_two, opened[0]]))
         created_pack = self.row("pack-random", pack="Pack")
-        for selector in ("Pack/foo*", "Pack\\foo*"):
+        for selector in ("Pack/foo*", "Pack\\foo*",
+                         "/Pack/*", "/Pack/foo*",
+                         "\\Pack\\*"):
             with self.subTest(selector=selector):
                 _doc, opened = _open(
                     f"#COURSE:T;\n#SONG:{selector}:Medium:;\n"
@@ -2945,6 +2964,41 @@ class SpecialEntryTests(unittest.TestCase):
             attacks=(attacks[1], attacks[0], attacks[2]))
         self.assertNotIn(("duplicates", "note"),
                          self.kinds([reordered, opened[0]]))
+
+    def test_duplicate_keys_on_effective_inherited_gain(self):
+        # Two * picks separated by a #GAINSECONDS entry play
+        # under different bonuses although neither carries its
+        # own override, so they are not duplicates.
+        _doc, opened = _open(
+            b"#COURSE:T;\n#SONG:*:Medium:;\n"
+            b"#GAINSECONDS:30;\n#SONG:Pack/Alpha:Hard:;\n"
+            b"#SONG:*:Medium:;\n")
+        self.assertNotIn(("duplicates", "note"),
+                         self.kinds(opened))
+        # Both after the directive: same effective bonus.
+        _doc, opened = _open(
+            b"#COURSE:T;\n#GAINSECONDS:30;\n"
+            b"#SONG:Pack/Alpha:Hard:;\n"
+            b"#SONG:*:Medium:;\n#SONG:*:Medium:;\n")
+        self.assertIn(("duplicates", "note"),
+                      self.kinds(opened))
+        # Zero-padded numbers elsewhere on the open path do
+        # not hit the int digit limit either.
+        self.assertEqual(
+            data.engine_string_to_int("0" * 5000 + "7"), 7)
+        _doc, opened = _open(
+            ("#COURSE:T;\n#SONG:Pack/Alpha:"
+             + "0" * 5000 + "9:;\n").encode())
+        self.assertIn(
+            opened[0]["_course_entry"].classification,
+            ("resolved", "unresolved"))
+        # An explicit 0 is not the unknown course bonus a
+        # plain pick inherits.
+        plain = self.row("random")
+        zero = dict(plain)
+        zero["_entry_settings"] = data.EntrySettings(gain=0.0)
+        self.assertNotIn(("duplicates", "note"),
+                         self.kinds([plain, zero]))
 
     def test_pack_names_first_seen_exact_case_blank_excluded(self):
         rows = [chart("Pack", "A"), chart("pack", "B"),

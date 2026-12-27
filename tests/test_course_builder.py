@@ -4231,6 +4231,7 @@ class CourseBuilderSpecialEntryTests(unittest.TestCase):
             [self._special("pack-random", pack="Gone")],
             _open_library())
         builder._last_removal = [(0, queue_row("A"))]
+        builder.tree.selection.return_value = ("0",)
         builder._preview_labels = [Mock(), Mock(), Mock()]
         mock_mb = Mock()
         with patch.object(course_builder, "messagebox", mock_mb):
@@ -4238,6 +4239,8 @@ class CourseBuilderSpecialEntryTests(unittest.TestCase):
         mock_mb.askyesno.assert_not_called()
         self.assertIsNone(builder._last_removal)
         self.assertEqual(len(builder.entries), 1)
+        # The special row keeps its selection across the reload.
+        builder.tree.selection_set.assert_called_with("0")
         # The refresh ran and the pack-vanished note shows.
         builder.count_var.set.assert_called()
         shown = [call.kwargs.get("text", "")
@@ -4249,6 +4252,7 @@ class CourseBuilderSpecialEntryTests(unittest.TestCase):
     def test_reload_fresh_mixed_counts_and_keeps_special(self):
         special = self._special()
         builder = self._builder([queue_row("A"), special])
+        builder.tree.selection.return_value = ("1",)
         mock_mb = Mock()
         mock_mb.askyesno.return_value = True
         with patch.object(course_builder, "messagebox", mock_mb):
@@ -4257,6 +4261,8 @@ class CourseBuilderSpecialEntryTests(unittest.TestCase):
         self.assertIn("1 queued chart(s)", description)
         self.assertIn("Special entries are kept", description)
         self.assertEqual(builder.entries, [special])
+        # Selected at index 1 before the clear, index 0 after.
+        builder.tree.selection_set.assert_called_with("0")
 
     def test_reload_open_document_excludes_special(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -4276,6 +4282,7 @@ class CourseBuilderSpecialEntryTests(unittest.TestCase):
                 builder.entries.extend(
                     builder._prepare_added_rows(
                         [queue_row("Beta"), special]))
+                builder.tree.selection.return_value = ("2",)
                 mock_mb.askyesno.reset_mock()
                 mock_mb.askyesno.return_value = True
                 builder.on_library_reloaded()
@@ -4285,6 +4292,9 @@ class CourseBuilderSpecialEntryTests(unittest.TestCase):
             titles = [row["Title"] for row in builder.entries]
             self.assertIn("Random pick — Gone/*", titles)
             self.assertNotIn("Beta", titles)
+            # The special row was selected at index 2 and the
+            # removal shifts it to index 1, still selected.
+            builder.tree.selection_set.assert_called_with("1")
 
     def test_duplicate_undo_move_special_row(self):
         builder = make_queue_builder(["A"])
@@ -4514,6 +4524,87 @@ class CourseBuilderSpecialEntryTests(unittest.TestCase):
         self.assertEqual(
             str(builder._special_buttons["Add"].cget("state")),
             "disabled")
+        builder._special_buttons["Cancel"].invoke()
+
+    def test_add_special_dialog_refreshes_on_reload_live(self):
+        library = [{**queue_row("A"), "Pack": "Pack A"}]
+        root, builder = self._live_builder(library)
+        builder.open_add_special("pack-random")
+        root.update()
+        builder._special_vars["pack"].set("Pack A")
+        root.update()
+        self.assertEqual(
+            str(builder._special_buttons["Add"].cget("state")),
+            "normal")
+        # A reload replacing Pack A with Pack B reaches the
+        # open picker: the vanished choice clears and Add
+        # disables until Pack B is chosen.
+        builder._library_rows = lambda: [
+            {**queue_row("B"), "Pack": "Pack B"}]
+        builder.on_library_reloaded()
+        root.update()
+        self.assertEqual(
+            list(builder._special_widgets["pack"]["values"]),
+            ["Pack B"])
+        self.assertEqual(builder._special_vars["pack"].get(), "")
+        self.assertEqual(
+            str(builder._special_buttons["Add"].cget("state")),
+            "disabled")
+        self.assertEqual(
+            builder._special_widgets["no_packs"].grid_info(), {})
+        # Reloading to no packs shows the note; packs returning
+        # hides it again.
+        builder._library_rows = lambda: []
+        builder.on_library_reloaded()
+        root.update()
+        self.assertEqual(
+            list(builder._special_widgets["pack"]["values"]), [])
+        self.assertNotEqual(
+            builder._special_widgets["no_packs"].grid_info(), {})
+        builder._library_rows = lambda: [
+            {**queue_row("C"), "Pack": "Pack C"}]
+        builder.on_library_reloaded()
+        root.update()
+        self.assertEqual(
+            list(builder._special_widgets["pack"]["values"]),
+            ["Pack C"])
+        self.assertEqual(
+            builder._special_widgets["no_packs"].grid_info(), {})
+        builder._special_buttons["Cancel"].invoke()
+        root.update()
+        # The rank hint likewise follows the reloaded library.
+        builder._library_rows = lambda: [
+            queue_row("A"), queue_row("B")]
+        builder.open_add_special("most-played")
+        builder._special_vars["rank"].set("4")
+        root.update()
+        self.assertIn(
+            "leaves this pick out",
+            builder._special_widgets["hint"].cget("text"))
+        builder._library_rows = lambda: [
+            queue_row(f"S{index}") for index in range(10)]
+        builder.on_library_reloaded()
+        root.update()
+        self.assertEqual(
+            builder._special_widgets["hint"].cget("text"), "")
+        builder._special_buttons["Cancel"].invoke()
+        root.update()
+        # A reversed-meter refusal clears when the mode
+        # switches to a named difficulty.
+        builder.open_add_special("random")
+        builder._special_vars["difficulty_mode"].set("meter")
+        builder._special_vars["meter_low"].set("6")
+        builder._special_vars["meter_high"].set("3")
+        root.update()
+        builder._special_buttons["Add"].invoke()
+        root.update()
+        self.assertIn(
+            "swap the two meters",
+            builder._special_widgets["error"].cget("text"))
+        builder._special_vars["difficulty_mode"].set("name")
+        root.update()
+        self.assertEqual(
+            builder._special_widgets["error"].cget("text"), "")
         builder._special_buttons["Cancel"].invoke()
 
     def test_entry_settings_on_created_row_live(self):

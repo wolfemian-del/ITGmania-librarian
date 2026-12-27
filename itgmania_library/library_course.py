@@ -292,7 +292,10 @@ def special_pack_error(pack) -> str | None:
 
     No spelling survives the game's reader for these shapes
     (Proposal 0041 section 3): the unsafe-text shapes, a blank
-    name, a first non-space/tab ``#``, and an exact-case ranked
+    name, leading/trailing space or tab (the reader trims the
+    selector, so `` BEST Mix/*`` reopens as a ranked pick and
+    ``Pack /*`` names a different group), a first
+    non-space/tab ``#``, and an exact-case ranked
     prefix, which the engine reads as a ranked pick before it
     reaches the group-random branch. A path separator is also
     refused: it would make the selector three pieces, which
@@ -300,6 +303,10 @@ def special_pack_error(pack) -> str | None:
     """
     if not isinstance(pack, str) or not pack.strip():
         return "Choose a pack for the random pick."
+    if pack != pack.strip(" \t"):
+        return ("That pack name starts or ends with a space "
+                "or tab, which the game trims when it reads "
+                "the entry, so it cannot be written safely.")
     if "/" in pack or "\\" in pack:
         return ("That pack name contains a path separator, so "
                 "the game would not read it as one pack.")
@@ -437,9 +444,10 @@ def parse_special_rank(text):
     cleaned = str(text or "").strip()
     if not re.fullmatch(r"[0-9]+", cleaned):
         return None, "Rank must be a whole number from 1 to 501."
-    if len(cleaned.lstrip("0")) > 3:
+    digits = cleaned.lstrip("0") or "0"
+    if len(digits) > 3:
         return None, "Rank must be a whole number from 1 to 501."
-    rank = int(cleaned)
+    rank = int(digits)
     if not 1 <= rank <= 501:
         return None, "Rank must be a whole number from 1 to 501."
     return rank, None
@@ -452,9 +460,10 @@ def special_meter_text(low_text, high_text):
         cleaned = str(text or "").strip()
         if not re.fullmatch(r"[0-9]+", cleaned):
             return None, "Meters must be whole numbers from 1 to 99."
-        if len(cleaned.lstrip("0")) > 2:
+        digits = cleaned.lstrip("0") or "0"
+        if len(digits) > 2:
             return None, "Meters must be whole numbers from 1 to 99."
-        value = int(cleaned)
+        value = int(digits)
         if not 1 <= value <= 99:
             return None, "Meters must be whole numbers from 1 to 99."
         values.append(value)
@@ -823,7 +832,15 @@ def engine_string_to_int(value: str) -> int:
     match = _INT_PREFIX.match(str(value))
     if not match:
         return 0
-    number = int(match.group(1))
+    # Convert stripped digits only: a zero-padded value past
+    # Python's int digit limit is a small number or an
+    # overflow, never a ValueError out of a course open.
+    digits = match.group(1).lstrip("+-").lstrip("0") or "0"
+    if len(digits) > 10:
+        return 0
+    number = int(digits)
+    if match.group(1).startswith("-"):
+        number = -number
     if number > 2147483647 or number < -2147483648:
         return 0
     return number
@@ -1033,7 +1050,12 @@ def _ranked_selector_meaning(selector: str):
         digits = match.group(1).lstrip("+-").lstrip("0") or "0"
         if len(digits) > 10:
             return _RANKED_PREFIX_KINDS[prefix], 1
-        value = int(match.group(1))
+        # Convert the stripped digits, never the original
+        # match: 5,000 leading zeroes would hit Python's
+        # int digit limit and stop a course open halfway.
+        value = int(digits)
+        if match.group(1).startswith("-"):
+            value = -value
         if value > 2147483647 or value < -2147483648:
             return _RANKED_PREFIX_KINDS[prefix], 1
         return _RANKED_PREFIX_KINDS[prefix], max(1, min(501, value))
@@ -1047,7 +1069,10 @@ def _selector_meaning(selector) -> tuple:
     ranked prefix by kind and rank, ``*`` as itself, and a
     two-piece trailing-``*`` selector (backslashes normalized)
     by ``<pack>/*`` with the second piece ignored and the pack
-    name exact-case. Any other shape keys by its stripped text.
+    name exact-case. One leading slash is dropped first: the
+    game loads ``/Pack/*`` as that group pick and its course
+    cache rewrites it without the slash. Any other shape keys
+    by its stripped text.
     """
     text = str(selector or "").strip()
     ranked = _ranked_selector_meaning(text)
@@ -1056,8 +1081,11 @@ def _selector_meaning(selector) -> tuple:
     if text == "*":
         return ("random",)
     normalized = text.replace("\\", "/")
+    if normalized.startswith("/") \
+            and not normalized.startswith("//"):
+        normalized = normalized[1:]
     parts = normalized.split("/")
-    if normalized.endswith("*") and len(parts) == 2:
+    if normalized.endswith("*") and len(parts) == 2 and parts[0]:
         return ("pack-random", parts[0])
     return ("selector", text)
 
@@ -1087,7 +1115,48 @@ def _difficulty_meaning(difficulty) -> tuple:
     return ("difficulty", _difficulty_slot(text))
 
 
-def _pick_settings_key(row: dict, selector: str) -> tuple:
+def _effective_gains(entries: list) -> list:
+    """Each row's effective sticky time bonus, in queue order.
+
+    Duplicate counting keys a pick by the bonus it actually
+    plays under, not only its own override: two ``*`` picks
+    separated by a ``#GAINSECONDS:30;`` entry inherit
+    different bonuses although both overrides are None. The
+    walk mirrors entry_gain_inherited's update rules (a
+    criteria prefix gain sets the sticky value for later
+    songs; an edited override replaces or clears what its
+    occurrences would have set). validate_queue has no
+    course details, so the bonus in force before the queue
+    is an unknown sentinel: two picks inheriting it match,
+    and neither matches an explicit 0 by accident.
+    """
+    sticky = ("course-details",)
+    gains = []
+    for row in entries:
+        node = _row_node(row)
+        if node is not None and node.kind == "songselect":
+            gains.append(sticky)
+            record = getattr(node, "criteria_prefix", None)
+            if record is not None and record.gain is not None:
+                sticky = _float32(float(record.gain))
+            continue
+        settings = row_entry_settings(row)
+        if node is None:
+            own = settings.gain
+        elif settings.gain != node.parsed_settings.gain:
+            own = settings.gain
+        elif node.gain_occurrences:
+            own = node.parsed_settings.gain
+        else:
+            own = None
+        if own is not None:
+            sticky = _float32(float(own))
+        gains.append(sticky)
+    return gains
+
+
+def _pick_settings_key(row: dict, selector: str,
+                       effective_gain) -> tuple:
     """Effective entry settings for duplicate counting.
 
     Attacks compare as an ordered list, not a multiset: the
@@ -1098,7 +1167,9 @@ def _pick_settings_key(row: dict, selector: str) -> tuple:
     interleaving — while any other row uses its effective
     attacks. The secret choice is read through the selector's
     default, so a written keyword that restates the default
-    is the same pick as no keyword.
+    is the same pick as no keyword. The gain is the effective
+    sticky bonus at this queue position (see
+    _effective_gains), not the row's own override alone.
     """
     settings = row_entry_settings(row)
     node = _row_node(row)
@@ -1114,10 +1185,10 @@ def _pick_settings_key(row: dict, selector: str) -> tuple:
         secret = "show" if entry_secret_default(selector) \
             == "shown" else "hide"
     return (secret, settings.no_difficult, settings.award,
-            settings.mods, settings.gain, attacks)
+            settings.mods, effective_gain, attacks)
 
 
-def _pick_duplicate_key(row: dict) -> tuple:
+def _pick_duplicate_key(row: dict, effective_gain) -> tuple:
     """A random pick's duplicate key, created or opened."""
     node = _row_node(row)
     selector = node.path if node is not None \
@@ -1126,7 +1197,8 @@ def _pick_duplicate_key(row: dict) -> tuple:
         else row.get("Difficulty", "")
     return ("pick", _selector_meaning(selector),
             _difficulty_meaning(difficulty),
-            _pick_settings_key(row, str(selector or "")))
+            _pick_settings_key(
+                row, str(selector or ""), effective_gain))
 
 
 class QueueIssue(NamedTuple):
@@ -1208,17 +1280,22 @@ def validate_queue(entries: list[dict],
             f"{'es' if ambiguous_count == 1 else ''} more than one chart "
             "in the library, so the .CRS line does not say which was "
             "picked."))
-    def duplicate_key(row):
+    effective_gains = _effective_gains(entries)
+
+    def duplicate_key(index, row):
         node = _row_node(row)
         if node is not None:
             if node.classification == "random-pick":
-                return _pick_duplicate_key(row)
+                return _pick_duplicate_key(
+                    row, effective_gains[index])
             return ("node", node.raw)
         if "_special_entry" in row:
-            return _pick_duplicate_key(row)
+            return _pick_duplicate_key(
+                row, effective_gains[index])
         return ("chart", _chart_identity(row))
 
-    identities = [duplicate_key(row) for row in entries]
+    identities = [duplicate_key(index, row)
+                  for index, row in enumerate(entries)]
     duplicates = len(identities) - len(set(identities))
     if duplicates:
         issues.append(QueueIssue(
@@ -3545,11 +3622,22 @@ def resolve_course_entries(entries: list, library_rows: list = (),
         difficulty = node.difficulty.strip()
         range_match = _METER_RANGE.match(difficulty)
         if range_match:
-            low, high = int(range_match.group(1)), int(range_match.group(2))
+            # Stripped digits only, as in _difficulty_meaning:
+            # zero-padding past the int digit limit must not
+            # stop a course open halfway.
+            bounds = []
+            for group in range_match.groups():
+                digits = group.lstrip("0") or "0"
+                bounds.append(
+                    int(digits) if len(digits) <= 18
+                    else 10 ** 18)
+            low, high = bounds
             matches = [row for row in candidates
                        if _meter_in(row, low, high)]
         elif _METER_SINGLE.match(difficulty):
-            meter = int(difficulty)
+            digits = difficulty.lstrip("0") or "0"
+            meter = (int(digits) if len(digits) <= 18
+                     else 10 ** 18)
             matches = [row for row in candidates
                        if _meter_in(row, meter, meter)]
         else:

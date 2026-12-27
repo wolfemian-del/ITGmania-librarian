@@ -209,6 +209,7 @@ class CourseBuilder:
         # Add special state (Proposal 0041).
         self._special_menu = None
         self._special_dialog = None
+        self._special_update = None
         self._special_kind = None
         self._special_vars = {}
         self._special_widgets = {}
@@ -492,14 +493,24 @@ class CourseBuilder:
                      anchor="w", padx=side_pad,
                      pady=(0, scale_pixels(2, self._dpi_scale)))
 
-        title_row = tk.Frame(window, bg=theme.BG_WINDOW, padx=scale_pixels(18, self._dpi_scale))
-        title_row.pack(fill="x", pady=(0, scale_pixels(2, self._dpi_scale)))
-        tk.Label(title_row, text="Course title", width=13, anchor="w", fg=theme.TEXT_FIELD_LABEL, bg=theme.BG_WINDOW,
+        title_row = tk.Frame(
+            window, bg=theme.BG_WINDOW,
+            padx=scale_pixels(18, self._dpi_scale))
+        title_row.pack(
+            fill="x", pady=(0, scale_pixels(2, self._dpi_scale)))
+        tk.Label(title_row, text="Course title", width=13,
+                 anchor="w", fg=theme.TEXT_FIELD_LABEL,
+                 bg=theme.BG_WINDOW,
                  font=theme.FONT_BODY).pack(side="left")
         self.title_var = tk.StringVar()
-        tk.Entry(title_row, textvariable=self.title_var, bg=theme.BG_INPUT, fg=theme.TEXT_PRIMARY,
-                 insertbackground=theme.CURSOR, relief="flat", font=theme.FONT_ENTRY_LARGE,
-                 highlightthickness=scale_pixels(1, self._dpi_scale), highlightbackground=theme.BORDER, highlightcolor=theme.ACCENT).pack(
+        tk.Entry(title_row, textvariable=self.title_var,
+                 bg=theme.BG_INPUT, fg=theme.TEXT_PRIMARY,
+                 insertbackground=theme.CURSOR, relief="flat",
+                 font=theme.FONT_ENTRY_LARGE,
+                 highlightthickness=scale_pixels(
+                     1, self._dpi_scale),
+                 highlightbackground=theme.BORDER,
+                 highlightcolor=theme.ACCENT).pack(
                      side="left", fill="x", expand=True)
 
         # The queue and everything under it (Proposal 0035). The
@@ -513,7 +524,9 @@ class CourseBuilder:
         queue_frame = tk.Frame(window, bg=theme.BG_WINDOW)
         columns = ("Pack", "Title", "Type", "Difficulty",
                    "Settings", "Meter", "Time")
-        self.tree = ttk.Treeview(queue_frame, columns=columns, show="headings", selectmode="extended")
+        self.tree = ttk.Treeview(
+            queue_frame, columns=columns, show="headings",
+            selectmode="extended")
         # Seven columns wholly inside the 720px minimum viewport
         # (Proposal 0038): 645px requested, Title stretches.
         widths = {"Pack": 100, "Title": 150, "Type": 75,
@@ -735,7 +748,8 @@ class CourseBuilder:
             return "break"
 
         window.bind("<Escape>", _close)
-        window.protocol("WM_DELETE_WINDOW", _close)  # the X button gets the same discard prompt as Escape
+        # The X button gets the same discard prompt as Escape.
+        window.protocol("WM_DELETE_WINDOW", _close)
         # A new window does not always take keyboard focus by itself (seen on Windows);
         # without this, Escape would go to the main window instead of closing this one.
         window.focus_force()
@@ -743,6 +757,64 @@ class CourseBuilder:
 
         self._refresh_preview()  # the preview shows even with an empty queue
         self.add_selected()
+
+    @staticmethod
+    def _kept_entries_and_selection(entries, selected, keep):
+        """Entries passing keep, with selection remapped.
+
+        A reload that removes previous-library charts must not
+        drop the selection of a special entry it keeps: its
+        position shifts, so the old indices are translated
+        through the filter rather than reused or cleared.
+        """
+        kept = []
+        remapped = []
+        for index, row in enumerate(entries):
+            if keep(row):
+                if index in selected:
+                    remapped.append(len(kept))
+                kept.append(row)
+        return kept, remapped
+
+    def _refresh_special_dialog(self):
+        """Re-read the library into an open Add special dialog.
+
+        The dialog snapshots its pack choices (and rank hint)
+        when it opens, but a library reload can land while it
+        is open: without this the picker still offers a pack
+        the reload removed and cannot offer one it added. A
+        chosen pack that vanished is cleared, which disables
+        Add until another is chosen; the no-packs note follows
+        the new list either way.
+        """
+        dialog = getattr(self, "_special_dialog", None)
+        if dialog is None:
+            return
+        try:
+            if not dialog.winfo_exists():
+                return
+        except Exception:
+            return
+        if getattr(self, "_special_kind", None) == "pack-random":
+            packs = special_pack_names(self._library_rows())
+            pack_box = self._special_widgets.get("pack")
+            if pack_box is not None:
+                pack_box.configure(values=packs)
+            if self._special_vars["pack"].get() not in packs:
+                self._special_vars["pack"].set("")
+            note = self._special_widgets.get("no_packs")
+            if note is not None:
+                if packs:
+                    note.grid_remove()
+                else:
+                    note.grid(
+                        row=self._special_pack_note_row, column=0,
+                        columnspan=2, sticky="w",
+                        pady=(0, scale_pixels(
+                            6, self._dpi_scale)))
+        update = getattr(self, "_special_update", None)
+        if update is not None:
+            update()
 
     def on_library_reloaded(self):
         """Ask what to do with the queue after the main window loads a fresh library.
@@ -765,6 +837,7 @@ class CourseBuilder:
         """
         if self.window is None or not self.window.winfo_exists():
             return
+        self._refresh_special_dialog()
         if getattr(self, "_document", None) is not None:
             self._reload_with_document()
             return
@@ -776,7 +849,7 @@ class CourseBuilder:
             # library rows, and the refresh still runs so a
             # pack-vanished note can appear (Proposal 0041).
             self._last_removal = None
-            self.refresh_queue()
+            self.refresh_queue(self._selected_indices())
             return
         queued = len(concrete)
         has_special = any(self._is_created_special(row)
@@ -795,21 +868,22 @@ class CourseBuilder:
                 "chart(s) came from the previous library and may no longer match it.\n\n"
                 + question,
                 parent=self.window):
-            self.entries = [
-                row for row in self.entries
-                if row.get("_course_entry") is not None
-                or self._is_created_special(row)]
+            self.entries, selected = \
+                self._kept_entries_and_selection(
+                    self.entries, self._selected_indices(),
+                    lambda row: row.get("_course_entry")
+                    is not None
+                    or self._is_created_special(row))
             self._last_removal = None  # the remembered removal belonged to the cleared queue
             if not has_special:
                 self._detach_document()
-            self.refresh_queue()
+            self.refresh_queue(selected)
         else:
             # Keeping the queue still refreshes (Proposal 0035), so
             # entries the reload made stale show in the preview at
             # once, with the selection preserved; the remembered
             # removal stays undoable, as before.
-            selected = [int(item) for item in self.tree.selection()]
-            self.refresh_queue(selected)
+            self.refresh_queue(self._selected_indices())
 
     def _reresolve_queue(self, rows, index):
         """One queue re-resolved against a library index.
@@ -867,12 +941,7 @@ class CourseBuilder:
         the saved queue keeps them.
         """
         self._last_removal = None  # undo must not restore old-library rows
-        selected = []
-        if self.tree is not None:
-            try:
-                selected = [int(item) for item in self.tree.selection()]
-            except Exception:
-                selected = []
+        selected = self._selected_indices()
         details = getattr(self, "_details", None)
         baseline = getattr(self, "_effect_baseline", None)
         saved_rows = getattr(self, "_effect_baseline_rows", None)
@@ -984,11 +1053,12 @@ class CourseBuilder:
                 "previous library and may no longer match it.\n\n"
                 + removal_question,
                 parent=self.window):
-            self.entries = [
-                row for row in self.entries
-                if row.get("_course_entry") is not None
-                or self._is_created_special(row)]
-            selected = []
+            self.entries, selected = \
+                self._kept_entries_and_selection(
+                    self.entries, selected,
+                    lambda row: row.get("_course_entry")
+                    is not None
+                    or self._is_created_special(row))
         self.refresh_queue(selected)
         if newly_unresolved or newly_resolved:
             parts = []
@@ -1387,17 +1457,21 @@ class CourseBuilder:
             self._special_widgets["pack"] = pack_box
             first_control = pack_box
             row_index += 1
+            # Always created, with its row reserved, so a
+            # library reload landing while the dialog is open
+            # can show or hide it as packs come and go.
+            note = tk.Label(
+                frame,
+                text="No packs are loaded, so no pack can "
+                     "be chosen yet.",
+                anchor="w", fg=theme.TEXT_MUTED,
+                bg=theme.BG_WINDOW, font=theme.FONT_SMALL)
+            self._special_widgets["no_packs"] = note
+            self._special_pack_note_row = row_index
             if not packs:
-                note = tk.Label(
-                    frame,
-                    text="No packs are loaded, so no pack can "
-                         "be chosen yet.",
-                    anchor="w", fg=theme.TEXT_MUTED,
-                    bg=theme.BG_WINDOW, font=theme.FONT_SMALL)
                 note.grid(row=row_index, column=0, columnspan=2,
                           sticky="w", pady=(0, gap))
-                self._special_widgets["no_packs"] = note
-                row_index += 1
+            row_index += 1
         if ranked:
             add_label("Rank")
             rank_box = tk.Spinbox(
@@ -1503,6 +1577,7 @@ class CourseBuilder:
 
         def cancel(_event=None):
             self._special_dialog = None
+            self._special_update = None
             dialog.destroy()
             return "break"
 
@@ -1523,6 +1598,11 @@ class CourseBuilder:
             "Cancel": cancel_button, "Add": add_button}
 
         def update(*_args):
+            # Any change makes an earlier refusal stale: a
+            # reversed-meter error must not stay visible after
+            # switching to a named difficulty, nor an unsafe-
+            # pack error after choosing another pack.
+            error_label.configure(text="")
             mode = self._special_vars["difficulty_mode"].get()
             name_box.configure(
                 state="readonly" if mode == "name" else "disabled")
@@ -1547,6 +1627,7 @@ class CourseBuilder:
                         self._library_rows()) or ""
             hint_label.configure(text=hint)
 
+        self._special_update = update
         for variable in self._special_vars.values():
             variable.trace_add("write", update)
         update()
@@ -1591,6 +1672,7 @@ class CourseBuilder:
         report = special_entry_report(special, difficulty)
         dialog = self._special_dialog
         self._special_dialog = None
+        self._special_update = None
         if dialog is not None:
             dialog.destroy()
         rows = self._prepare_added_rows([row])
@@ -1810,7 +1892,13 @@ class CourseBuilder:
             button.winfo_rooty() + button.winfo_height())
 
     def _selected_indices(self):
-        return sorted(int(item) for item in self.tree.selection())
+        if self.tree is None:
+            return []
+        try:
+            return sorted(
+                int(item) for item in self.tree.selection())
+        except Exception:
+            return []
 
     def duplicate_entries(self):
         """Copy each selected entry in after its original (Proposal 0035).
