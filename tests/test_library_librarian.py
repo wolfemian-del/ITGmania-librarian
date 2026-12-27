@@ -255,8 +255,24 @@ class AdvancedSearchGeometryAppTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertIsNone(app.LibraryApp._valid_advanced_search_geometry(value))
 
+    def test_saved_course_geometry_clamps_to_the_new_minimum(self):
+        # Proposal 0041: 700-719 wide was valid before Add
+        # special ▾; it clamps to 720, position preserved.
+        for saved in ("700x440+10+10", "719x500+-8+100"):
+            with self.subTest(saved=saved):
+                clamped = app.LibraryApp._valid_course_geometry(saved)
+                self.assertTrue(clamped.startswith("720x"), clamped)
+                self.assertTrue(
+                    clamped.endswith(saved[saved.index("+"):]),
+                    clamped)
+        self.assertIsNone(
+            app.LibraryApp._valid_course_geometry("699x440+10+10"))
+        self.assertEqual(
+            app.LibraryApp._valid_course_geometry("800x500+10+10"),
+            "800x500+10+10")
+
     def test_the_floor_is_this_dialogs_own_minimum_not_the_course_windows(self):
-        # Big enough for Advanced Search (480x520) but below the course floor (700 wide).
+        # Big enough for Advanced Search (480x520) but below the course floor (720 wide).
         self.assertEqual(app.LibraryApp._valid_advanced_search_geometry("500x530+10+10"), "500x530+10+10")
         self.assertIsNone(app.LibraryApp._valid_course_geometry("500x530+10+10"))
         # Big enough for the course window (440 tall) but below this dialog's floor (520).
@@ -4043,7 +4059,7 @@ class SongPageGeometrySettingsTests(unittest.TestCase):
         self.assertIsNone(valid("559x420+0+0"))
         self.assertIsNone(valid("560x419+0+0"))
         self.assertIsNone(valid("1x1+0+0"))
-        # Below the course window's floor (700 wide), accepted here.
+        # Below the course window's floor (720 wide), accepted here.
         self.assertEqual(valid("600x500+10+10"), "600x500+10+10")
 
     def test_position_only_form_is_accepted_and_canonicalized(self):

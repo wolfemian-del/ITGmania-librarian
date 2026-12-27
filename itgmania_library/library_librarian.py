@@ -1081,8 +1081,22 @@ class LibraryApp:
 
     @staticmethod
     def _valid_course_geometry(value):
-        """The canonical geometry string to restore the course window with, or None (issue #25)."""
-        return _valid_window_geometry(value, theme.COURSE_BUILDER_MIN_SIZE)
+        """The canonical geometry string to restore the course window with, or None (issue #25).
+
+        Proposal 0041 raised the minimum width from 700 to
+        720 for Add special ▾: a geometry saved at the old
+        width validates against 700 and clamps up to the new
+        minimum, preserving height and position, rather than
+        being discarded whole. A geometry invalid even at 700
+        is discarded as before.
+        """
+        valid = _valid_window_geometry(
+            value, (700, theme.COURSE_BUILDER_MIN_SIZE[1]))
+        if valid is None:
+            return None
+        width, height, x, y = parse_window_geometry(valid)
+        width = max(width, theme.COURSE_BUILDER_MIN_SIZE[0])
+        return f"{width}x{height}+{x}+{y}"
 
     @staticmethod
     def _valid_advanced_search_geometry(value):

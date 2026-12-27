@@ -29,6 +29,7 @@ from itgmania_library.course_management_dialog import (
 from itgmania_library.library_course import (
     CourseDetails,
     EntrySettings,
+    SpecialEntry,
     adjust_effect_baseline,
     adjust_entry_effect_baseline,
     course_append_bytes,
@@ -49,10 +50,17 @@ from itgmania_library.library_course import (
     mixed_chart_types,
     normalize_entry_mods,
     parse_course_document,
+    parse_special_rank,
     relative_course_path,
     resolve_course_entries,
     row_entry_settings,
+    row_special_entry,
     serialize_course_document,
+    special_entry_report,
+    special_entry_row,
+    special_meter_text,
+    special_pack_names,
+    special_rank_hint,
     timed_attack_from_input,
     validate_course_fields,
     validate_course_title,
@@ -198,6 +206,13 @@ class CourseBuilder:
         self._entry_widgets = {}
         self._entry_buttons = {}
         self._entry_index = None
+        # Add special state (Proposal 0041).
+        self._special_menu = None
+        self._special_dialog = None
+        self._special_kind = None
+        self._special_vars = {}
+        self._special_widgets = {}
+        self._special_buttons = {}
         # The tint exists from construction so selection bookkeeping never meets
         # None (issue #92); open_dialog replaces it with one bound to the queue tree.
         self._tint = row_tints.SelectedRowTint(None)
@@ -259,6 +274,10 @@ class CourseBuilder:
         return messagebox.askyesno(
             "Discard course queue?", self._discard_message(action),
             parent=self.window)
+
+    @staticmethod
+    def _is_created_special(row):
+        return row_special_entry(row) is not None
 
     def _row_identity(self, row):
         node = row.get("_course_entry")
@@ -412,6 +431,12 @@ class CourseBuilder:
         self._course_menu.entryconfigure(
             4, state="normal" if len(selected) == 1 else "disabled")
 
+    def _popup_special_menu(self):
+        button = self._buttons["Add special ▾"]
+        self._special_menu.tk_popup(
+            button.winfo_rootx(),
+            button.winfo_rooty() + button.winfo_height())
+
     def _popup_course_menu(self):
         self._refresh_course_menu_state()
         button = self._buttons["Course ▾"]
@@ -445,6 +470,7 @@ class CourseBuilder:
         self._clear_effect_baseline()
         self._details = CourseDetails()
         self._entry_dialog = None
+        self._special_dialog = None
         # The management dialog is parented to the builder window,
         # which is recreated here, so it is rebuilt lazily against
         # the new window (Proposal 0040).
@@ -478,7 +504,7 @@ class CourseBuilder:
 
         # The queue and everything under it (Proposal 0035). The
         # controls, preview and status line pack from the bottom
-        # BEFORE the queue, so at the 700x440 minimum the queue
+        # BEFORE the queue, so at the 720x440 minimum the queue
         # shrinks and every control keeps its requested size —
         # packing the queue first is what used to lose the buttons
         # at minimum size. Pack order from the bottom: status line,
@@ -488,7 +514,7 @@ class CourseBuilder:
         columns = ("Pack", "Title", "Type", "Difficulty",
                    "Settings", "Meter", "Time")
         self.tree = ttk.Treeview(queue_frame, columns=columns, show="headings", selectmode="extended")
-        # Seven columns wholly inside the 700px minimum viewport
+        # Seven columns wholly inside the 720px minimum viewport
         # (Proposal 0038): 645px requested, Title stretches.
         widths = {"Pack": 100, "Title": 150, "Type": 75,
                   "Difficulty": 85, "Settings": 120,
@@ -553,6 +579,30 @@ class CourseBuilder:
             self._display_order_rows))
         make_button(row1, "Add playlist…", self.add_playlist,
                     enabled=playlist_ready).pack(side="left", padx=(gap, 0))
+        # Add special ▾ (Proposal 0041): always enabled — a
+        # random or ranked entry needs no library, and only
+        # the pack item needs packs, which its dialog reports.
+        self._special_menu = tk.Menu(window, tearoff=0)
+        for label, kind in (
+                ("Random song…", "random"),
+                ("Random from pack…", "pack-random")):
+            self._special_menu.add_command(
+                label=label,
+                command=lambda kind=kind:
+                    self.open_add_special(kind))
+        self._special_menu.add_separator()
+        for label, kind in (
+                ("Most played…", "most-played"),
+                ("Least played…", "least-played"),
+                ("Best grades…", "best-grades"),
+                ("Worst grades…", "worst-grades")):
+            self._special_menu.add_command(
+                label=label,
+                command=lambda kind=kind:
+                    self.open_add_special(kind))
+        make_button(row1, "Add special ▾",
+                    self._popup_special_menu).pack(
+                        side="left", padx=(gap, 0))
         # Course ▾ plus one primary save button (Proposal 0036): row 1
         # has no room for Open/Save/Save-as as three more buttons at
         # the minimum size. The primary label follows whether a file
@@ -708,27 +758,50 @@ class CourseBuilder:
         With a document open (Proposal 0036) the node-carrying entries
         are file text, not library rows: they re-resolve silently,
         entry ids kept, and only node-less rows from the old library
-        are asked about, those rows only.
+        are asked about, those rows only. Created special entries
+        (Proposal 0041) are not previous-library charts either:
+        neither branch counts or removes them, and a fresh queue
+        of only special entries reloads silently.
         """
         if self.window is None or not self.window.winfo_exists():
             return
         if getattr(self, "_document", None) is not None:
             self._reload_with_document()
             return
-        if not self.entries:
-            self._last_removal = None  # no prompt, but undo must not bring back previous-library rows
+        concrete = [row for row in self.entries
+                    if row.get("_course_entry") is None
+                    and not self._is_created_special(row)]
+        if not concrete:
+            # No prompt; undo must not bring back previous-
+            # library rows, and the refresh still runs so a
+            # pack-vanished note can appear (Proposal 0041).
+            self._last_removal = None
             self.refresh_queue()
             return
-        queued = len(self.entries)
+        queued = len(concrete)
+        has_special = any(self._is_created_special(row)
+                          for row in self.entries)
+        question = (
+            "Clear the queued chart(s) so they can be rebuilt "
+            "from the reloaded library?")
+        if has_special:
+            question = (
+                "Clear the queued chart(s) so they can be "
+                "rebuilt from the reloaded library? Special "
+                "entries are kept.")
         if messagebox.askyesno(
                 "Library reloaded",
                 f"The library was reloaded while a course is being built. The {queued} queued "
                 "chart(s) came from the previous library and may no longer match it.\n\n"
-                "Clear the queue so it can be rebuilt from the reloaded library?",
+                + question,
                 parent=self.window):
-            self.entries = []
+            self.entries = [
+                row for row in self.entries
+                if row.get("_course_entry") is not None
+                or self._is_created_special(row)]
             self._last_removal = None  # the remembered removal belonged to the cleared queue
-            self._detach_document()
+            if not has_special:
+                self._detach_document()
             self.refresh_queue()
         else:
             # Keeping the queue still refreshes (Proposal 0035), so
@@ -879,14 +952,25 @@ class CourseBuilder:
             self._effect_baseline_details = saved_details
             self._effect_baseline_applies = new_applies
         self.entries = entries
+        # Created special entries are not previous-library
+        # charts: the question counts, and the removal filter
+        # removes, only concrete node-less rows (Proposal 0041).
         node_less = [row for row in self.entries
-                     if row.get("_course_entry") is None]
+                     if row.get("_course_entry") is None
+                     and not self._is_created_special(row)]
         has_opened = any(row.get("_course_entry") is not None
                          for row in self.entries)
+        has_special = any(self._is_created_special(row)
+                          for row in self.entries)
+        kept = []
         if has_opened:
+            kept.append("the opened course entries")
+        if has_special:
+            kept.append("the special entries")
+        if kept:
             removal_question = (
-                "Remove those chart(s), keeping the opened course "
-                "entries?")
+                "Remove those chart(s), keeping "
+                + " and ".join(kept) + "?")
         else:
             # Saved-new queue: no opened entries to keep, and the
             # file stays attached either way.
@@ -900,8 +984,10 @@ class CourseBuilder:
                 "previous library and may no longer match it.\n\n"
                 + removal_question,
                 parent=self.window):
-            self.entries = [row for row in self.entries
-                            if row.get("_course_entry") is not None]
+            self.entries = [
+                row for row in self.entries
+                if row.get("_course_entry") is not None
+                or self._is_created_special(row)]
             selected = []
         self.refresh_queue(selected)
         if newly_unresolved or newly_resolved:
@@ -1168,6 +1254,351 @@ class CourseBuilder:
             if len(unresolved) > len(listed):
                 report += f", and {len(unresolved) - len(listed)} more"
         self._set_dialog_status(report)
+
+    # --- Add special entries (Proposal 0041) ----------------
+
+    _SPECIAL_DESCRIPTIONS = {
+        "random": (
+            "Random song",
+            "The game chooses a song with a matching chart. "
+            "Hidden on the course contents list; the game may "
+            "hide it again after a restart even if you show it "
+            "in Entry settings."),
+        "pack-random": (
+            "Random song from a pack",
+            "The game chooses a song from the pack, with a "
+            "matching chart. Hidden on the course contents "
+            "list; the game may hide it again after a restart "
+            "even if you show it in Entry settings."),
+        "most-played": (
+            "Most played song",
+            "Ranked by the machine profile's play counts among "
+            "songs with a matching chart, not the current "
+            "player's profile. Shown on the course contents "
+            "list. Outside an Endless course, when more than "
+            "one matching song is available the previous song "
+            "is excluded before ranking, so consecutive ranked "
+            "picks shift (Most played #1, #2, #3 gives the "
+            "1st, 3rd, and 4th). Ranked picks take a named "
+            "difficulty in this version."),
+        "least-played": (
+            "Least played song",
+            "Ranked by the machine profile's play counts among "
+            "songs with a matching chart, not the current "
+            "player's profile. Shown on the course contents "
+            "list. Outside an Endless course, when more than "
+            "one matching song is available the previous song "
+            "is excluded before ranking, so consecutive ranked "
+            "picks shift. Ranked picks take a named difficulty "
+            "in this version."),
+        "best-grades": (
+            "Best grades song",
+            "Ranked by the machine profile's grade counts, "
+            "across every difficulty of the chart type, among "
+            "songs with a matching chart — not the current "
+            "player's profile. Shown on the course contents "
+            "list. Outside an Endless course, when more than "
+            "one matching song is available the previous song "
+            "is excluded before ranking, so consecutive ranked "
+            "picks shift. Ranked picks take a named difficulty "
+            "in this version."),
+        "worst-grades": (
+            "Worst grades song",
+            "Ranked by the machine profile's grade counts, "
+            "across every difficulty of the chart type, among "
+            "songs with a matching chart — not the current "
+            "player's profile. Shown on the course contents "
+            "list. Outside an Endless course, when more than "
+            "one matching song is available the previous song "
+            "is excluded before ranking, so consecutive ranked "
+            "picks shift. Ranked picks take a named difficulty "
+            "in this version."),
+    }
+
+    def open_add_special(self, kind):
+        """The Add special entry modal for one kind (0041)."""
+        if getattr(self, "_special_dialog", None) is not None:
+            try:
+                if self._special_dialog.winfo_exists():
+                    self._special_dialog.lift()
+                    self._special_dialog.focus_force()
+                    return
+            except Exception:
+                pass
+        ranked = kind in (
+            "most-played", "least-played",
+            "best-grades", "worst-grades")
+        packs = special_pack_names(self._library_rows())
+        self._special_kind = kind
+        dialog = tk.Toplevel(self.window)
+        self._special_dialog = dialog
+        dialog.title("Add special entry")
+        dialog.configure(bg=theme.BG_WINDOW)
+        dialog.transient(self.window)
+        pad = scale_pixels(18, self._dpi_scale)
+        gap = scale_pixels(6, self._dpi_scale)
+        frame = tk.Frame(dialog, bg=theme.BG_WINDOW, padx=pad,
+                         pady=scale_pixels(14, self._dpi_scale))
+        frame.pack(fill="both", expand=True)
+        frame.grid_columnconfigure(1, weight=1)
+        name, description = self._SPECIAL_DESCRIPTIONS[kind]
+        tk.Label(frame, text=name, anchor="w",
+                 fg=theme.TEXT_TITLE, bg=theme.BG_WINDOW,
+                 font=theme.FONT_BODY).grid(
+                     row=0, column=0, columnspan=2, sticky="w",
+                     pady=(0, gap))
+        description_label = tk.Label(
+            frame, text=description, anchor="w", justify="left",
+            fg=theme.TEXT_MUTED, bg=theme.BG_WINDOW,
+            font=theme.FONT_BODY,
+            wraplength=scale_pixels(460, self._dpi_scale))
+        description_label.grid(
+            row=1, column=0, columnspan=2, sticky="w",
+            pady=(0, scale_pixels(10, self._dpi_scale)))
+        self._special_vars = {
+            "pack": tk.StringVar(value=""),
+            "rank": tk.StringVar(value="1"),
+            "difficulty_mode": tk.StringVar(value="name"),
+            "difficulty_name": tk.StringVar(value="Medium"),
+            "meter_low": tk.StringVar(value="9"),
+            "meter_high": tk.StringVar(value="9"),
+        }
+        self._special_widgets = {"description": description_label}
+        self._special_buttons = {}
+        row_index = 2
+        first_control = None
+
+        def add_label(text):
+            tk.Label(frame, text=text, anchor="w", width=13,
+                     fg=theme.TEXT_FIELD_LABEL,
+                     bg=theme.BG_WINDOW,
+                     font=theme.FONT_BODY).grid(
+                         row=row_index, column=0, sticky="w",
+                         pady=(0, gap), padx=(0, gap))
+
+        if kind == "pack-random":
+            add_label("Pack")
+            pack_box = ttk.Combobox(
+                frame, textvariable=self._special_vars["pack"],
+                values=packs, state="readonly",
+                font=theme.FONT_BODY)
+            pack_box.grid(row=row_index, column=1, sticky="ew",
+                          pady=(0, gap))
+            self._special_widgets["pack"] = pack_box
+            first_control = pack_box
+            row_index += 1
+            if not packs:
+                note = tk.Label(
+                    frame,
+                    text="No packs are loaded, so no pack can "
+                         "be chosen yet.",
+                    anchor="w", fg=theme.TEXT_MUTED,
+                    bg=theme.BG_WINDOW, font=theme.FONT_SMALL)
+                note.grid(row=row_index, column=0, columnspan=2,
+                          sticky="w", pady=(0, gap))
+                self._special_widgets["no_packs"] = note
+                row_index += 1
+        if ranked:
+            add_label("Rank")
+            rank_box = tk.Spinbox(
+                frame, from_=1, to=501, increment=1, width=8,
+                textvariable=self._special_vars["rank"],
+                bg=theme.BG_INPUT, fg=theme.TEXT_PRIMARY,
+                insertbackground=theme.CURSOR, relief="flat",
+                font=theme.FONT_BODY,
+                highlightthickness=scale_pixels(
+                    1, self._dpi_scale),
+                highlightbackground=theme.BORDER,
+                highlightcolor=theme.ACCENT)
+            rank_box.grid(row=row_index, column=1, sticky="w",
+                          pady=(0, gap))
+            self._special_widgets["rank"] = rank_box
+            first_control = rank_box
+            row_index += 1
+        # Difficulty: a name, or (random kinds only) a meter
+        # range. Ranked kinds offer neither Edit nor meter.
+        add_label("Difficulty")
+        difficulty_row = tk.Frame(frame, bg=theme.BG_WINDOW)
+        difficulty_row.grid(row=row_index, column=1, sticky="w",
+                            pady=(0, gap))
+        name_radio = tk.Radiobutton(
+            difficulty_row, text="Name", value="name",
+            variable=self._special_vars["difficulty_mode"],
+            bg=theme.BG_WINDOW, fg=theme.TEXT_PRIMARY,
+            selectcolor=theme.BG_INPUT,
+            activebackground=theme.BG_WINDOW,
+            font=theme.FONT_BODY)
+        name_radio.pack(side="left", padx=(0, gap))
+        self._special_widgets["difficulty_name_radio"] = name_radio
+        names = (("Beginner", "Easy", "Medium", "Hard",
+                  "Challenge") if ranked else
+                 ("Beginner", "Easy", "Medium", "Hard",
+                  "Challenge", "Edit"))
+        name_box = ttk.Combobox(
+            difficulty_row,
+            textvariable=self._special_vars["difficulty_name"],
+            values=names, state="readonly", font=theme.FONT_BODY,
+            width=14)
+        name_box.pack(side="left")
+        self._special_widgets["difficulty_name"] = name_box
+        if first_control is None:
+            first_control = name_box
+        row_index += 1
+        if not ranked:
+            add_label("")
+            meter_row = tk.Frame(frame, bg=theme.BG_WINDOW)
+            meter_row.grid(row=row_index, column=1, sticky="w",
+                           pady=(0, gap))
+            meter_radio = tk.Radiobutton(
+                meter_row, text="Meter", value="meter",
+                variable=self._special_vars["difficulty_mode"],
+                bg=theme.BG_WINDOW, fg=theme.TEXT_PRIMARY,
+                selectcolor=theme.BG_INPUT,
+                activebackground=theme.BG_WINDOW,
+                font=theme.FONT_BODY)
+            meter_radio.pack(side="left", padx=(0, gap))
+            self._special_widgets["meter_radio"] = meter_radio
+            for field in ("meter_low", "meter_high"):
+                spin = tk.Spinbox(
+                    meter_row, from_=1, to=99, increment=1,
+                    width=5,
+                    textvariable=self._special_vars[field],
+                    bg=theme.BG_INPUT, fg=theme.TEXT_PRIMARY,
+                    insertbackground=theme.CURSOR, relief="flat",
+                    font=theme.FONT_BODY,
+                    highlightthickness=scale_pixels(
+                        1, self._dpi_scale),
+                    highlightbackground=theme.BORDER,
+                    highlightcolor=theme.ACCENT)
+                spin.pack(side="left", padx=(0, gap))
+                self._special_widgets[field] = spin
+                if field == "meter_low":
+                    tk.Label(meter_row, text="to", anchor="w",
+                             fg=theme.TEXT_MUTED,
+                             bg=theme.BG_WINDOW,
+                             font=theme.FONT_BODY).pack(
+                                 side="left", padx=(0, gap))
+            row_index += 1
+        hint_label = tk.Label(
+            frame, text="", anchor="w", justify="left",
+            fg=theme.TEXT_MUTED, bg=theme.BG_WINDOW,
+            font=theme.FONT_SMALL,
+            wraplength=scale_pixels(460, self._dpi_scale))
+        hint_label.grid(row=row_index, column=0, columnspan=2,
+                        sticky="w", pady=(0, gap))
+        self._special_widgets["hint"] = hint_label
+        row_index += 1
+        error_label = tk.Label(
+            frame, text="", anchor="w", justify="left",
+            fg=theme.TEXT_ERROR, bg=theme.BG_WINDOW,
+            font=theme.FONT_SMALL,
+            wraplength=scale_pixels(460, self._dpi_scale))
+        error_label.grid(row=row_index, column=0, columnspan=2,
+                         sticky="w", pady=(0, gap))
+        self._special_widgets["error"] = error_label
+        row_index += 1
+        buttons = tk.Frame(frame, bg=theme.BG_WINDOW)
+        buttons.grid(row=row_index, column=0, columnspan=2,
+                     sticky="ew")
+
+        def cancel(_event=None):
+            self._special_dialog = None
+            dialog.destroy()
+            return "break"
+
+        def confirm(_event=None):
+            error = self._confirm_add_special()
+            if error:
+                error_label.configure(text=error)
+                return "break"
+            return "break"
+
+        cancel_button = self._button(buttons, "Cancel", cancel)
+        cancel_button.pack(side="right")
+        add_button = self._button(
+            buttons, "Add", confirm, primary=True)
+        add_button.pack(
+            side="right", padx=(0, scale_pixels(8, self._dpi_scale)))
+        self._special_buttons = {
+            "Cancel": cancel_button, "Add": add_button}
+
+        def update(*_args):
+            mode = self._special_vars["difficulty_mode"].get()
+            name_box.configure(
+                state="readonly" if mode == "name" else "disabled")
+            for field in ("meter_low", "meter_high"):
+                widget = self._special_widgets.get(field)
+                if widget is not None:
+                    widget.configure(
+                        state="normal" if mode == "meter"
+                        else "disabled")
+            if kind == "pack-random":
+                add_button.configure(
+                    state="normal"
+                    if self._special_vars["pack"].get()
+                    else "disabled")
+            hint = ""
+            if ranked:
+                rank, error = parse_special_rank(
+                    self._special_vars["rank"].get())
+                if not error:
+                    hint = special_rank_hint(
+                        SpecialEntry(kind, rank=rank),
+                        self._library_rows()) or ""
+            hint_label.configure(text=hint)
+
+        for variable in self._special_vars.values():
+            variable.trace_add("write", update)
+        update()
+        dialog.bind("<Escape>", cancel)
+        dialog.bind("<Return>", confirm)
+        dialog.protocol("WM_DELETE_WINDOW", cancel)
+        dialog.grab_set()
+        dialog.focus_force()
+        if first_control is not None:
+            first_control.focus_set()
+
+    def _confirm_add_special(self):
+        """Confirm the dialog; an error message, or None."""
+        kind = self._special_kind
+        variables = self._special_vars
+        if kind == "pack-random":
+            pack = variables["pack"].get()
+            if not pack:
+                return "Choose a pack for the random pick."
+            special = SpecialEntry(kind, pack=pack)
+        elif kind in ("most-played", "least-played",
+                      "best-grades", "worst-grades"):
+            rank, error = parse_special_rank(
+                variables["rank"].get())
+            if error:
+                return error
+            special = SpecialEntry(kind, rank=rank)
+        else:
+            special = SpecialEntry(kind)
+        if variables["difficulty_mode"].get() == "meter":
+            difficulty, error = special_meter_text(
+                variables["meter_low"].get(),
+                variables["meter_high"].get())
+            if error:
+                return error
+        else:
+            difficulty = variables["difficulty_name"].get()
+        try:
+            row = special_entry_row(special, difficulty)
+        except ValueError as exc:
+            return str(exc)
+        report = special_entry_report(special, difficulty)
+        dialog = self._special_dialog
+        self._special_dialog = None
+        if dialog is not None:
+            dialog.destroy()
+        rows = self._prepare_added_rows([row])
+        self.entries.extend(rows)
+        self._last_removal = None  # positions no longer apply
+        self.refresh_queue([len(self.entries) - 1])
+        self._set_dialog_status(report)
+        return None
 
     def refresh_queue(self, selected_indices=None):
         selected_indices = selected_indices or []
@@ -1527,7 +1958,8 @@ class CourseBuilder:
                 return False
 
         concrete = [row for row in self.entries
-                    if row.get("_course_entry") is None]
+                    if row.get("_course_entry") is None
+                    and "_special_entry" not in row]
         ambiguous = find_ambiguous_course_entries(
             concrete, self._library_rows())
         ambiguous.extend(

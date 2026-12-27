@@ -79,6 +79,12 @@ def make_builder(entries=(), library_rows=()):
     builder._entry_widgets = {}
     builder._entry_buttons = {}
     builder._entry_index = None
+    builder._special_menu = None
+    builder._special_dialog = None
+    builder._special_kind = None
+    builder._special_vars = {}
+    builder._special_widgets = {}
+    builder._special_buttons = {}
     builder.count_var = None
     builder.tree = None
     return builder
@@ -831,7 +837,7 @@ class CourseGeometryTests(unittest.TestCase):
 
     def test_open_scales_the_minimum_size(self):
         _builder, mock_window, _bindings = self.open_builder(dpi_scale=1.5)
-        mock_window.minsize.assert_called_once_with(1050, 660)
+        mock_window.minsize.assert_called_once_with(1080, 660)
 
     def test_open_uses_the_scaled_threshold_for_a_narrow_sliver(self):
         # 120 physical pixels would show at the unscaled 100 px threshold
@@ -1398,7 +1404,7 @@ class CoursePreviewTests(unittest.TestCase):
 
 
 class CourseBuilderLayoutTests(unittest.TestCase):
-    """Proposal 0035: every control fits at the 700x440 minimum."""
+    """Proposal 0035: every control fits at the 720x440 minimum."""
 
     def _open_with_mock_tk(self, **callbacks):
         buttons = {}
@@ -1427,7 +1433,7 @@ class CourseBuilderLayoutTests(unittest.TestCase):
             buttons[text].configure.assert_called_once_with(
                 state="disabled")
         for text in ("Add selected charts", "Remove", "Duplicate",
-                     "Move to ▾", "Clear", "Course ▾",
+                     "Move to ▾", "Clear", "Course ▾", "Add special ▾",
                      "Save new .CRS…"):
             buttons[text].configure.assert_not_called()
 
@@ -1446,7 +1452,7 @@ class CourseBuilderLayoutTests(unittest.TestCase):
             state="disabled")
 
     def test_every_control_fits_at_minimum_size_live(self):
-        """Live Tk: requested size, no overlap, 3 queue rows at 700x440.
+        """Live Tk: requested size, no overlap, 3 queue rows at 720x440.
 
         Loads the bundled-font theme names before measuring and
         restores them afterwards, since the theme otherwise keeps
@@ -1491,13 +1497,13 @@ class CourseBuilderLayoutTests(unittest.TestCase):
             display_order_rows=lambda: list(entries))
         builder.open_dialog()
         builder._set_dialog_status("Added 6 charts from Mine.")
-        builder.window.geometry("700x440+0+0")
+        builder.window.geometry("720x440+0+0")
         root.update_idletasks()
         root.update()
 
         window = builder.window
         self.assertEqual((window.winfo_width(), window.winfo_height()),
-                         (700, 440))
+                         (720, 440))
         # The one-line report is shown in full inside its frame,
         # with no scrollbar: the Revision 1 box clipped it to a
         # sliver and hid a second line entirely.
@@ -1534,7 +1540,7 @@ class CourseBuilderLayoutTests(unittest.TestCase):
         assert_status(2, logical=1)
         builder.window.geometry("1100x440+0+0")
         assert_status(1)
-        builder.window.geometry("700x440+0+0")
+        builder.window.geometry("720x440+0+0")
         assert_status(2, logical=1)
         builder._set_dialog_status("Added 6 charts from Mine.")
         assert_status(1)
@@ -1549,7 +1555,7 @@ class CourseBuilderLayoutTests(unittest.TestCase):
             y = button.winfo_rooty() - window.winfo_rooty()
             self.assertGreaterEqual(x, 0, text)
             self.assertGreaterEqual(y, 0, text)
-            self.assertLessEqual(x + button.winfo_width(), 700, text)
+            self.assertLessEqual(x + button.winfo_width(), 720, text)
             self.assertLessEqual(y + button.winfo_height(), 440, text)
             rects[text] = (x, y, x + button.winfo_width(),
                            y + button.winfo_height())
@@ -3288,7 +3294,7 @@ class CourseBuilderDetailsTests(unittest.TestCase):
             selected_rows=lambda: list(entries),
             library_rows=lambda: list(entries))
         builder.open_dialog()
-        builder.window.geometry("700x440+0+0")
+        builder.window.geometry("720x440+0+0")
         builder.open_course_details()
         root.update_idletasks()
         root.update()
@@ -3613,7 +3619,7 @@ class CourseBuilderEntrySettingsTests(unittest.TestCase):
                 "show")
 
     def test_entry_modal_and_columns_live(self):
-        """Live Tk: seven columns inside 700px, modal routes."""
+        """Live Tk: seven columns inside 720px, modal routes."""
         if course_builder.tk is None:
             self.skipTest("Tkinter is not installed")
         try:
@@ -3641,7 +3647,7 @@ class CourseBuilderEntrySettingsTests(unittest.TestCase):
             selected_rows=lambda: list(entries),
             library_rows=lambda: list(entries))
         builder.open_dialog()
-        builder.window.geometry("700x440+0+0")
+        builder.window.geometry("720x440+0+0")
         root.update_idletasks()
         root.update()
         # Visibility criterion: every column's right edge inside
@@ -3789,7 +3795,7 @@ class CourseBuilderEntrySettingsTests(unittest.TestCase):
             selected_rows=lambda: list(entries),
             library_rows=lambda: list(entries))
         builder.open_dialog()
-        builder.window.geometry("700x440+0+0")
+        builder.window.geometry("720x440+0+0")
         document, nodes = library_course.parse_course_document(
             b"#COURSE:T;\n#GAINSECONDS:30;\n"
             b"#SONGSELECT:METER=10;\n"
@@ -4178,3 +4184,362 @@ class CourseBuilderManagementTests(unittest.TestCase):
             builder._detach_document()
             builder._course_renamed(str(new_path), str(path))
             self.assertIsNone(builder._current_path)
+
+
+class CourseBuilderSpecialEntryTests(unittest.TestCase):
+    """Proposal 0041: Add special menu, dialog, reload, validate."""
+
+    def _special(self, kind="random", difficulty="Medium", **fields):
+        return library_course.special_entry_row(
+            library_course.SpecialEntry(kind, **fields), difficulty)
+
+    def _builder(self, entries=(), library=()):
+        builder = make_builder(entries, library)
+        builder.window = Mock()
+        builder.window.winfo_exists.return_value = True
+        builder.tree = Mock()
+        builder.tree.get_children.return_value = ()
+        builder.tree.selection.return_value = ()
+        builder.count_var = Mock()
+        builder.title_var = _TitleVar()
+        return builder
+
+    def test_validate_special_no_ambiguous_but_backstop_blocks(self):
+        library = _open_library() + [
+            {**_open_library()[0], "Type": "dance-double"}]
+        builder = self._builder(
+            [self._special(), self._special(
+                "pack-random", pack="Pack")], library)
+        mock_mb = Mock()
+        with patch.object(course_builder, "messagebox", mock_mb):
+            self.assertTrue(builder.validate("Title"))
+        mock_mb.askyesno.assert_not_called()
+        bad = {
+            "Pack": "", "Title": "x", "Type": "",
+            "Difficulty": "Medium", "Meter": "", "Time": "",
+            "Course path": "BEST0",
+            "_special_entry": library_course.SpecialEntry(
+                "most-played", rank=0)}
+        builder = self._builder([bad], library)
+        mock_mb = Mock()
+        with patch.object(course_builder, "messagebox", mock_mb):
+            self.assertFalse(builder.validate("Title"))
+        mock_mb.showerror.assert_called_once()
+
+    def test_reload_fresh_only_special_silent_and_forgets_undo(self):
+        builder = self._builder(
+            [self._special("pack-random", pack="Gone")],
+            _open_library())
+        builder._last_removal = [(0, queue_row("A"))]
+        builder._preview_labels = [Mock(), Mock(), Mock()]
+        mock_mb = Mock()
+        with patch.object(course_builder, "messagebox", mock_mb):
+            builder.on_library_reloaded()
+        mock_mb.askyesno.assert_not_called()
+        self.assertIsNone(builder._last_removal)
+        self.assertEqual(len(builder.entries), 1)
+        # The refresh ran and the pack-vanished note shows.
+        builder.count_var.set.assert_called()
+        shown = [call.kwargs.get("text", "")
+                 for label in builder._preview_labels
+                 for call in label.configure.call_args_list]
+        self.assertTrue(any("pack not in the library" in text
+                            for text in shown), shown)
+
+    def test_reload_fresh_mixed_counts_and_keeps_special(self):
+        special = self._special()
+        builder = self._builder([queue_row("A"), special])
+        mock_mb = Mock()
+        mock_mb.askyesno.return_value = True
+        with patch.object(course_builder, "messagebox", mock_mb):
+            builder.on_library_reloaded()
+        description = mock_mb.askyesno.call_args[0][1]
+        self.assertIn("1 queued chart(s)", description)
+        self.assertIn("Special entries are kept", description)
+        self.assertEqual(builder.entries, [special])
+
+    def test_reload_open_document_excludes_special(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mine.crs"
+            path.write_bytes(
+                b"#COURSE:Mine;\n#SONG:Pack/Alpha:Hard:;\n")
+            builder = self._builder((), _open_library())
+            mock_fd = Mock(
+                askopenfilename=Mock(return_value=str(path)))
+            mock_mb = Mock()
+            mock_mb.askyesno.return_value = True
+            with patch.object(course_builder, "filedialog", mock_fd), \
+                    patch.object(course_builder, "messagebox", mock_mb):
+                builder.open_course()
+                special = self._special(
+                    "pack-random", pack="Gone")
+                builder.entries.extend(
+                    builder._prepare_added_rows(
+                        [queue_row("Beta"), special]))
+                mock_mb.askyesno.reset_mock()
+                mock_mb.askyesno.return_value = True
+                builder.on_library_reloaded()
+            description = mock_mb.askyesno.call_args[0][1]
+            self.assertIn("1 queued chart(s)", description)
+            self.assertIn("special entries", description)
+            titles = [row["Title"] for row in builder.entries]
+            self.assertIn("Random pick — Gone/*", titles)
+            self.assertNotIn("Beta", titles)
+
+    def test_duplicate_undo_move_special_row(self):
+        builder = make_queue_builder(["A"])
+        builder.window = Mock()
+        builder.entries.append(self._special())
+        builder.tree.selection.return_value = ("1",)
+        builder.duplicate_entries()
+        self.assertEqual(len(builder.entries), 3)
+        self.assertEqual(
+            builder.entries[2]["_special_entry"],
+            builder.entries[1]["_special_entry"])
+        builder.tree.selection.return_value = ("2",)
+        builder.remove_entries()
+        self.assertEqual(len(builder.entries), 2)
+        builder.undo_remove()
+        self.assertEqual(len(builder.entries), 3)
+        builder.tree.selection.return_value = ("2",)
+        builder.move_entry(-1)
+        self.assertEqual(builder.entries[1]["Title"],
+                         "Random pick — *")
+
+    def test_append_mixed_and_save_new_twice_byte_identical(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "new.crs"
+            target = Path(directory) / "target.crs"
+            target.write_bytes(
+                b"#COURSE:Target;\n#SONG:Pack/Alpha:Hard:;\n")
+            builder = self._builder(
+                [dict(_open_library()[0]),
+                 self._special("most-played", rank=1)],
+                _open_library())
+            builder.title_var.set("New")
+            mock_fd = Mock(
+                asksaveasfilename=Mock(return_value=str(path)),
+                askopenfilename=Mock(return_value=str(target)))
+            mock_mb = Mock()
+            mock_mb.askyesno.return_value = True
+            with patch.object(course_builder, "filedialog", mock_fd), \
+                    patch.object(course_builder, "messagebox", mock_mb):
+                builder.append_to_existing()
+                self.assertIn(b"#SONG:BEST1:Medium:;",
+                              target.read_bytes())
+                builder.save_new()
+                written = path.read_bytes()
+                self.assertIn(b"#SONG:BEST1:Medium:;", written)
+                # Rows stay node-less and marked after save-new.
+                self.assertIsNotNone(
+                    builder.entries[1]["_special_entry"])
+                self.assertIsNone(
+                    builder.entries[1].get("_course_entry"))
+                builder.save_course()
+                self.assertEqual(path.read_bytes(), written)
+
+    def test_effect_snapshot_special_row_always_loaded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mine.crs"
+            path.write_bytes(
+                b"#COURSE:Mine;\n#SONG:Pack/Alpha:Hard:;\n")
+            builder = self._builder((), _open_library())
+            mock_fd = Mock(
+                askopenfilename=Mock(return_value=str(path)))
+            mock_mb = Mock()
+            mock_mb.askyesno.return_value = True
+            with patch.object(course_builder, "filedialog", mock_fd), \
+                    patch.object(course_builder, "messagebox", mock_mb):
+                builder.open_course()
+            special = self._special("pack-random", pack="Gone")
+            special["_entry_settings"] = library_course.EntrySettings(
+                gain=30.0,
+                attacks=(library_course.TimedAttack(
+                    5.0, 3.0, "wave"),))
+            builder.entries.insert(
+                0, builder._prepare_added_rows([special])[0])
+            per_entry, course_type = library_course.effect_snapshot(
+                builder._document, builder.entries, builder._details)
+            identity = builder._row_identity(builder.entries[0])
+            self.assertIn(identity, per_entry)
+            # Always-loaded modelling: its gain sets Survival,
+            # as an opened random pick's would.
+            self.assertEqual(course_type, "Survival")
+
+    def _live_builder(self, library):
+        if course_builder.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = course_builder.tk.Tk()
+        except course_builder.tk.TclError:
+            self.skipTest("No display available for Tk")
+        loaded = load_fonts()
+        theme.apply_fonts(barlow=loaded.barlow, wendy=loaded.wendy)
+        self.addCleanup(theme.apply_fonts, barlow=False, wendy=False)
+        self.addCleanup(root.destroy)
+        tk = course_builder.tk
+
+        def factory(parent, text, command, primary=False):
+            return tk.Button(
+                parent, text=text, command=command,
+                bg=theme.ACCENT_BG if primary else theme.BG_BUTTON,
+                fg=theme.TEXT_ON_ACCENT, relief="flat",
+                padx=theme.BUTTON_PADX, pady=theme.BUTTON_PADY,
+                font=theme.FONT_BODY_BOLD, cursor="hand2")
+
+        builder = CourseBuilder(
+            parent=root, status=tk.StringVar(),
+            button_factory=factory,
+            selected_rows=lambda: [],
+            library_rows=lambda: list(library))
+        builder.open_dialog()
+        root.update_idletasks()
+        root.update()
+        return root, builder
+
+    def test_add_special_dialog_live_defaults_and_confirm(self):
+        library = [
+            {**queue_row("A"), "Pack": "Pack"},
+            {**queue_row("B"), "Pack": "pack"},
+            {**queue_row("C"), "Pack": "Pack"},
+            {**queue_row("D"), "Pack": ""},
+            {**queue_row("E"), "Pack": "BEST of 2020"},
+        ]
+        root, builder = self._live_builder(library)
+        # Menu items open the dialog pre-set; never post the
+        # menu itself (modal on Windows).
+        labels = [
+            "" if builder._special_menu.type(index) == "separator"
+            else builder._special_menu.entrycget(index, "label")
+            for index in range(7)]
+        self.assertEqual(labels, [
+            "Random song…", "Random from pack…", "",
+            "Most played…", "Least played…",
+            "Best grades…", "Worst grades…"])
+        builder._special_menu.invoke(3)
+        root.update()
+        self.assertEqual(builder._special_kind, "most-played")
+        self.assertEqual(builder._special_vars["rank"].get(), "1")
+        self.assertEqual(
+            builder._special_vars["difficulty_mode"].get(), "name")
+        self.assertEqual(
+            builder._special_vars["difficulty_name"].get(), "Medium")
+        self.assertNotIn("meter_radio", builder._special_widgets)
+        self.assertNotIn(
+            "Edit",
+            builder._special_widgets["difficulty_name"]["values"])
+        self.assertIn(
+            "machine profile",
+            builder._special_widgets["description"].cget("text"))
+        builder._last_removal = [(0, queue_row("A"))]
+        builder._special_buttons["Add"].invoke()
+        root.update()
+        self.assertEqual(len(builder.entries), 1)
+        self.assertEqual(builder.entries[0]["Course path"], "BEST1")
+        self.assertIsNone(builder._last_removal)
+        self.assertEqual(builder.tree.selection(), ("0",))
+        self.assertEqual(builder._dialog_status_var.get(),
+                         "Added most-played #1 (Medium).")
+        # Pack dialog: contents, blank excluded, Add disabled
+        # until chosen, unsafe pack refused inline.
+        builder.open_add_special("pack-random")
+        root.update()
+        self.assertEqual(
+            list(builder._special_widgets["pack"]["values"]),
+            ["Pack", "pack", "BEST of 2020"])
+        self.assertEqual(
+            str(builder._special_buttons["Add"].cget("state")),
+            "disabled")
+        builder._special_vars["pack"].set("BEST of 2020")
+        root.update()
+        builder._special_buttons["Add"].invoke()
+        root.update()
+        self.assertEqual(len(builder.entries), 1)
+        self.assertIn(
+            "ranked-pick word",
+            builder._special_widgets["error"].cget("text"))
+        builder._special_vars["pack"].set("Pack")
+        builder._special_vars["difficulty_mode"].set("meter")
+        root.update()
+        self.assertEqual(builder._special_vars["meter_low"].get(), "9")
+        self.assertEqual(builder._special_vars["meter_high"].get(), "9")
+        builder._special_buttons["Add"].invoke()
+        root.update()
+        self.assertEqual(builder.entries[1]["Course path"], "Pack/*")
+        self.assertEqual(builder.entries[1]["Difficulty"], "9")
+        # Cancel adds nothing.
+        builder.open_add_special("random")
+        root.update()
+        builder._special_buttons["Cancel"].invoke()
+        root.update()
+        self.assertEqual(len(builder.entries), 2)
+        # The dialog fits its content.
+        builder.open_add_special("best-grades")
+        root.update_idletasks()
+        root.update()
+        dialog = builder._special_dialog
+        self.assertGreaterEqual(
+            dialog.winfo_width(), dialog.winfo_reqwidth())
+        self.assertGreaterEqual(
+            dialog.winfo_height(), dialog.winfo_reqheight())
+        builder._special_buttons["Cancel"].invoke()
+
+    def test_add_special_rank_hint_and_no_packs_live(self):
+        library = [queue_row("A"), {**queue_row("A"),
+                                     "Difficulty": "Easy"},
+                   queue_row("B")]
+        root, builder = self._live_builder(library)
+        builder.open_add_special("most-played")
+        root.update()
+        builder._special_vars["rank"].set("4")
+        root.update()
+        hint = builder._special_widgets["hint"].cget("text")
+        self.assertIn("leaves this pick out", hint)
+        self.assertIn("course cache", hint)
+        builder._special_buttons["Cancel"].invoke()
+        root.update()
+        # No library: rank hint quiet, pack dialog cannot confirm.
+        builder._library_rows = lambda: []
+        builder.open_add_special("most-played")
+        root.update()
+        builder._special_vars["rank"].set("2")
+        root.update()
+        self.assertEqual(
+            builder._special_widgets["hint"].cget("text"), "")
+        builder._special_buttons["Cancel"].invoke()
+        root.update()
+        builder.open_add_special("pack-random")
+        root.update()
+        self.assertIn("no_packs", builder._special_widgets)
+        self.assertEqual(
+            str(builder._special_buttons["Add"].cget("state")),
+            "disabled")
+        builder._special_buttons["Cancel"].invoke()
+
+    def test_entry_settings_on_created_row_live(self):
+        root, builder = self._live_builder(_open_library())
+        builder.entries = [self._special(),
+                           self._special("most-played", rank=1)]
+        builder.refresh_queue()
+        root.update()
+        builder.open_entry_settings(0)
+        root.update()
+        labels = [
+            builder._entry_widgets[f"secret_{value}"].cget("text")
+            for value in ("default", "show", "hide")]
+        self.assertIn("hidden for a random pick", labels[0])
+        # Position 0 cannot create a gain override (0038).
+        self.assertEqual(
+            str(builder._entry_widgets["gain"].cget("state")),
+            "disabled")
+        builder._entry_vars["secret"].set("show")
+        builder._entry_buttons["Apply"].invoke()
+        root.update()
+        self.assertEqual(
+            library_course.course_song_lines(builder.entries)[0],
+            "#SONG:*:Medium:showcourse;")
+        builder.open_entry_settings(1)
+        root.update()
+        label = builder._entry_widgets["secret_default"].cget("text")
+        self.assertEqual(label, "Default (shown)")
+        builder._entry_buttons["Cancel"].invoke()
