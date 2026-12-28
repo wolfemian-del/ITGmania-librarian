@@ -52,4 +52,4 @@ line in each file's header is the record; this index summarizes it.
 | [0039](0039-reload-effect-baseline.md) | Reload-proof effect baseline: saved queue plus replayed Applies, and settle entry classification first (#406, #407, #408) | Accepted 2026-12-21 | PR #409 |
 | [0040](0040-course-management.md) | Course management: a courses folder, a course list, and rename/duplicate/delete | Accepted 2026-12-23; Delete-backend amendment accepted 2026-12-25 | — |
 | [0041](0041-add-special-entries.md) | Add special entries: random and ranked picks in the course builder | Accepted 2026-12-27 | PR #425 |
-| [0042](0042-queue-persistence.md) | Queue persistence: the fresh course queue survives restart | Draft — for review | — |
+| [0042](0042-queue-persistence.md) | Queue persistence: the fresh course queue survives restart | Accepted 2026-12-28 | — (proposal PR #426; implementation pending) |
