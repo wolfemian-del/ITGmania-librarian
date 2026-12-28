@@ -1878,6 +1878,8 @@ class EntrySettingsTests(unittest.TestCase):
                 ("Pack/Alpha", "shown"), ("*", "hidden"),
                 ("Pack/*", "hidden"), ("Pack/foo*", "hidden"),
                 ("BEST1", "shown"), ("BESTfoo", "shown"),
+                ("WORST1", "shown"), ("GRADEBEST1", "shown"),
+                ("GRADEWORST1", "shown"),
                 ("best1", "shown")]:
             with self.subTest(path=path):
                 self.assertEqual(
@@ -2672,3 +2674,446 @@ class EntryDeletionUnionTests(unittest.TestCase):
         out = data._piece_text(
             text, 100, None, {}, [(102, 107), (105, 109)])
         self.assertEqual(out, "019")
+
+
+class SpecialEntryTests(unittest.TestCase):
+    """Proposal 0041: created random and ranked picks."""
+
+    def row(self, kind, difficulty="Medium", **fields):
+        return data.special_entry_row(
+            data.SpecialEntry(kind, **fields), difficulty)
+
+    def kinds(self, entries, library=()):
+        return [(issue.kind, issue.severity)
+                for issue in data.validate_queue(entries, library)]
+
+    def test_new_public_names_in_all(self):
+        # Proposal 0041 section 6: the new public names are in
+        # __all__ (the import-surface pin in
+        # test_import_surface.py covers that they resolve).
+        for name in (
+                "SPECIAL_ENTRY_KINDS", "SpecialEntry",
+                "parse_special_rank", "row_special_entry",
+                "special_entry_error", "special_entry_report",
+                "special_entry_row", "special_entry_selector",
+                "special_meter_text", "special_pack_error",
+                "special_pack_names", "special_rank_hint"):
+            with self.subTest(name=name):
+                self.assertIn(name, data.__all__)
+
+    def test_selector_label_and_row_fields_for_all_kinds(self):
+        cases = [
+            (data.SpecialEntry("random"), "9", "*"),
+            (data.SpecialEntry("pack-random", pack="Pack"),
+             "Edit", "Pack/*"),
+            (data.SpecialEntry("most-played", rank=1),
+             "Medium", "BEST1"),
+            (data.SpecialEntry("least-played", rank=501),
+             "Easy", "WORST501"),
+            (data.SpecialEntry("best-grades", rank=2),
+             "Hard", "GRADEBEST2"),
+            (data.SpecialEntry("worst-grades", rank=3),
+             "Challenge", "GRADEWORST3"),
+        ]
+        for special, difficulty, selector in cases:
+            with self.subTest(selector=selector):
+                self.assertEqual(
+                    data.special_entry_selector(special), selector)
+                row = data.special_entry_row(special, difficulty)
+                self.assertEqual(row, {
+                    "Pack": "", "Title": f"Random pick — {selector}",
+                    "Type": "", "Difficulty": difficulty,
+                    "Meter": "", "Time": "",
+                    "Course path": selector,
+                    "_special_entry": special})
+                self.assertEqual(
+                    data.course_song_lines([row]),
+                    [f"#SONG:{selector}:{difficulty}:;"])
+
+    def test_rank_bounds_and_input_parsing(self):
+        for rank in (0, 502, True, 1.5, "1", None):
+            with self.subTest(rank=rank):
+                with self.assertRaises(ValueError):
+                    self.row("most-played", rank=rank)
+        for text in ("0", "502", "abc", "1.5", "", "-1",
+                     "9" * 5000):
+            with self.subTest(text=text):
+                rank, error = data.parse_special_rank(text)
+                self.assertIsNone(rank)
+                self.assertIn("1 to 501", error)
+        self.assertEqual(data.parse_special_rank(" 501 "), (501, None))
+        # Zero-padding past Python's int digit limit is still
+        # rank 1, not a ValueError in the change callback.
+        self.assertEqual(
+            data.parse_special_rank("0" * 5000 + "1"), (1, None))
+
+    def test_pack_safety_refusals_and_lowercase_accepted(self):
+        unsafe = [
+            "", "   ", "#Pack", " #Pack", "\t#Pack",
+            "BEST of 2020", "WORST", "GRADEBEST x", "GRADEWORST",
+            "Pack;Name", "Pack:Name", "Pack//Name", "Pack\nName",
+            "Pack\\", "Pack/Name", "Pack\\Name",
+            # Leading whitespace is stripped by this builder's
+            # field reader on reopening, Unicode spaces
+            # included: "\u3000WORST/*" would reopen as the
+            # ranked pick WORST/*.
+            " BEST Mix", "\tPack", "\u3000WORST", "\u00a0X",
+            "\u2003Pack",
+        ]
+        for pack in unsafe:
+            with self.subTest(pack=pack):
+                self.assertIsNotNone(data.special_pack_error(pack))
+                with self.assertRaises(ValueError):
+                    self.row("pack-random", pack=pack)
+        self.assertIsNone(data.special_pack_error("best of 2020"))
+        row = self.row("pack-random", pack="best of 2020")
+        self.assertEqual(row["Course path"], "best of 2020/*")
+        # The refusal names the builder, not the game: the game
+        # does not trim the selector.
+        error = data.special_pack_error(" BEST Mix")
+        self.assertIn("this builder would lose", error)
+        self.assertNotIn("game trims", error)
+        # A trailing space or tab survives inside the selector,
+        # before "/*", in both readers, so it is allowed.
+        for pack in ("Pack ", "Pack\t", "Pack\u3000"):
+            with self.subTest(pack=pack):
+                self.assertIsNone(data.special_pack_error(pack))
+                row = self.row("pack-random", pack=pack)
+                self.assertEqual(row["Course path"], pack + "/*")
+
+    def test_ranked_difficulty_restriction(self):
+        for difficulty in ("Edit", "9", "3..6", "medium"):
+            with self.subTest(difficulty=difficulty):
+                with self.assertRaises(ValueError):
+                    self.row("best-grades", difficulty, rank=1)
+        for difficulty in ("Edit", "9", "3..6"):
+            row = self.row("random", difficulty)
+            self.assertEqual(row["Difficulty"], difficulty)
+
+    def test_meter_text_and_reversed_range(self):
+        self.assertEqual(data.special_meter_text("9", "9"), ("9", None))
+        self.assertEqual(
+            data.special_meter_text("0" * 5000 + "1", "9"),
+            ("1..9", None))
+        self.assertEqual(
+            data.special_meter_text("3", "6"), ("3..6", None))
+        for low, high in (("6", "3"), ("0", "9"), ("9", "100"),
+                          ("x", "9"), ("9" * 5000, "9")):
+            with self.subTest(low=low, high=high):
+                text, error = data.special_meter_text(low, high)
+                self.assertIsNone(text)
+                self.assertIsNotNone(error)
+        with self.assertRaises(ValueError):
+            self.row("random", "6..3")
+
+    def test_backstop_blocks_failed_markers(self):
+        # Each hand-built row is a blocking unsafe issue in the
+        # preview, and validate_course_fields (the save-time
+        # seam) refuses it — not merely an exemption withheld.
+        cases = []
+        row = self.row("most-played", rank=1)
+        row["Course path"] = "BEST2"
+        cases.append(row)
+        cases.append({
+            "Pack": "", "Title": "x", "Type": "",
+            "Difficulty": "Medium", "Meter": "", "Time": "",
+            "Course path": "BEST of 2020/*",
+            "_special_entry": data.SpecialEntry(
+                "pack-random", pack="BEST of 2020")})
+        cases.append({
+            "Pack": "", "Title": "x", "Type": "",
+            "Difficulty": "Medium", "Meter": "", "Time": "",
+            "Course path": "#Pack/*",
+            "_special_entry": data.SpecialEntry(
+                "pack-random", pack="#Pack")})
+        cases.append({
+            "Pack": "", "Title": "x", "Type": "",
+            "Difficulty": "Medium", "Meter": "", "Time": "",
+            "Course path": "/*",
+            "_special_entry": data.SpecialEntry(
+                "pack-random", pack="")})
+        row = self.row("most-played", rank=1)
+        row["Difficulty"] = "9"
+        cases.append(row)
+        row = self.row("random", "9")
+        row["Difficulty"] = "9" * 5000
+        cases.append(row)
+        for rank in (0, 502, True, 1.5):
+            cases.append({
+                "Pack": "", "Title": "x", "Type": "",
+                "Difficulty": "Medium", "Meter": "", "Time": "",
+                "Course path": f"BEST{rank}",
+                "_special_entry": data.SpecialEntry(
+                    "most-played", rank=rank)})
+        cases.append({
+            "Pack": "", "Title": "x", "Type": "",
+            "Difficulty": "Medium", "Meter": "", "Time": "",
+            "Course path": "*",
+            "_special_entry": "random"})
+        for row in cases:
+            with self.subTest(row=row):
+                self.assertIn(("unsafe", "blocking"),
+                              self.kinds([row]))
+                self.assertIsNotNone(
+                    data.validate_course_fields([row]))
+
+    def test_exempt_from_ambiguous_and_stale_counted_as_pick(self):
+        library = _library() + [
+            {**_library()[0], "Type": "dance-double"}]
+        rows = [self.row("random"),
+                self.row("pack-random", pack="Pack")]
+        issues = data.validate_queue(rows, library)
+        self.assertEqual(
+            [(i.kind, i.severity) for i in issues],
+            [("random-pick", "note")])
+        self.assertIn("2 entries are random picks", issues[0].message)
+
+    def test_pack_vanished_note_promotion_and_quiet_cases(self):
+        created = self.row("pack-random", pack="Gone")
+        stale = chart("Pack", "Missing")
+        duplicate = self.row("random")
+        issues = data.validate_queue(
+            [created, stale, duplicate, dict(duplicate)],
+            _library())
+        kinds = [issue.kind for issue in issues]
+        self.assertLess(kinds.index("pack-vanished"),
+                        kinds.index("stale"))
+        self.assertLess(kinds.index("pack-vanished"),
+                        kinds.index("random-pick"))
+        vanished = issues[kinds.index("pack-vanished")]
+        self.assertIn("1 entry picks from a pack not in the library",
+                      vanished.message)
+        # Clears when the pack is present, quiet with no
+        # library loaded, and quiet for an opened pack random.
+        present = self.row("pack-random", pack="Pack")
+        self.assertNotIn(
+            "pack-vanished",
+            [i.kind for i in data.validate_queue([present], _library())])
+        self.assertNotIn(
+            "pack-vanished",
+            [i.kind for i in data.validate_queue([created], [])])
+        _doc, opened = _open(
+            b"#COURSE:T;\n#SONG:Gone/*:Medium:;\n")
+        self.assertNotIn(
+            "pack-vanished",
+            [i.kind for i in data.validate_queue(opened, _library())])
+
+    def test_duplicate_created_created_and_third_field(self):
+        one = self.row("random")
+        self.assertIn(("duplicates", "note"),
+                      self.kinds([one, dict(one)]))
+        shown = dict(one)
+        shown["_entry_settings"] = data.EntrySettings(secret="show")
+        self.assertNotIn(("duplicates", "note"),
+                         self.kinds([one, shown]))
+
+    def test_duplicate_created_opened_selector_meaning(self):
+        created_one = self.row("most-played", rank=1)
+        for selector in ("BEST", "BESTfoo", "BEST1foo", "BEST0",
+                         "BEST9999999999"):
+            with self.subTest(selector=selector):
+                _doc, opened = _open(
+                    f"#COURSE:T;\n#SONG:{selector}:Medium:;\n"
+                    .encode())
+                self.assertIn(
+                    ("duplicates", "note"),
+                    self.kinds([created_one, opened[0]]))
+        # BEST2foo separates the numeric-prefix parse from a
+        # whole-suffix rank-1 fallback: two separate queues,
+        # since a count-only test in one queue passes either way.
+        _doc, opened = _open(
+            b"#COURSE:T;\n#SONG:BEST2foo:Medium:;\n")
+        created_two = self.row("most-played", rank=2)
+        self.assertIn(("duplicates", "note"),
+                      self.kinds([created_two, opened[0]]))
+        self.assertNotIn(("duplicates", "note"),
+                         self.kinds([created_one, opened[0]]))
+        _doc, opened = _open(
+            b"#COURSE:T;\n#SONG:BEST502:Medium:;\n")
+        created_max = self.row("most-played", rank=501)
+        self.assertIn(("duplicates", "note"),
+                      self.kinds([created_max, opened[0]]))
+        # A zero-padded ranked selector keys by its rank
+        # without hitting Python's int digit limit on open.
+        _doc, opened = _open(
+            ("#COURSE:T;\n#SONG:BEST" + "0" * 5000
+             + "2:Medium:;\n").encode())
+        self.assertIn(("duplicates", "note"),
+                      self.kinds([created_two, opened[0]]))
+        created_pack = self.row("pack-random", pack="Pack")
+        for selector in ("Pack/foo*", "Pack\\foo*",
+                         "/Pack/*", "/Pack/foo*",
+                         "\\Pack\\*"):
+            with self.subTest(selector=selector):
+                _doc, opened = _open(
+                    f"#COURSE:T;\n#SONG:{selector}:Medium:;\n"
+                    .encode())
+                self.assertIn(
+                    ("duplicates", "note"),
+                    self.kinds([created_pack, opened[0]]))
+        _doc, opened = _open(
+            b"#COURSE:T;\n#SONG:pack/*:Medium:;\n")
+        self.assertNotIn(("duplicates", "note"),
+                         self.kinds([created_pack, opened[0]]))
+
+    def test_duplicate_difficulty_meaning(self):
+        created = self.row("random", "9")
+        for difficulty in ("9..9", "9..3"):
+            with self.subTest(difficulty=difficulty):
+                _doc, opened = _open(
+                    f"#COURSE:T;\n#SONG:*:{difficulty}:;\n".encode())
+                self.assertIn(("duplicates", "note"),
+                              self.kinds([created, opened[0]]))
+        created = self.row("random", "Medium")
+        _doc, opened = _open(b"#COURSE:T;\n#SONG:*:medium:;\n")
+        self.assertIn(("duplicates", "note"),
+                      self.kinds([created, opened[0]]))
+
+    def test_duplicate_preserved_attacks_in_file_order(self):
+        raw = (b"#COURSE:T;\n"
+               b"#MODS:TIME=1:LEN=1:MODS=1x=foo;\n"
+               b"#MODS:TIME=2:LEN=1:MODS=2x;\n"
+               b"#MODS:TIME=3:LEN=1:MODS=3x=foo;\n"
+               b"#SONG:*:Medium:;\n")
+        _doc, opened = _open(raw)
+        node = opened[0]["_course_entry"]
+        self.assertEqual(len(node.preserved_attacks), 2)
+        plain = self.row("random")
+        self.assertNotIn(("duplicates", "note"),
+                         self.kinds([plain, opened[0]]))
+        attacks = (
+            data.TimedAttack(1.0, 1.0, "1x"),
+            data.TimedAttack(2.0, 1.0, "2x"),
+            data.TimedAttack(3.0, 1.0, "3x"))
+        matching = dict(plain)
+        matching["_entry_settings"] = data.EntrySettings(
+            attacks=attacks)
+        self.assertIn(("duplicates", "note"),
+                      self.kinds([matching, opened[0]]))
+        reordered = dict(plain)
+        reordered["_entry_settings"] = data.EntrySettings(
+            attacks=(attacks[1], attacks[0], attacks[2]))
+        self.assertNotIn(("duplicates", "note"),
+                         self.kinds([reordered, opened[0]]))
+
+    def test_duplicate_keys_on_effective_inherited_gain(self):
+        # Two * picks separated by a #GAINSECONDS entry play
+        # under different bonuses although neither carries its
+        # own override, so they are not duplicates.
+        _doc, opened = _open(
+            b"#COURSE:T;\n#SONG:*:Medium:;\n"
+            b"#GAINSECONDS:30;\n#SONG:Pack/Alpha:Hard:;\n"
+            b"#SONG:*:Medium:;\n")
+        self.assertNotIn(("duplicates", "note"),
+                         self.kinds(opened))
+        # Both after the directive: same effective bonus.
+        _doc, opened = _open(
+            b"#COURSE:T;\n#GAINSECONDS:30;\n"
+            b"#SONG:Pack/Alpha:Hard:;\n"
+            b"#SONG:*:Medium:;\n#SONG:*:Medium:;\n")
+        self.assertIn(("duplicates", "note"),
+                      self.kinds(opened))
+        # Zero-padded numbers elsewhere on the open path do
+        # not hit the int digit limit either.
+        self.assertEqual(
+            data.engine_string_to_int("0" * 5000 + "7"), 7)
+        _doc, opened = _open(
+            ("#COURSE:T;\n#SONG:Pack/Alpha:"
+             + "0" * 5000 + "9:;\n").encode())
+        self.assertIn(
+            opened[0]["_course_entry"].classification,
+            ("resolved", "unresolved"))
+        # An explicit 0 is not the unknown course bonus a
+        # plain pick inherits.
+        plain = self.row("random")
+        zero = dict(plain)
+        zero["_entry_settings"] = data.EntrySettings(gain=0.0)
+        self.assertNotIn(("duplicates", "note"),
+                         self.kinds([plain, zero]))
+
+    def test_pack_names_first_seen_exact_case_blank_excluded(self):
+        rows = [chart("Pack", "A"), chart("pack", "B"),
+                chart("Pack", "C"), chart("", "D"),
+                chart("Other", "E")]
+        self.assertEqual(data.special_pack_names(rows),
+                         ["Pack", "pack", "Other"])
+
+    def test_rank_hint_distinct_songs_and_wording(self):
+        library = [chart("P", "A", "Hard"), chart("P", "A", "Easy"),
+                   chart("P", "B", "Hard")]
+        # Two distinct songs: rank 2 quiet, rank 3 loads but
+        # cannot resolve, rank 4 Most played is dropped at load.
+        self.assertIsNone(data.special_rank_hint(
+            data.SpecialEntry("most-played", rank=2), library))
+        hint = data.special_rank_hint(
+            data.SpecialEntry("most-played", rank=3), library)
+        self.assertIn("loads but cannot resolve", hint)
+        hint = data.special_rank_hint(
+            data.SpecialEntry("most-played", rank=4), library)
+        self.assertIn("leaves this pick out", hint)
+        self.assertIn("course cache", hint)
+        hint = data.special_rank_hint(
+            data.SpecialEntry("best-grades", rank=4), library)
+        self.assertIn("loads but cannot resolve", hint)
+        self.assertIsNone(data.special_rank_hint(
+            data.SpecialEntry("most-played", rank=2), []))
+
+    def test_serialization_settings_and_reopen(self):
+        row = self.row("random")
+        row["_entry_settings"] = data.EntrySettings(
+            secret="show", gain=30.0,
+            attacks=(data.TimedAttack(5.0, 3.0, "wave"),))
+        self.assertEqual(data.course_song_lines([row]), [
+            "#GAINSECONDS:30;",
+            "#MODS:TIME=5:LEN=3:MODS=wave;",
+            "#SONG:*:Medium:showcourse;"])
+        ranked = self.row("most-played", rank=1)
+        ranked["_entry_settings"] = data.EntrySettings(secret="hide")
+        self.assertEqual(data.course_song_lines([ranked]),
+                         ["#SONG:BEST1:Medium:noshowcourse;"])
+        # Every kind saves and reopens as the same pick.
+        for kind, fields in [
+                ("random", {}),
+                ("pack-random", {"pack": "Pack"}),
+                ("most-played", {"rank": 1}),
+                ("least-played", {"rank": 2}),
+                ("best-grades", {"rank": 3}),
+                ("worst-grades", {"rank": 4})]:
+            with self.subTest(kind=kind):
+                created = self.row(kind, **fields)
+                body = data.format_new_course(
+                    "T", data.course_song_lines([created]))
+                _doc, opened = _open(body.encode())
+                self.assertEqual(
+                    opened[0]["_course_entry"].classification,
+                    "random-pick")
+                self.assertEqual(
+                    opened[0]["Title"],
+                    "Random pick \u2014 " + created["Course path"])
+                self.assertEqual(opened[0]["Difficulty"], "Medium")
+
+    def test_under_open_document_slots_and_append_lines(self):
+        document, rows = _open(
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+            b"#SONG:Pack/Beta:Medium:;\n")
+        special = self.row("most-played", rank=1)
+        concrete = [b"#SONG:Pack/Alpha:Hard:;",
+                    b"#SONG:Pack/Beta:Medium:;"]
+        for index in (0, 1, 2):
+            with self.subTest(index=index):
+                queue = list(rows)
+                queue.insert(index, special)
+                out = data.serialize_course_document(
+                    document, queue, document.title)
+                # Position, not mere presence: a serializer that
+                # always appended (or prepended) the special
+                # line would fail two of the three slots.
+                expected = list(concrete)
+                expected.insert(index, b"#SONG:BEST1:Medium:;")
+                self.assertEqual(
+                    [line for line in out.splitlines()
+                     if line.startswith(b"#SONG:")],
+                    expected)
+        mixed = [chart("Pack", "Alpha"), special]
+        self.assertEqual(data.course_song_lines(mixed), [
+            "#SONG:Pack/Alpha:Hard:;", "#SONG:BEST1:Medium:;"])

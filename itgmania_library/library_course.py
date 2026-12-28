@@ -232,6 +232,324 @@ _KEYWORD_CONTROLS = {
 }
 
 
+# --- Created special entries (Proposal 0041) ---------------------
+# A created random/ranked pick is a node-less queue row carrying
+# this frozen marker beside its canonical selector. The marker
+# is the authority for validation and reload; the selector is
+# derived from it by special_entry_selector, never re-derived
+# from row text to decide whether a row is special.
+
+SPECIAL_ENTRY_KINDS = (
+    "random", "pack-random", "most-played", "least-played",
+    "best-grades", "worst-grades",
+)
+_RANKED_SPECIAL_KINDS = (
+    "most-played", "least-played", "best-grades", "worst-grades")
+_SPECIAL_SELECTOR_PREFIXES = {
+    "most-played": "BEST",
+    "least-played": "WORST",
+    "best-grades": "GRADEBEST",
+    "worst-grades": "GRADEWORST",
+}
+_RANKED_PREFIX_KINDS = {
+    prefix: kind
+    for kind, prefix in _SPECIAL_SELECTOR_PREFIXES.items()}
+_SPECIAL_DIFFICULTY_NAMES = (
+    "Beginner", "Easy", "Medium", "Hard", "Challenge")
+_SPECIAL_RANDOM_DIFFICULTY_NAMES = (
+    *_SPECIAL_DIFFICULTY_NAMES, "Edit")
+_METER_TEXT = re.compile(r"([0-9]+)(?:\.\.([0-9]+))?")
+
+
+@dataclasses.dataclass(frozen=True)
+class SpecialEntry:
+    """One created special entry's marker (Proposal 0041).
+
+    kind is one of SPECIAL_ENTRY_KINDS; pack carries the exact
+    group name for pack-random only, rank the 1-501 rank for
+    the ranked kinds only. The other fields stay at their
+    defaults, so the value is the complete thing a later queue
+    persistence step must store beside the difficulty text.
+    """
+
+    kind: str
+    pack: str = ""
+    rank: int | None = None
+
+
+def special_entry_selector(special: SpecialEntry) -> str:
+    """The canonical selector a marker writes (Proposal 0041)."""
+    if special.kind == "random":
+        return "*"
+    if special.kind == "pack-random":
+        return f"{special.pack}/*"
+    prefix = _SPECIAL_SELECTOR_PREFIXES.get(special.kind, "")
+    return f"{prefix}{special.rank}"
+
+
+def special_pack_error(pack) -> str | None:
+    """Why a pack name cannot be written as ``<pack>/*``, or None.
+
+    No spelling survives for these shapes (Proposal 0041
+    section 3): the unsafe-text shapes, a blank name, leading
+    whitespace of any kind (this builder's field reader strips
+    every Unicode space, so a name starting with one reopens
+    without it -- `` BEST Mix/*`` and an ideographic-space
+    ``WORST/*`` alike -- while the game does not trim the
+    selector; a trailing space survives inside the selector,
+    before ``/*``, and is allowed), a first non-space/tab
+    ``#``, and an exact-case ranked prefix, which the engine
+    reads as a ranked pick before it reaches the group-random
+    branch. A path separator is also refused: it would make
+    the selector three pieces, which the game drops when no
+    group matches the first piece and otherwise loads with no
+    pack restriction.
+    """
+    if not isinstance(pack, str) or not pack.strip():
+        return "Choose a pack for the random pick."
+    if pack[:1].isspace():
+        return ("That pack name starts with whitespace, which "
+                "this builder would lose when it reopens the "
+                "course, so it cannot be written safely.")
+    if "/" in pack or "\\" in pack:
+        return ("That pack name contains a path separator, so "
+                "the game would not read it as one pack.")
+    if _contains_unsafe_course_text(pack):
+        return ("That pack name contains a semicolon, colon, "
+                "newline, or '//', or ends with a backslash, so "
+                "the game would misread the entry.")
+    if pack.lstrip(" \t").startswith("#"):
+        return ("That pack name starts with '#', which the game "
+                "misreads at the start of an entry, so it cannot "
+                "be written safely.")
+    if pack.startswith(
+            ("BEST", "WORST", "GRADEBEST", "GRADEWORST")):
+        return ("That pack name starts with a ranked-pick word "
+                "(BEST, WORST, GRADEBEST, or GRADEWORST), so "
+                "the game would read the entry as a ranked "
+                "pick, not a random song from the pack.")
+    return None
+
+
+def _special_difficulty_error(special, difficulty_text):
+    """The difficulty-text refusal for a kind, or None."""
+    if not isinstance(difficulty_text, str) \
+            or not difficulty_text:
+        return "Choose a difficulty for the special entry."
+    if special.kind in _RANKED_SPECIAL_KINDS:
+        if difficulty_text not in _SPECIAL_DIFFICULTY_NAMES:
+            return ("Ranked picks take a named difficulty "
+                    "(Beginner to Challenge) in this version.")
+        return None
+    if difficulty_text in _SPECIAL_RANDOM_DIFFICULTY_NAMES:
+        return None
+    match = _METER_TEXT.fullmatch(difficulty_text)
+    if match is None:
+        return ("Choose a difficulty name, a meter, or a "
+                "meter range for the special entry.")
+    digits = [group.lstrip("0") or "0"
+              for group in match.groups() if group is not None]
+    if any(len(group) > 2 for group in digits):
+        return "Meters must be whole numbers from 1 to 99."
+    low = int(digits[0])
+    high = int(digits[-1])
+    if not 1 <= low <= 99 or not 1 <= high <= 99:
+        return "Meters must be whole numbers from 1 to 99."
+    if low > high:
+        return ("The meter range starts above where it ends; "
+                "swap the two meters.")
+    return None
+
+
+def special_entry_error(special, difficulty_text) -> str | None:
+    """Why a marker/difficulty pair cannot be written, or None.
+
+    The one rule set behind the creation dialog and the
+    validation backstop (Proposal 0041 sections 3 and 4.4):
+    kind-specific fields, the rank bound revalidated here
+    rather than trusted from a creation helper, pack safety,
+    and the ranked-difficulty restriction.
+    """
+    if not isinstance(special, SpecialEntry):
+        return "That special entry is not in a form that can be saved."
+    if special.kind not in SPECIAL_ENTRY_KINDS:
+        return "That special entry kind cannot be saved."
+    if special.kind == "random":
+        if special.pack or special.rank is not None:
+            return "That random entry carries a pack or rank it should not."
+    elif special.kind == "pack-random":
+        if special.rank is not None:
+            return "That pack-random entry carries a rank it should not."
+        error = special_pack_error(special.pack)
+        if error:
+            return error
+    else:
+        if special.pack:
+            return "That ranked entry carries a pack it should not."
+        if isinstance(special.rank, bool) \
+                or not isinstance(special.rank, int) \
+                or not 1 <= special.rank <= 501:
+            return "Rank must be a whole number from 1 to 501."
+    return _special_difficulty_error(special, difficulty_text)
+
+
+def special_entry_row(special: SpecialEntry,
+                      difficulty_text: str) -> dict:
+    """The queue row for a created special entry (Proposal 0041).
+
+    Node-less, with the canonical selector in Course path and
+    the opened-entry display label, so save-new, append, entry
+    settings, duplicate, and undo use the existing paths.
+    Raises ValueError naming the refusal for a pair the dialog
+    must not write.
+    """
+    error = special_entry_error(special, difficulty_text)
+    if error:
+        raise ValueError(error)
+    selector = special_entry_selector(special)
+    return {
+        "Pack": "",
+        "Title": f"Random pick — {selector}",
+        "Type": "",
+        "Difficulty": difficulty_text,
+        "Meter": "",
+        "Time": "",
+        "Course path": selector,
+        "_special_entry": special,
+    }
+
+
+def row_special_entry(row: dict):
+    """A row's created-special marker, or None (Proposal 0041)."""
+    special = row.get("_special_entry")
+    return special if isinstance(special, SpecialEntry) else None
+
+
+def _special_row_error(row: dict) -> str | None:
+    """The backstop refusal for a marked row, or None.
+
+    None also when the row carries no marker at all; callers
+    distinguish the three cases by the key's presence.
+    """
+    if "_special_entry" not in row:
+        return None
+    special = row.get("_special_entry")
+    error = special_entry_error(special, row.get("Difficulty"))
+    if error:
+        return error
+    if row.get("Course path") != special_entry_selector(special):
+        return ("That special entry's selector does not match "
+                "its kind, so it cannot be saved safely.")
+    return None
+
+
+def parse_special_rank(text):
+    """Rank input as (rank, None) or (None, message)."""
+    cleaned = str(text or "").strip()
+    if not re.fullmatch(r"[0-9]+", cleaned):
+        return None, "Rank must be a whole number from 1 to 501."
+    digits = cleaned.lstrip("0") or "0"
+    if len(digits) > 3:
+        return None, "Rank must be a whole number from 1 to 501."
+    rank = int(digits)
+    if not 1 <= rank <= 501:
+        return None, "Rank must be a whole number from 1 to 501."
+    return rank, None
+
+
+def special_meter_text(low_text, high_text):
+    """Meter-range input as (difficulty text, None) or an error."""
+    values = []
+    for text in (low_text, high_text):
+        cleaned = str(text or "").strip()
+        if not re.fullmatch(r"[0-9]+", cleaned):
+            return None, "Meters must be whole numbers from 1 to 99."
+        digits = cleaned.lstrip("0") or "0"
+        if len(digits) > 2:
+            return None, "Meters must be whole numbers from 1 to 99."
+        value = int(digits)
+        if not 1 <= value <= 99:
+            return None, "Meters must be whole numbers from 1 to 99."
+        values.append(value)
+    low, high = values
+    if low > high:
+        return None, ("The meter range starts above where it "
+                      "ends; swap the two meters.")
+    return (str(low) if low == high else f"{low}..{high}"), None
+
+
+def special_pack_names(library_rows) -> list:
+    """Pack names for the picker, first-seen order (Proposal 0041).
+
+    Exact-case deduplication only: case-variant packs are
+    distinct groups to the game and both stay listed. Blank
+    pack names are excluded.
+    """
+    names = []
+    seen = set()
+    for row in library_rows:
+        pack = row.get("Pack")
+        if not isinstance(pack, str) or not pack.strip():
+            continue
+        if pack not in seen:
+            seen.add(pack)
+            names.append(pack)
+    return names
+
+
+def special_rank_hint(special, library_rows) -> str | None:
+    """The creation hint for an over-large rank, or None.
+
+    Quiet with no library loaded: an empty library_rows cannot
+    be told from a not-yet-loaded one, and warning on every
+    rank against a count of zero would misread an unloaded
+    library as a small one (Proposal 0041 section 4.1). The
+    count is distinct songs, not chart rows, and the wording
+    is approximate because the matching pool for the chosen
+    difficulty is smaller than the whole library.
+    """
+    if not isinstance(special, SpecialEntry) \
+            or special.kind not in _RANKED_SPECIAL_KINDS \
+            or isinstance(special.rank, bool) \
+            or not isinstance(special.rank, int):
+        return None
+    rows = list(library_rows)
+    if not rows:
+        return None
+    songs = len({row.get("Course path") for row in rows
+                 if row.get("Course path")})
+    if special.rank <= songs:
+        return None
+    pool = ("The pool of songs with a matching chart is "
+            "smaller than the whole library, so a smaller rank "
+            "can still be skipped when the course is played.")
+    if special.kind in ("most-played", "least-played") \
+            and special.rank > songs + 1:
+        return (
+            f"This library has about {songs} songs. On a "
+            "library this size the game leaves this pick out "
+            "when it loads the course, and may keep leaving it "
+            "out after songs are added, until its course cache "
+            f"is cleared. {pool}")
+    return (
+        f"This library has about {songs} songs. On a library "
+        "this size this pick loads but cannot resolve until "
+        f"enough matching songs exist. {pool}")
+
+
+def special_entry_report(special, difficulty_text) -> str:
+    """The status line for a created special entry."""
+    names = {
+        "random": "random song",
+        "pack-random": f"random song from {special.pack}",
+        "most-played": f"most-played #{special.rank}",
+        "least-played": f"least-played #{special.rank}",
+        "best-grades": f"best-grades #{special.rank}",
+        "worst-grades": f"worst-grades #{special.rank}",
+    }
+    return f"Added {names[special.kind]} ({difficulty_text})."
+
+
 def normalize_entry_mods(text: str, timed: bool = False):
     """Canonical mods join, or an error naming the problem.
 
@@ -518,7 +836,15 @@ def engine_string_to_int(value: str) -> int:
     match = _INT_PREFIX.match(str(value))
     if not match:
         return 0
-    number = int(match.group(1))
+    # Convert stripped digits only: a zero-padded value past
+    # Python's int digit limit is a small number or an
+    # overflow, never a ValueError out of a course open.
+    digits = match.group(1).lstrip("+-").lstrip("0") or "0"
+    if len(digits) > 10:
+        return 0
+    number = int(digits)
+    if match.group(1).startswith("-"):
+        number = -number
     if number > 2147483647 or number < -2147483648:
         return 0
     return number
@@ -609,6 +935,17 @@ def validate_course_fields(rows: list[dict], title: str | None = None) -> str | 
         return "Song paths cannot contain semicolons, colons, newlines, or '//' comment markers."
     if any(_contains_unsafe_course_text(str(row.get("Difficulty", ""))) for row in rows):
         return "Difficulties cannot contain semicolons, colons, newlines, or '//' comment markers."
+    # Created-special backstop (Proposal 0041): a marked row
+    # whose marker fails its kind's safety rules blocks the
+    # save here, in preview and at save time alike, rather
+    # than merely losing its random-pick exemptions. Opened
+    # rows carry no marker and are untouched by it.
+    for row in rows:
+        if row.get("_course_entry") is not None:
+            continue
+        error = _special_row_error(row)
+        if error:
+            return error
     # Generated-text backstop (Proposal 0038): settings mods on
     # concrete node-less rows only. Opened, random-pick,
     # unresolved, and criteria rows are exempt — their text
@@ -698,6 +1035,176 @@ def _chart_identity(row: dict) -> tuple:
     )
 
 
+def _ranked_selector_meaning(selector: str):
+    """(kind, rank) for an exact-case ranked selector, or None.
+
+    The rank is as the game reads the suffix (Proposal 0041
+    section 4.4): StringToInt prefix parsing, so BEST2foo is
+    rank 2, while no numeric prefix or a suffix outside C++
+    int range falls back to 0 and lands on rank 1 after the
+    clamp; a parseable rank past 501 clamps to the 501st.
+    """
+    for prefix in ("GRADEBEST", "GRADEWORST", "BEST", "WORST"):
+        if not selector.startswith(prefix):
+            continue
+        suffix = selector[len(prefix):]
+        match = re.match(r"[ \t\n\v\f\r]*([+-]?[0-9]+)", suffix)
+        if match is None:
+            return _RANKED_PREFIX_KINDS[prefix], 1
+        digits = match.group(1).lstrip("+-").lstrip("0") or "0"
+        if len(digits) > 10:
+            return _RANKED_PREFIX_KINDS[prefix], 1
+        # Convert the stripped digits, never the original
+        # match: 5,000 leading zeroes would hit Python's
+        # int digit limit and stop a course open halfway.
+        value = int(digits)
+        if match.group(1).startswith("-"):
+            value = -value
+        if value > 2147483647 or value < -2147483648:
+            return _RANKED_PREFIX_KINDS[prefix], 1
+        return _RANKED_PREFIX_KINDS[prefix], max(1, min(501, value))
+    return None
+
+
+def _selector_meaning(selector) -> tuple:
+    """A random pick's selector by meaning (Proposal 0041).
+
+    Canonicalizes only where the engine's reading is clear: a
+    ranked prefix by kind and rank, ``*`` as itself, and a
+    two-piece trailing-``*`` selector (backslashes normalized)
+    by ``<pack>/*`` with the second piece ignored and the pack
+    name exact-case. One leading slash is dropped first: the
+    game loads ``/Pack/*`` as that group pick and its course
+    cache rewrites it without the slash. Any other shape keys
+    by its stripped text.
+    """
+    text = str(selector or "").strip()
+    ranked = _ranked_selector_meaning(text)
+    if ranked is not None:
+        return ("ranked", *ranked)
+    if text == "*":
+        return ("random",)
+    normalized = text.replace("\\", "/")
+    if normalized.startswith("/") \
+            and not normalized.startswith("//"):
+        normalized = normalized[1:]
+    parts = normalized.split("/")
+    if normalized.endswith("*") and len(parts) == 2 and parts[0]:
+        return ("pack-random", parts[0])
+    return ("selector", text)
+
+
+def _difficulty_meaning(difficulty) -> tuple:
+    """A pick's difficulty by meaning (Proposal 0041).
+
+    Names through the alias slot, so an opened ``medium``
+    matches a created ``Medium``; well-formed meter text
+    (ASCII digits only) as the engine's repaired interval, so
+    ``9``, ``9..9``, and ``9..3`` are the same pick; anything
+    else by difficulty_key.
+    """
+    text = str(difficulty or "").strip()
+    match = _METER_TEXT.fullmatch(text)
+    if match is not None:
+        values = []
+        for group in match.groups():
+            if group is None:
+                continue
+            digits = group.lstrip("0") or "0"
+            values.append(
+                int(digits) if len(digits) <= 18 else 10 ** 18)
+        low = max(1, values[0])
+        high = max(low, values[-1])
+        return ("meter", low, high)
+    return ("difficulty", _difficulty_slot(text))
+
+
+def _effective_gains(entries: list) -> list:
+    """Each row's effective sticky time bonus, in queue order.
+
+    Duplicate counting keys a pick by the bonus it actually
+    plays under, not only its own override: two ``*`` picks
+    separated by a ``#GAINSECONDS:30;`` entry inherit
+    different bonuses although both overrides are None. The
+    walk mirrors entry_gain_inherited's update rules (a
+    criteria prefix gain sets the sticky value for later
+    songs; an edited override replaces or clears what its
+    occurrences would have set). validate_queue has no
+    course details, so the bonus in force before the queue
+    is an unknown sentinel: two picks inheriting it match,
+    and neither matches an explicit 0 by accident.
+    """
+    sticky = ("course-details",)
+    gains = []
+    for row in entries:
+        node = _row_node(row)
+        if node is not None and node.kind == "songselect":
+            gains.append(sticky)
+            record = getattr(node, "criteria_prefix", None)
+            if record is not None and record.gain is not None:
+                sticky = _float32(float(record.gain))
+            continue
+        settings = row_entry_settings(row)
+        if node is None:
+            own = settings.gain
+        elif settings.gain != node.parsed_settings.gain:
+            own = settings.gain
+        elif node.gain_occurrences:
+            own = node.parsed_settings.gain
+        else:
+            own = None
+        if own is not None:
+            sticky = _float32(float(own))
+        gains.append(sticky)
+    return gains
+
+
+def _pick_settings_key(row: dict, selector: str,
+                       effective_gain) -> tuple:
+    """Effective entry settings for duplicate counting.
+
+    Attacks compare as an ordered list, not a multiset: the
+    game applies them in array order. An opened row with
+    preserved attacks takes its list from the attack
+    directives flattened in file order — joining the clean
+    and preserved lists in either order would lose that
+    interleaving — while any other row uses its effective
+    attacks. The secret choice is read through the selector's
+    default, so a written keyword that restates the default
+    is the same pick as no keyword. The gain is the effective
+    sticky bonus at this queue position (see
+    _effective_gains), not the row's own override alone.
+    """
+    settings = row_entry_settings(row)
+    node = _row_node(row)
+    if node is not None and node.preserved_attacks:
+        attacks = tuple(
+            attack
+            for directive in node.attack_directives
+            for attack in directive.attacks)
+    else:
+        attacks = tuple(settings.attacks)
+    secret = settings.secret
+    if secret is None:
+        secret = "show" if entry_secret_default(selector) \
+            == "shown" else "hide"
+    return (secret, settings.no_difficult, settings.award,
+            settings.mods, effective_gain, attacks)
+
+
+def _pick_duplicate_key(row: dict, effective_gain) -> tuple:
+    """A random pick's duplicate key, created or opened."""
+    node = _row_node(row)
+    selector = node.path if node is not None \
+        else row.get("Course path", "")
+    difficulty = node.difficulty if node is not None \
+        else row.get("Difficulty", "")
+    return ("pick", _selector_meaning(selector),
+            _difficulty_meaning(difficulty),
+            _pick_settings_key(
+                row, str(selector or ""), effective_gain))
+
+
 class QueueIssue(NamedTuple):
     """One validation-preview issue: what kind, how serious, what to say.
 
@@ -708,7 +1215,7 @@ class QueueIssue(NamedTuple):
 
     kind: str       # empty | unsafe | mixed-types | ambiguous | duplicates
     #               | stale | unresolved | random-pick | criteria
-    #               | invalid-criteria | effect
+    #               | invalid-criteria | pack-vanished | effect
     severity: str   # blocking | confirm | note
     message: str
 
@@ -734,12 +1241,23 @@ def validate_queue(entries: list[dict],
     are exempt from the unsafe-fields and stale checks — their raw
     text already sits in a file the game reads, and unresolved or
     random-pick entries are reported as their own notes. Duplicates
-    among opened entries count by raw text; ambiguous opened entries
-    still flag, read from the node's stored classification.
+    among opened entries count by raw text, except random picks,
+    which key by selector/difficulty/settings meaning across the
+    created/opened boundary (Proposal 0041); ambiguous opened
+    entries still flag, read from the node's stored classification.
+    A created special entry is exempt from ambiguous and stale
+    but stays inside the unsafe-fields backstop, and a created
+    pack random whose pack left the library gets its own note.
     """
     issues = []
     concrete = [row for row in entries if _row_node(row) is None]
     opened = [row for row in entries if _row_node(row) is not None]
+    ordinary = [row for row in concrete
+                if "_special_entry" not in row]
+    created_special = [
+        row for row in concrete
+        if row_special_entry(row) is not None
+        and _special_row_error(row) is None]
     if not entries:
         issues.append(QueueIssue(
             "empty", "blocking", "Add at least one chart to the course."))
@@ -753,7 +1271,7 @@ def validate_queue(entries: list[dict],
             "mixed-types", "confirm",
             "Mixed chart types (" + ", ".join(types) + "): a .CRS entry "
             "stores the song and difficulty, not the chart type."))
-    ambiguous = find_ambiguous_course_entries(concrete, library_rows)
+    ambiguous = find_ambiguous_course_entries(ordinary, library_rows)
     ambiguous_opened = sum(
         1 for row in opened
         if _row_node(row).classification == "ambiguous")
@@ -766,22 +1284,53 @@ def validate_queue(entries: list[dict],
             f"{'es' if ambiguous_count == 1 else ''} more than one chart "
             "in the library, so the .CRS line does not say which was "
             "picked."))
-    identities = [
-        ("node", _row_node(row).raw) if _row_node(row) is not None
-        else ("chart", _chart_identity(row))
-        for row in entries]
+    effective_gains = _effective_gains(entries)
+
+    def duplicate_key(index, row):
+        node = _row_node(row)
+        if node is not None:
+            if node.classification == "random-pick":
+                return _pick_duplicate_key(
+                    row, effective_gains[index])
+            return ("node", node.raw)
+        if "_special_entry" in row:
+            return _pick_duplicate_key(
+                row, effective_gains[index])
+        return ("chart", _chart_identity(row))
+
+    identities = [duplicate_key(index, row)
+                  for index, row in enumerate(entries)]
     duplicates = len(identities) - len(set(identities))
     if duplicates:
         issues.append(QueueIssue(
             "duplicates", "note",
             f"{duplicates} duplicate chart(s) in the queue."))
     library_identities = {_chart_identity(row) for row in library_rows}
-    stale = sum(1 for row in concrete
+    stale = sum(1 for row in ordinary
                 if _chart_identity(row) not in library_identities)
     if stale:
         issues.append(QueueIssue(
             "stale", "note",
             f"{stale} queued chart(s) changed or no longer in the library."))
+    # A created pack random whose pack is no longer in the
+    # loaded library (Proposal 0041): a note, never blocking,
+    # because the library at play time may differ. Quiet with
+    # no library loaded, since absence cannot be told from
+    # not-yet-loaded; opened pack randoms keep today's
+    # behaviour and do not count here.
+    if library_rows:
+        packs = set(special_pack_names(library_rows))
+        vanished = sum(
+            1 for row in created_special
+            if row_special_entry(row).kind == "pack-random"
+            and row_special_entry(row).pack not in packs)
+        if vanished:
+            issues.append(QueueIssue(
+                "pack-vanished", "note",
+                f"{vanished} entr"
+                f"{'y picks' if vanished == 1 else 'ies pick'} "
+                "from a pack not in the library and will be "
+                "left out by the game."))
     # Invalid criteria first among these notes: it is the one
     # the preview must not hide behind "and N more issues".
     for classification, kind, singular, plural in (
@@ -799,6 +1348,10 @@ def validate_queue(entries: list[dict],
              "are #SONGSELECT criteria entries")):
         count = sum(1 for row in opened
                     if _row_node(row).classification == classification)
+        if classification == "random-pick":
+            # Created special entries count in the same note
+            # as opened random picks (Proposal 0041).
+            count += len(created_special)
         if count:
             wording = singular if count == 1 else plural
             issues.append(QueueIssue(
@@ -806,11 +1359,13 @@ def validate_queue(entries: list[dict],
                 f"{count} entr{'y' if count == 1 else 'ies'} "
                 f"{wording}."))
     severity_order = {"blocking": 0, "confirm": 1, "note": 2}
-    # Within notes, invalid-criteria leads: duplicate/stale
-    # notes must not push it past the preview's two lines.
+    # Within notes, invalid-criteria leads and pack-vanished
+    # follows (Proposal 0041): duplicate/stale/random-pick
+    # notes must not push either past the preview's two lines.
+    note_order = {"invalid-criteria": 0, "pack-vanished": 1}
     issues.sort(key=lambda issue: (
         severity_order[issue.severity],
-        0 if issue.kind == "invalid-criteria" else 1))
+        note_order.get(issue.kind, 2)))
     return tuple(issues)
 
 
@@ -3071,11 +3626,22 @@ def resolve_course_entries(entries: list, library_rows: list = (),
         difficulty = node.difficulty.strip()
         range_match = _METER_RANGE.match(difficulty)
         if range_match:
-            low, high = int(range_match.group(1)), int(range_match.group(2))
+            # Stripped digits only, as in _difficulty_meaning:
+            # zero-padding past the int digit limit must not
+            # stop a course open halfway.
+            bounds = []
+            for group in range_match.groups():
+                digits = group.lstrip("0") or "0"
+                bounds.append(
+                    int(digits) if len(digits) <= 18
+                    else 10 ** 18)
+            low, high = bounds
             matches = [row for row in candidates
                        if _meter_in(row, low, high)]
         elif _METER_SINGLE.match(difficulty):
-            meter = int(difficulty)
+            digits = difficulty.lstrip("0") or "0"
+            meter = (int(digits) if len(digits) <= 18
+                     else 10 ** 18)
             matches = [row for row in candidates
                        if _meter_in(row, meter, meter)]
         else:
@@ -3487,6 +4053,8 @@ __all__ = [
     "EntrySettings",
     "GainOccurrence",
     "QueueIssue",
+    "SPECIAL_ENTRY_KINDS",
+    "SpecialEntry",
     "ThirdFieldToken",
     "TimedAttack",
     "adjust_effect_baseline",
@@ -3515,10 +4083,20 @@ __all__ = [
     "normalize_entry_mods",
     "parse_course_document",
     "parse_course_text",
+    "parse_special_rank",
     "relative_course_path",
     "resolve_course_entries",
     "row_entry_settings",
+    "row_special_entry",
     "serialize_course_document",
+    "special_entry_error",
+    "special_entry_report",
+    "special_entry_row",
+    "special_entry_selector",
+    "special_meter_text",
+    "special_pack_error",
+    "special_pack_names",
+    "special_rank_hint",
     "timed_attack_from_input",
     "validate_course_fields",
     "validate_course_title",
