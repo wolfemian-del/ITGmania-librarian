@@ -1020,19 +1020,42 @@ def mixed_chart_types(entries: list[dict]) -> list[str]:
     return sorted({row.get("Type", "") for row in entries if row.get("Type")})
 
 
-def _chart_identity(row: dict) -> tuple:
+def _selector_identity(value):
+    """A selector field's identity component.
+
+    Text is itself; a scalar from a hand-edited snapshot is a
+    tagged non-string, so it never equals the blank text it
+    encodes as and a restored placeholder cannot heal back
+    onto the damaged row it came from.
+    """
+    if isinstance(value, str):
+        return value
+    return ("non-string", type(value).__name__, repr(value))
+
+
+def _folded_selector_identity(value):
+    """_selector_identity, folded the way Type/Difficulty are."""
+    if isinstance(value, str):
+        return value.strip().casefold()
+    return _selector_identity(value)
+
+
+def chart_identity(row: dict) -> tuple:
     """A queued chart's identity for duplicate/stale checks (Proposal 0035).
 
     Course path exact as stored, Type and Difficulty folded the way
     find_ambiguous_course_entries folds them, Chart exact — so two
     distinct Edit charts of one song are different identities, and
-    one disappearing while the other remains reads as stale.
+    one disappearing while the other remains reads as stale. A
+    scalar selector field from a hand-edited snapshot matches no
+    stored text (it encodes blank, Proposal 0042), while a scalar
+    Chart name matches its own text, which is its identity.
     """
     return (
-        row.get("Course path", ""),
-        str(row.get("Type", "")).strip().casefold(),
-        difficulty_key(row.get("Difficulty", "")),
-        row.get("Chart", ""),
+        _selector_identity(row.get("Course path")),
+        _folded_selector_identity(row.get("Type")),
+        _folded_selector_identity(row.get("Difficulty")),
+        _queue_text(row.get("Chart")),
     )
 
 
@@ -1302,7 +1325,7 @@ def validate_queue(entries: list[dict],
         if "_special_entry" in row:
             return _pick_duplicate_key(
                 row, effective_gains[index])
-        return ("chart", _chart_identity(row))
+        return ("chart", chart_identity(row))
 
     identities = [duplicate_key(index, row)
                   for index, row in enumerate(entries)]
@@ -1311,13 +1334,13 @@ def validate_queue(entries: list[dict],
         issues.append(QueueIssue(
             "duplicates", "note",
             f"{duplicates} duplicate chart(s) in the queue."))
-    library_identities = {_chart_identity(row) for row in library_rows}
+    library_identities = {chart_identity(row) for row in library_rows}
     # Before any load completes, absence cannot be told from
     # not-yet-loaded, so the stale note stays quiet (Proposal
     # 0042 section 4.2); a completed load that found zero
     # charts still counts every unmatched row stale.
     stale = sum(1 for row in ordinary
-                if _chart_identity(row) not in library_identities) \
+                if chart_identity(row) not in library_identities) \
         if library_loaded else 0
     if stale:
         issues.append(QueueIssue(
@@ -1405,6 +1428,20 @@ class _QueueRecordMalformed(Exception):
 def _queue_text(value) -> str:
     """An identity/display field as stored text (Proposal 0042)."""
     return "" if value is None else str(value)
+
+
+def _queue_identity_text(value) -> str:
+    """A selector identity field as stored text (Proposal 0042).
+
+    Only a string is a selector: a scalar Course path, Type, or
+    Difficulty from a hand-edited snapshot encodes as "", so
+    the restored placeholder is invalid and save-blocked,
+    rather than str() turning 0 or False into a selector that
+    passes validation. Chart keeps _queue_text instead: its
+    text is the identity, and chart_identity normalizes both
+    sides, so a scalar chart name still heals.
+    """
+    return value if isinstance(value, str) else ""
 
 
 def _display_number(value):
@@ -1496,9 +1533,11 @@ def _encode_queue_entry(row: dict) -> dict:
     else:
         entry = {
             "kind": "chart",
-            "course_path": _queue_text(row.get("Course path")),
-            "type": _queue_text(row.get("Type")),
-            "difficulty": _queue_text(row.get("Difficulty")),
+            "course_path": _queue_identity_text(
+                row.get("Course path")),
+            "type": _queue_identity_text(row.get("Type")),
+            "difficulty": _queue_identity_text(
+                row.get("Difficulty")),
             "chart": _queue_text(row.get("Chart")),
             "pack": _queue_text(row.get("Pack")),
             "title": _queue_text(row.get("Title")),
@@ -1736,12 +1775,14 @@ def _folded_chart_identity(row: dict) -> tuple:
     """The folded fallback key (Proposal 0042 section 4.2):
     Course path separators normalized and casefolded, Type
     and Difficulty folded, Chart exact."""
+    path = row.get("Course path")
     return (
-        _queue_text(row.get("Course path"))
-        .replace("\\", "/").casefold(),
-        _queue_text(row.get("Type")).strip().casefold(),
-        difficulty_key(row.get("Difficulty", "")),
-        row.get("Chart", ""),
+        path.replace("\\", "/").casefold()
+        if isinstance(path, str)
+        else _selector_identity(path),
+        _folded_selector_identity(row.get("Type")),
+        _folded_selector_identity(row.get("Difficulty")),
+        _queue_text(row.get("Chart")),
     )
 
 
@@ -1770,7 +1811,7 @@ def heal_queue_placeholders(rows, library_rows) -> list:
     exact = {}
     folded = {}
     for library_row in library_rows or []:
-        identity = _chart_identity(library_row)
+        identity = chart_identity(library_row)
         exact.setdefault(identity, library_row)
         folded.setdefault(
             _folded_chart_identity(library_row),
@@ -1780,7 +1821,7 @@ def heal_queue_placeholders(rows, library_rows) -> list:
         if not row.get("_restored_placeholder"):
             healed_rows.append(row)
             continue
-        match = exact.get(_chart_identity(row))
+        match = exact.get(chart_identity(row))
         if match is None:
             candidates = folded.get(
                 _folded_chart_identity(row), {})
@@ -1906,14 +1947,14 @@ def expand_playlist(records, library_rows, display_order_rows,
     position_by_identity = {}
     for index, row in enumerate(display_order_rows):
         position_by_id.setdefault(id(row), index)
-        position_by_identity.setdefault(_chart_identity(row), index)
+        position_by_identity.setdefault(chart_identity(row), index)
     fallback = len(display_order_rows)
 
     def position(row, library_index):
         if id(row) in position_by_id:
             return position_by_id[id(row)]
         return position_by_identity.get(
-            _chart_identity(row), fallback + library_index)
+            chart_identity(row), fallback + library_index)
 
     # Index once per expansion: by song (casefolded path) and by pack
     # (exact case), each list already in display order.
@@ -4555,6 +4596,7 @@ __all__ = [
     "adjust_effect_baseline",
     "adjust_entry_effect_baseline",
     "canonical_mods_line",
+    "chart_identity",
     "course_append_bytes",
     "course_library_index",
     "course_queue_record",

@@ -4851,6 +4851,57 @@ class CourseBuilderQueuePersistenceTests(unittest.TestCase):
             status)
         self.assertEqual(builder._test_reporter.calls, [])
 
+    def test_unmatched_count_waits_for_the_library(self):
+        alpha, beta = _open_library()
+        saved = self._record("", [alpha, beta])
+        builder = self._make(saved, library=[], loaded=False)
+        self._open(builder)
+        self.assertNotIn("could not be matched",
+                         self._status(builder))
+        # A loaded-empty reload surfaces the count restore
+        # could not know; a partial heal updates it; the
+        # full heal replaces it with the matched note.
+        builder._test_state["loaded"] = True
+        self._reload(builder, answer=True)
+        self.assertIn("2 entries could not be matched",
+                      self._status(builder))
+        builder._test_state["library"] = [alpha]
+        self._reload(builder, answer=True)
+        self.assertIn("1 entry could not be matched",
+                      self._status(builder))
+        builder._test_state["library"] = _open_library()
+        self._reload(builder, answer=True)
+        self.assertFalse(any(
+            row.get("_restored_placeholder")
+            for row in builder.entries))
+        self.assertIn("matched to the library",
+                      self._status(builder))
+        self.assertNotIn("could not be matched",
+                         self._status(builder))
+
+    def test_healing_note_keeps_a_pending_failure_visible(self):
+        missing = {"Pack": "Pack", "Title": "Missing",
+                   "Type": "dance-single", "Difficulty": "Hard",
+                   "Meter": "11", "Time": 90,
+                   "Course path": "Pack/Missing", "Chart": ""}
+        saved = self._record("", [missing])
+        builder = self._make(saved, library=[])
+        self._open(builder)
+        # A pending write whose record is exactly the queue
+        # on screen: the reload seam sees no change and does
+        # not retry, so the healing status must carry the
+        # failure rather than replace it.
+        builder._queue_pending = ("record", saved)
+        builder._queue_pending_error = "disk full"
+        builder._test_reporter.failing = True
+        builder._test_state["library"] = [missing]
+        self._reload(builder, answer=True)
+        status = self._status(builder)
+        self.assertIn("matched to the library", status)
+        self.assertIn("Could not save the course queue yet",
+                      status)
+        self.assertIsNotNone(builder._queue_pending)
+
     def test_held_selection_close_reopen_different_selection(self):
         alpha, beta = _open_library()
         builder = self._make(selected=[alpha],
@@ -5105,6 +5156,83 @@ class CourseBuilderQueuePersistenceTests(unittest.TestCase):
         self.assertIn("Added 1 filtered chart(s)", status)
         self.assertIn("Could not save the course queue", status)
         self.assertEqual(builder._queue_pending[0], "record")
+
+    def test_save_failure_note_clears_when_saving_recovers(self):
+        alpha, beta = _open_library()
+        saved = self._record("", [alpha, beta])
+        builder = self._make(saved, library=_open_library())
+        self._open(builder)
+        builder._test_reporter.failing = True
+        builder.tree.selection.return_value = ("1",)
+        builder.remove_entries()
+        self.assertIn("Could not save the course queue yet",
+                      self._status(builder))
+        builder._test_reporter.failing = False
+        # Duplicate reports a new record successfully; it
+        # sets no status of its own, so the failure note
+        # must clear rather than linger.
+        builder.tree.selection.return_value = ("0",)
+        builder.duplicate_entries()
+        self.assertIsNone(builder._queue_pending)
+        self.assertNotIn("Could not save", self._status(builder))
+        # An add report ahead of the failure note survives
+        # the clearing; only the note tail goes.
+        builder = self._make(saved, library=_open_library())
+        self._open(builder)
+        builder._test_reporter.failing = True
+        builder._test_state["selected"] = [beta]
+        builder.add_selected()
+        # add_selected sets no status; simulate the add
+        # report the filtered/playlist paths set.
+        builder._set_dialog_status(
+            "Added 1 chart(s). "
+            + builder._queue_failure_note(
+                builder._queue_pending[1], "disk full"),
+            _append_queue_note=False)
+        builder._test_reporter.failing = False
+        builder.tree.selection.return_value = ("0",)
+        builder.duplicate_entries()
+        self.assertEqual(self._status(builder),
+                         "Added 1 chart(s).")
+        # Undoing back to the persisted record drops the
+        # pending write and its note without a write.
+        builder = self._make(saved, library=_open_library())
+        self._open(builder)
+        builder._test_reporter.failing = True
+        builder.tree.selection.return_value = ("1",)
+        builder.remove_entries()
+        self.assertIn("Could not save", self._status(builder))
+        builder.undo_remove()
+        self.assertIsNone(builder._queue_pending)
+        self.assertNotIn("Could not save", self._status(builder))
+        # A failed clear's note clears the same way, keeping
+        # the transition report ahead of it.
+        builder = self._make(saved, library=_open_library())
+        self._open(builder)
+        builder._test_reporter.failing = True
+        mock_mb = Mock()
+        mock_mb.askyesno.return_value = True
+        with patch.object(course_builder, "messagebox", mock_mb):
+            builder.new_course()
+        self.assertIn("Could not remove", self._status(builder))
+        builder._test_reporter.failing = False
+        builder._test_state["selected"] = [alpha]
+        builder.add_selected()
+        self.assertIsNone(builder._queue_pending)
+        self.assertEqual(self._status(builder), "New course.")
+
+    def test_large_meter_preview_does_not_block_the_save(self):
+        alpha, _beta = _open_library()
+        row = {**alpha, "Meter": 10 ** 400}
+        saved = self._record("", [alpha])
+        reporter = _QueueReporter(saved)
+        builder = self._state_builder(
+            [row], saved, reporter, library=_open_library())
+        builder._note_queue_mutation()
+        builder.refresh_queue()
+        self.assertEqual(reporter.paths(), ["Pack/Alpha"])
+        self.assertEqual(
+            reporter.value["entries"][0]["meter"], "")
 
     # --- Append ----------------------------------------------
 
@@ -5446,6 +5574,21 @@ class CourseBuilderQueuePersistenceTests(unittest.TestCase):
                          ["Pack/Alpha", "Pack/Beta"])
         self.assertIsNone(builder._queue_pending)
 
+    def test_exit_retry_saves_pending_record_without_prompt(self):
+        builder = self._pending_record_builder()
+        reporter = builder._test_reporter
+        self._close(builder, answers=True)
+        self.assertIsNotNone(builder._queue_pending)
+        reporter.failing = False
+        mock_mb = Mock()
+        with patch.object(course_builder, "messagebox", mock_mb):
+            self.assertTrue(
+                builder.confirm_discard_for_app_exit())
+        mock_mb.askyesno.assert_not_called()
+        self.assertIsNone(builder._queue_pending)
+        self.assertEqual(reporter.paths(),
+                         ["Pack/Alpha", "Pack/Beta"])
+
     def test_pending_clear_close_keeps_and_reopen_stays_empty(self):
         alpha, beta = _open_library()
         saved = self._record("", [alpha])
@@ -5461,7 +5604,7 @@ class CourseBuilderQueuePersistenceTests(unittest.TestCase):
         mock_mb = self._close(builder, answers=True)
         self.assertIn("could not be removed yet",
                       mock_mb.askyesno.call_args[0][1])
-        self.assertIn("will not bring the consumed queue back",
+        self.assertIn("will not bring the old saved queue back",
                       mock_mb.askyesno.call_args[0][1])
         builder._test_state["selected"] = [beta]
         self._open(builder)
@@ -5765,13 +5908,19 @@ class CourseBuilderQueuePersistenceTests(unittest.TestCase):
         saved = self._record("", [missing, special])
         builder = self._make(saved, library=[])
         self._open(builder)
-        builder._last_removal = [(2, queue_row("Gone"))]
-        builder._test_state["library"] = [missing]
+        _alpha, beta = _open_library()
+        stale_beta = {**beta, "Meter": "1", "Title": "Beta old"}
+        builder._last_removal = [(2, stale_beta)]
+        builder._test_state["library"] = [missing, beta]
         mock_mb = self._reload(builder, answer=True)
         mock_mb.askyesno.assert_not_called()
         self.assertFalse(
             builder.entries[0].get("_restored_placeholder"))
-        self.assertIsNotNone(builder._last_removal)
+        # The undo snapshot heals on this path too, not only
+        # on the prompt's Keep answer.
+        healed_undo = builder._last_removal[0][1]
+        self.assertEqual(healed_undo["Title"], "Beta")
+        self.assertEqual(healed_undo["Meter"], "7")
         # The healed queue reports through the seam baseline.
         self.assertEqual(
             builder._test_reporter.paths()[0], "Pack/Missing")
@@ -5881,6 +6030,14 @@ class CourseBuilderQueuePersistenceTests(unittest.TestCase):
                 mock_mb.askyesno.assert_not_called()
                 self.assertFalse(builder.entries[0].get(
                     "_restored_placeholder"))
+                # The retained baseline queue heals alike, so
+                # a later reload starts from healed rows.
+                baseline_row = builder._effect_baseline_rows[0]
+                self.assertFalse(baseline_row.get(
+                    "_restored_placeholder"))
+                self.assertEqual(
+                    baseline_row["Course path"],
+                    library_row["Course path"])
                 self.assertEqual(builder._is_dirty(), dirty)
                 # No effect warning from the heal alone.
                 self.assertIsNone(library_course.effect_warning(
@@ -6215,6 +6372,16 @@ class CourseBuilderQueuePersistenceTests(unittest.TestCase):
             self.assertEqual(
                 library_course.row_entry_settings(
                     builder.entries[0]).award, 4)
+            # Baseline and recorded Apply queues heal too.
+            self.assertTrue(builder._effect_baseline_applies)
+            self.assertFalse(builder._effect_baseline_rows[0].get(
+                "_restored_placeholder"))
+            for _kind, before, _bd, after, _ad in \
+                    builder._effect_baseline_applies:
+                self.assertFalse(
+                    before[0].get("_restored_placeholder"))
+                self.assertFalse(
+                    after[0].get("_restored_placeholder"))
             self.assertIsNone(library_course.effect_warning(
                 builder._document, builder.entries,
                 builder._effect_baseline, builder._details))

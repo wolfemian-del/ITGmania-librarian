@@ -3322,6 +3322,50 @@ class QueuePersistenceRecordTests(unittest.TestCase):
         self.assertEqual(restored[3]["Course path"], "Pack/Fine")
         self.assertNotIn("_restored_placeholder", restored[3])
 
+    def test_scalar_identity_fields_encode_safe_and_heal(self):
+        # A hand-edited snapshot's scalar selector fields must
+        # not str() into a selector validation accepts; a
+        # scalar Chart name is identity text and still heals
+        # against the same scalar library row (PR #427 panel).
+        scalar = self.row()
+        scalar["Course path"] = 0
+        scalar["Difficulty"] = False
+        scalar["Type"] = 0
+        charted = self.row(title="Charted", chart_name=7)
+        record = data.course_queue_record(
+            "", data.CourseDetails(), [scalar, charted])
+        self.assertEqual(
+            (record["entries"][0]["course_path"],
+             record["entries"][0]["difficulty"],
+             record["entries"][0]["type"]), ("", "", ""))
+        self.assertEqual(record["entries"][1]["chart"], "7")
+        # Even against its own damaged library row, the
+        # scalar entry stays an invalid placeholder.
+        _t, _d, restored, status, count = \
+            data.decode_course_queue(record, [scalar, charted])
+        self.assertEqual((status, count), ("restored", 1))
+        self.assertTrue(restored[0]["_restored_placeholder"])
+        kinds = [issue.kind for issue in
+                 data.validate_queue(restored, [charted])]
+        self.assertIn("unsafe", kinds)
+        self.assertNotIn("_restored_placeholder", restored[1])
+        self.assertEqual(restored[1]["Chart"], 7)
+        # None/falsy variants likewise never heal back.
+        for field, value in (("Course path", None),
+                             ("Difficulty", None),
+                             ("Difficulty", 0),
+                             ("Type", None)):
+            with self.subTest(field=field, value=value):
+                damaged = self.row()
+                damaged[field] = value
+                record = data.course_queue_record(
+                    "", data.CourseDetails(), [damaged])
+                _t, _d, restored, _status, count = \
+                    data.decode_course_queue(record, [damaged])
+                self.assertEqual(count, 1)
+                self.assertTrue(
+                    restored[0]["_restored_placeholder"])
+
     def test_decode_heals_exact_before_case_variant(self):
         exact = self.row()
         variant = self.row(pack="pack", title="song")

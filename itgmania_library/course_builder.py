@@ -32,13 +32,13 @@ from itgmania_library.library_course import (
     SpecialEntry,
     adjust_effect_baseline,
     adjust_entry_effect_baseline,
+    chart_identity,
     course_append_bytes,
     course_library_index,
     course_queue_record,
     course_song_lines,
     criteria_classification,
     decode_course_queue,
-    difficulty_key,
     document_has_anchored_gain,
     effect_snapshot,
     effect_warning,
@@ -335,6 +335,7 @@ class CourseBuilder:
         if record == self._queue_last():
             self._queue_pending = None
             self._queue_pending_error = ""
+            self._clear_queue_failure_status()
             return ""
         error = self._report_queue(record) or ""
         if error:
@@ -349,7 +350,39 @@ class CourseBuilder:
             self._queue_last_persisted = record
             self._queue_pending = None
             self._queue_pending_error = ""
+            self._clear_queue_failure_status()
         return error
+
+    def _clear_queue_failure_status(self):
+        """Drop a queue-save failure note success has overtaken.
+
+        Remove/Undo/Duplicate set no status of their own, so a
+        "could not save yet" note would otherwise stay on
+        screen after a later report succeeds (PR #427 panel).
+        The note is the status tail wherever it was appended,
+        so keeping the text before it keeps any add report.
+        """
+        self._queue_status_note = None
+        var = getattr(self, "_dialog_status_var", None)
+        if var is None:
+            return
+        try:
+            text = var.get()
+        except Exception:
+            return
+        if not isinstance(text, str):
+            return
+        for marker in ("Could not save the course queue yet",
+                       "Could not remove the saved course "
+                       "queue yet",
+                       "The saved course queue could not be "
+                       "removed yet"):
+            index = text.find(marker)
+            if index >= 0:
+                self._set_dialog_status(
+                    text[:index].rstrip(),
+                    _append_queue_note=False)
+                return
 
     def _report_current_queue(self):
         """Report the fresh queue as it stands; "" or the error."""
@@ -617,8 +650,9 @@ class CourseBuilder:
                 "The saved course queue could not be removed "
                 f"yet{detail}. Closing keeps that removal "
                 "pending: reopening the builder will not bring "
-                "the consumed queue back, and removing it will "
-                "be retried when the app quits. Close anyway?")
+                "the old saved queue back, and removing it "
+                "will be retried when the app quits. "
+                "Close anyway?")
         return (
             "The course queue could not be saved yet"
             f"{detail}. Closing keeps it in the builder: "
@@ -633,7 +667,7 @@ class CourseBuilder:
             return (
                 "The saved course queue could not be removed "
                 f"yet{detail}. Quitting anyway means the "
-                "consumed queue will reappear at next open. "
+                "old saved queue will reappear at next open. "
                 "Quit anyway?")
         return (
             "The course queue could not be saved yet"
@@ -833,6 +867,19 @@ class CourseBuilder:
             button.winfo_rootx(),
             button.winfo_rooty() + button.winfo_height())
 
+    def _library_loaded(self):
+        """Whether a library load has completed (Proposal 0042).
+
+        Without the callable an empty row list reads as not
+        loaded, as before; with it, a loaded-empty library
+        counts stale rows and a not-yet-loaded one does not
+        report every restored chart stale.
+        """
+        loaded_cb = getattr(self, "_library_loaded_cb", None)
+        if loaded_cb is not None:
+            return bool(loaded_cb())
+        return bool(self._library_rows())
+
     def _restore_saved_queue(self):
         """Restore the fresh queue on open; the status note.
 
@@ -888,8 +935,8 @@ class CourseBuilder:
                 self._queue_seam_baseline = None
                 notes.append(
                     "The saved course queue could not be "
-                    "removed yet; the consumed queue stays "
-                    "consumed.")
+                    "removed yet; the old saved queue stays "
+                    "removed.")
             elif status == "restored":
                 # The baseline is the encoded restored queue:
                 # healed spellings and dropped unknown keys do
@@ -939,7 +986,10 @@ class CourseBuilder:
             else:
                 notes.append(
                     f"Restored saved queue ({count} entries).")
-            if placeholders:
+            if placeholders and self._library_loaded():
+                # Before any load every entry is unmatched by
+                # construction; the count would be false the
+                # moment the library arrives (PR #427 panel).
                 notes.append(
                     f"{placeholders} "
                     f"entr{'y' if placeholders == 1 else 'ies'} "
@@ -1337,15 +1387,6 @@ class CourseBuilder:
         if update is not None:
             update()
 
-    @staticmethod
-    def _chart_identity_key(row):
-        return (
-            row.get("Course path", ""),
-            str(row.get("Type", "")).strip().casefold(),
-            difficulty_key(row.get("Difficulty", "")),
-            row.get("Chart", ""),
-        )
-
     def _heal_last_removal(self, library_rows):
         """Re-resolve the undo snapshot against a new library.
 
@@ -1364,7 +1405,7 @@ class CourseBuilder:
         by_identity = {}
         for library_row in library_rows:
             by_identity.setdefault(
-                self._chart_identity_key(library_row),
+                chart_identity(library_row),
                 library_row)
         resolved = []
         for original, row in zip(rows, healed):
@@ -1374,7 +1415,7 @@ class CourseBuilder:
                 resolved.append(row)
                 continue
             match = by_identity.get(
-                self._chart_identity_key(original))
+                chart_identity(original))
             if match is None:
                 resolved.append(row)
                 continue
@@ -1393,6 +1434,39 @@ class CourseBuilder:
                 refreshed.pop("_queue_id", None)
             resolved.append(refreshed)
         self._last_removal = list(zip(indices, resolved))
+
+    def _placeholder_healing_note(self, before):
+        """Status text for placeholders after a reload.
+
+        The remaining unmatched count — including when none
+        healed, since the reload is when the count first
+        becomes knowable if restore ran before any load — or
+        the matched note when all healed, so a restore-time
+        count does not stay on screen after the library
+        arrives (PR #427 panel). A still-pending write's
+        failure note rides along: the reload seam does not
+        retry an unchanged record, and this status must not
+        silently replace the failure warning.
+        """
+        if not before:
+            return None
+        remaining = sum(
+            1 for row in self.entries
+            if row.get("_restored_placeholder"))
+        if not remaining:
+            note = "Restored entries matched to the library."
+        else:
+            note = (
+                f"{remaining} "
+                f"entr{'y' if remaining == 1 else 'ies'} "
+                "could not be matched to the library.")
+        pending = self._queue_pending_state()
+        if pending is not None:
+            error = getattr(self, "_queue_pending_error", "")
+            if error:
+                note += " " + self._queue_failure_note(
+                    pending[1], error)
+        return note
 
     def on_library_reloaded(self):
         """Ask what to do with the queue after the main window loads a fresh library.
@@ -1448,6 +1522,10 @@ class CourseBuilder:
             else:
                 self._last_removal = None
             self.refresh_queue(self._selected_indices())
+            note = self._placeholder_healing_note(
+                len(placeholder_at))
+            if note:
+                self._set_dialog_status(note)
             return
         queued = len(concrete)
         has_special = any(self._is_created_special(row)
@@ -1496,6 +1574,10 @@ class CourseBuilder:
             self._heal_last_removal(library_rows)
             self._note_queue_mutation()
             self.refresh_queue(self._selected_indices())
+        note = self._placeholder_healing_note(
+            len(placeholder_at))
+        if note:
+            self._set_dialog_status(note)
 
     def _reresolve_queue(self, rows, index, library_rows=()):
         """One queue re-resolved against a library index.
@@ -1702,7 +1784,9 @@ class CourseBuilder:
             self.entries = kept_entries
             selected = kept_selected
         self.refresh_queue(selected)
-        if newly_unresolved or newly_resolved:
+        healing_note = self._placeholder_healing_note(
+            len(placeholder_at))
+        if newly_unresolved or newly_resolved or healing_note:
             parts = []
             if newly_unresolved:
                 parts.append(
@@ -1712,6 +1796,9 @@ class CourseBuilder:
             if newly_resolved:
                 parts.append(
                     f"{newly_resolved} newly resolved")
+            if healing_note:
+                clause = healing_note.rstrip(".")
+                parts.append(clause[0].lower() + clause[1:])
             self._set_dialog_status("; ".join(parts) + ".")
 
     def confirm_discard_for_app_exit(self):
@@ -2395,7 +2482,7 @@ class CourseBuilder:
         for row in self.entries:
             try:
                 meters.append(float(row.get("Meter")))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 pass  # a missing or unreadable meter is simply not counted
         if meters:
             def show(value):
@@ -2409,13 +2496,7 @@ class CourseBuilder:
         if not labels:
             return
         library_rows = self._library_rows()
-        loaded_cb = getattr(self, "_library_loaded_cb", None)
-        # Without the callable an empty row list reads as not
-        # loaded, as before; with it, a loaded-empty library
-        # counts stale rows and a not-yet-loaded one does not
-        # report every restored chart stale (Proposal 0042).
-        library_loaded = loaded_cb() if loaded_cb is not None \
-            else bool(library_rows)
+        library_loaded = self._library_loaded()
         issues = list(validate_queue(
             self.entries, library_rows,
             library_loaded=library_loaded))
