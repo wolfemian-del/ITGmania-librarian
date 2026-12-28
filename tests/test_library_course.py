@@ -3117,3 +3117,568 @@ class SpecialEntryTests(unittest.TestCase):
         mixed = [chart("Pack", "Alpha"), special]
         self.assertEqual(data.course_song_lines(mixed), [
             "#SONG:Pack/Alpha:Hard:;", "#SONG:BEST1:Medium:;"])
+
+
+class QueuePersistenceRecordTests(unittest.TestCase):
+    """Proposal 0042 section 6: the pure record helpers."""
+
+    def row(self, pack="Pack", title="Song", difficulty="Challenge",
+            chart_type="dance-single", chart_name="", meter=13,
+            time=121.5):
+        return {"Pack": pack, "Title": title, "Type": chart_type,
+                "Difficulty": difficulty, "Meter": meter,
+                "Time": time, "Chart": chart_name,
+                "Course path": f"{pack}/{title}"}
+
+    def settings(self):
+        return data.EntrySettings(
+            award=0, gain=0.0,
+            attacks=(data.TimedAttack(10.0, 5.0, "1.5x"),
+                     data.TimedAttack(30.0, 2.5, "wave")))
+
+    def test_record_schema_and_round_trip(self):
+        row = self.row()
+        row["_entry_settings"] = self.settings()
+        special = data.special_entry_row(
+            data.SpecialEntry("most-played", rank=2), "Hard")
+        details = data.CourseDetails(meter=0, gain=0.0)
+        record = data.course_queue_record(
+            "Friday stamina ", details, [row, special])
+        self.assertEqual(record, {
+            "version": 1,
+            "kind": "fresh",
+            "title": "Friday stamina ",
+            "details": {"translit": "", "scripter": "",
+                        "description": "", "banner": "",
+                        "background": "", "lives": 0,
+                        "repeat": False, "meter": 0, "gain": 0.0},
+            "entries": [
+                {"kind": "chart", "course_path": "Pack/Song",
+                 "type": "dance-single", "difficulty": "Challenge",
+                 "chart": "", "pack": "Pack", "title": "Song",
+                 "meter": 13, "time": 121.5,
+                 "settings": {
+                     "secret": None, "no_difficult": False,
+                     "award": 0, "mods": "", "gain": 0.0,
+                     "attacks": [
+                         {"start": 10.0, "length": 5.0,
+                          "mods": "1.5x"},
+                         {"start": 30.0, "length": 2.5,
+                          "mods": "wave"}]}},
+                {"kind": "special",
+                 "special": {"kind": "most-played", "rank": 2},
+                 "difficulty": "Hard"}],
+        })
+        title, restored_details, entries, status, count = \
+            data.decode_course_queue(record, [self.row()])
+        self.assertEqual(
+            (title, status, count), ("Friday stamina ", "restored", 0))
+        # Explicit details meter 0 and entry award 0 / gain 0.0
+        # survive; attacks keep their order.
+        self.assertEqual(restored_details, details)
+        self.assertEqual(entries[0]["Course path"], "Pack/Song")
+        self.assertEqual(
+            entries[0]["_entry_settings"], self.settings())
+        self.assertNotIn("_restored_placeholder", entries[0])
+        self.assertEqual(
+            entries[1]["_special_entry"],
+            data.SpecialEntry("most-played", rank=2))
+        self.assertEqual(entries[1]["Difficulty"], "Hard")
+        # Re-encoding the restored queue reproduces the record.
+        self.assertEqual(
+            data.course_queue_record(title, restored_details, entries),
+            record)
+
+    def test_all_six_special_kinds_round_trip(self):
+        cases = [
+            (data.SpecialEntry("random"), "13"),
+            (data.SpecialEntry("pack-random", pack="Pack"), "Edit"),
+            (data.SpecialEntry("most-played", rank=1), "Hard"),
+            (data.SpecialEntry("least-played", rank=501), "Easy"),
+            (data.SpecialEntry("best-grades", rank=3), "Medium"),
+            (data.SpecialEntry("worst-grades", rank=4), "Beginner"),
+        ]
+        rows = []
+        for special, difficulty in cases:
+            row = data.special_entry_row(special, difficulty)
+            row["_entry_settings"] = data.EntrySettings(award=0)
+            rows.append(row)
+        record = data.course_queue_record(
+            "", data.CourseDetails(), rows)
+        # The marker is stored explicitly, never as selector
+        # plus difficulty alone; pack/rank appear only where
+        # the kind carries them.
+        self.assertEqual(
+            [entry["special"] for entry in record["entries"]],
+            [{"kind": "random"},
+             {"kind": "pack-random", "pack": "Pack"},
+             {"kind": "most-played", "rank": 1},
+             {"kind": "least-played", "rank": 501},
+             {"kind": "best-grades", "rank": 3},
+             {"kind": "worst-grades", "rank": 4}])
+        _title, _details, entries, status, count = \
+            data.decode_course_queue(record, [])
+        self.assertEqual((status, count), ("restored", 0))
+        self.assertEqual(
+            [entry["_special_entry"] for entry in entries],
+            [special for special, _difficulty in cases])
+        self.assertEqual(
+            [entry["Difficulty"] for entry in entries],
+            [difficulty for _special, difficulty in cases])
+        for entry in entries:
+            self.assertEqual(
+                entry["_entry_settings"],
+                data.EntrySettings(award=0))
+
+    def test_title_only_details_only_and_wholly_empty(self):
+        self.assertIsNone(data.course_queue_record(
+            "", data.CourseDetails(), []))
+        self.assertIsNone(data.course_queue_record(
+            None, None, None))
+        title_only = data.course_queue_record(
+            "Only a title", data.CourseDetails(), [])
+        self.assertIsNotNone(title_only)
+        self.assertEqual(
+            data.decode_course_queue(title_only, []),
+            ("Only a title", data.CourseDetails(), [],
+             "restored", 0))
+        details = data.CourseDetails(scripter="Me", lives=3,
+                                     repeat=True, gain=15.0)
+        details_only = data.course_queue_record("", details, [])
+        self.assertEqual(
+            data.decode_course_queue(details_only, []),
+            ("", details, [], "restored", 0))
+
+    def test_duplicates_order_and_count_preserved(self):
+        one, two = self.row(title="One"), self.row(title="Two")
+        record = data.course_queue_record(
+            "", data.CourseDetails(), [one, two, one, one])
+        _title, _details, entries, status, _count = \
+            data.decode_course_queue(record, [one, two])
+        self.assertEqual(status, "restored")
+        self.assertEqual(
+            [entry["Course path"] for entry in entries],
+            ["Pack/One", "Pack/Two", "Pack/One", "Pack/One"])
+
+    def test_encoder_refuses_node_and_invalid_special_rows(self):
+        node_row = self.row()
+        node_row["_course_entry"] = object()
+        with self.assertRaises(ValueError):
+            data.course_queue_record(
+                "", data.CourseDetails(), [node_row])
+        invalid = data.special_entry_row(
+            data.SpecialEntry("random"), "Hard")
+        invalid["_special_entry"] = data.SpecialEntry(
+            "most-played", rank=0)
+        with self.assertRaises(ValueError):
+            data.course_queue_record(
+                "", data.CourseDetails(), [invalid])
+        mismatched = data.special_entry_row(
+            data.SpecialEntry("random"), "Hard")
+        mismatched["Course path"] = "Pack/Song"
+        with self.assertRaises(ValueError):
+            data.course_queue_record(
+                "", data.CourseDetails(), [mismatched])
+
+    def test_encoder_invariant_damaged_row_decodes_whole(self):
+        damaged = self.row(title="Damaged", meter=float("nan"),
+                           time=float("inf"))
+        damaged["Course path"] = ""
+        huge = self.row(title="Huge", meter=1e300, time=1e300)
+        odd = self.row(title="Odd", meter="13", time=True)
+        odd["Pack"] = None
+        odd["Chart"] = 7
+        neighbour = self.row(title="Fine")
+        record = data.course_queue_record(
+            "T", data.CourseDetails(),
+            [damaged, huge, odd, neighbour])
+        entries = record["entries"]
+        self.assertEqual(
+            (entries[0]["course_path"], entries[0]["meter"],
+             entries[0]["time"]), ("", "", ""))
+        self.assertEqual(
+            (entries[1]["meter"], entries[1]["time"]),
+            (1e300, 1e300))
+        # A string meter and a bool time are not numbers the
+        # shared rule accepts; text fields are stringified.
+        self.assertEqual(
+            (entries[2]["meter"], entries[2]["time"],
+             entries[2]["pack"], entries[2]["chart"]),
+            ("", "", "", "7"))
+        _title, _details, restored, status, count = \
+            data.decode_course_queue(record, [neighbour])
+        self.assertEqual((status, count), ("restored", 3))
+        self.assertEqual(len(restored), 4)
+        # The damaged row is an invalid placeholder the
+        # preview blocks; its neighbours restore untouched.
+        self.assertTrue(restored[0]["_restored_placeholder"])
+        self.assertEqual(restored[0]["Course path"], "")
+        kinds = [issue.kind for issue in
+                 data.validate_queue(restored, [neighbour])]
+        self.assertIn("unsafe", kinds)
+        self.assertEqual(
+            (restored[1]["Meter"], restored[1]["Time"]),
+            (1e300, 1e300))
+        self.assertEqual(restored[3]["Course path"], "Pack/Fine")
+        self.assertNotIn("_restored_placeholder", restored[3])
+
+    def test_decode_heals_exact_before_case_variant(self):
+        exact = self.row()
+        variant = self.row(pack="pack", title="song")
+        record = data.course_queue_record(
+            "", data.CourseDetails(), [self.row()])
+        _t, _d, entries, status, count = data.decode_course_queue(
+            record, [variant, exact])
+        self.assertEqual((status, count), ("restored", 0))
+        self.assertEqual(entries[0]["Course path"], "Pack/Song")
+        self.assertEqual(entries[0]["Title"], "Song")
+
+    def test_decode_heals_unique_folded_fallback(self):
+        stored = self.row(pack="Pack", title="SONG")
+        library = [self.row(pack="Pack", title="Song",
+                            difficulty="challenge",
+                            chart_type="DANCE-SINGLE")]
+        record = data.course_queue_record(
+            "", data.CourseDetails(), [stored])
+        _t, _d, entries, _status, count = \
+            data.decode_course_queue(record, library)
+        self.assertEqual(count, 0)
+        # The library spelling is adopted whole.
+        self.assertEqual(entries[0]["Course path"], "Pack/Song")
+        self.assertEqual(entries[0]["Difficulty"], "challenge")
+        # A backslash-separated stored path folds the same way.
+        stored["Course path"] = "Pack\\SONG"
+        record = data.course_queue_record(
+            "", data.CourseDetails(), [stored])
+        _t, _d, entries, _status, count = \
+            data.decode_course_queue(record, library)
+        self.assertEqual(count, 0)
+        self.assertEqual(entries[0]["Course path"], "Pack/Song")
+
+    def test_decode_folded_collision_stays_placeholder(self):
+        stored = self.row(pack="Pack", title="SONG")
+        stored["_entry_settings"] = self.settings()
+        library = [self.row(pack="Pack", title="song"),
+                   self.row(pack="Pack", title="Song")]
+        record = data.course_queue_record(
+            "", data.CourseDetails(), [stored])
+        _t, _d, entries, status, count = \
+            data.decode_course_queue(record, library)
+        self.assertEqual((status, count), ("restored", 1))
+        placeholder = entries[0]
+        self.assertTrue(placeholder["_restored_placeholder"])
+        self.assertEqual(placeholder["Course path"], "Pack/SONG")
+        self.assertEqual(placeholder["Pack"], "Pack")
+        self.assertEqual(placeholder["Title"], "SONG")
+        self.assertEqual(placeholder["Meter"], 13)
+        self.assertEqual(placeholder["Time"], 121.5)
+        self.assertEqual(
+            placeholder["_entry_settings"], self.settings())
+        # Its save line is the stored identity's line.
+        self.assertEqual(
+            data.course_song_lines([placeholder])[-1],
+            "#SONG:Pack/SONG:Challenge:award0;")
+
+    def test_decode_missing_and_first_identical_duplicate(self):
+        record = data.course_queue_record(
+            "", data.CourseDetails(), [self.row()])
+        _t, _d, entries, _status, count = \
+            data.decode_course_queue(record, [])
+        self.assertEqual(count, 1)
+        self.assertTrue(entries[0]["_restored_placeholder"])
+        first = self.row(meter=9)
+        second = self.row(meter=10)
+        _t, _d, entries, _status, count = \
+            data.decode_course_queue(record, [first, second])
+        self.assertEqual(count, 0)
+        self.assertEqual(entries[0]["Meter"], 9)
+
+    def test_heal_helper_carries_settings_and_queue_id(self):
+        library_row = self.row()
+        library_row["_entry_settings"] = data.EntrySettings(
+            award=5)
+        placeholder = self.row()
+        placeholder["_restored_placeholder"] = True
+        placeholder["_entry_settings"] = self.settings()
+        placeholder["_queue_id"] = 42
+        ordinary = self.row(title="Other")
+        missing = self.row(title="Missing")
+        missing["_restored_placeholder"] = True
+        healed = data.heal_queue_placeholders(
+            [ordinary, placeholder, missing], [library_row])
+        self.assertIs(healed[0], ordinary)
+        self.assertIs(healed[2], missing)
+        self.assertIsNot(healed[1], library_row)
+        self.assertNotIn("_restored_placeholder", healed[1])
+        self.assertEqual(
+            healed[1]["_entry_settings"], self.settings())
+        self.assertEqual(healed[1]["_queue_id"], 42)
+        # The library row itself was not mutated.
+        self.assertEqual(
+            library_row["_entry_settings"],
+            data.EntrySettings(award=5))
+        self.assertNotIn("_queue_id", library_row)
+        # A placeholder with default settings heals without
+        # inheriting a stale settings key from the copy.
+        bare = self.row()
+        bare["_restored_placeholder"] = True
+        healed = data.heal_queue_placeholders([bare], [library_row])
+        self.assertNotIn("_entry_settings", healed[0])
+
+    def base_record(self):
+        row = self.row()
+        row["_entry_settings"] = self.settings()
+        special = data.special_entry_row(
+            data.SpecialEntry("most-played", rank=2), "Hard")
+        return data.course_queue_record(
+            "T", data.CourseDetails(meter=0), [row, special])
+
+    def assert_malformed(self, value):
+        self.assertEqual(
+            data.decode_course_queue(value, [self.row()]),
+            ("", data.CourseDetails(), [], "malformed", 0))
+
+    def test_absent_and_future_classification(self):
+        self.assertEqual(
+            data.decode_course_queue(None, []),
+            ("", data.CourseDetails(), [], "absent", 0))
+        future = ("", data.CourseDetails(), [], "future", 0)
+        # Future is decided by the discriminator alone, even
+        # when the rest of the record is garbage.
+        for value in (
+                {"version": 2, "kind": "fresh",
+                 "entries": "garbage"},
+                {"version": 99},
+                {"version": 1, "kind": "document",
+                 "entries": "garbage"},
+                {"version": "x", "kind": "document"},
+                {"kind": "fresh-ish"}):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    data.decode_course_queue(value, []), future)
+
+    def test_malformed_discriminator_and_shape(self):
+        for value in ("x", 5, [], True, 1.5):
+            with self.subTest(value=value):
+                self.assert_malformed(value)
+        for mutate in (
+                lambda r: r.pop("version"),
+                lambda r: r.update(version=True),
+                lambda r: r.update(version="1"),
+                lambda r: r.update(version=1.0),
+                lambda r: r.update(version=0),
+                lambda r: r.update(version=-1),
+                lambda r: r.pop("kind"),
+                lambda r: r.update(kind=5),
+                lambda r: r.update(kind=None),
+                lambda r: r.update(title=5),
+                lambda r: r.update(details="x"),
+                lambda r: r.update(entries={}),
+                lambda r: r.update(entries=["x"]),
+                lambda r: r["entries"][0].pop("kind"),
+                lambda r: r["entries"][0].update(kind="criteria"),
+                lambda r: r["entries"][0].update(kind=5),
+        ):
+            record = self.base_record()
+            mutate(record)
+            with self.subTest(record=record):
+                self.assert_malformed(record)
+
+    def test_malformed_chart_and_special_entries(self):
+        huge = 10 ** 400
+        mutations = [
+            lambda e: e.pop("course_path"),
+            lambda e: e.pop("type"),
+            lambda e: e.pop("difficulty"),
+            lambda e: e.pop("chart"),
+            lambda e: e.update(course_path=5),
+            lambda e: e.update(pack=5),
+            lambda e: e.update(title=None),
+            lambda e: e.update(meter="13"),
+            lambda e: e.update(meter=True),
+            lambda e: e.update(meter=float("nan")),
+            lambda e: e.update(time=float("inf")),
+            lambda e: e.update(meter=huge),
+            lambda e: e.update(time=-huge),
+        ]
+        for mutate in mutations:
+            record = self.base_record()
+            mutate(record["entries"][0])
+            with self.subTest(record=record):
+                self.assert_malformed(record)
+        special_mutations = [
+            lambda e: e.pop("special"),
+            lambda e: e.update(special="most-played"),
+            lambda e: e["special"].pop("kind"),
+            lambda e: e["special"].update(kind=5),
+            lambda e: e["special"].update(kind="newest"),
+            lambda e: e["special"].update(rank=True),
+            lambda e: e["special"].update(rank=0),
+            lambda e: e["special"].update(rank=502),
+            lambda e: e["special"].update(rank="2"),
+            lambda e: e["special"].update(rank=huge),
+            lambda e: e["special"].update(pack="Pack"),
+            lambda e: e.pop("difficulty"),
+            lambda e: e.update(difficulty=5),
+            lambda e: e.update(difficulty="13"),
+            lambda e: e.update(difficulty="Edit"),
+            lambda e: e["special"].update(
+                kind="pack-random", pack="A/B"),
+            lambda e: e["special"].update(
+                kind="pack-random", pack=""),
+            lambda e: e["special"].update(kind="random"),
+            lambda e: e["special"].update(
+                kind="pack-random", pack="Pack"),
+        ]
+        for mutate in special_mutations:
+            record = self.base_record()
+            mutate(record["entries"][1])
+            with self.subTest(record=record):
+                self.assert_malformed(record)
+        # One bad entry among good ones discards the whole
+        # record, never just that entry.
+        record = self.base_record()
+        record["entries"].append({"kind": "chart"})
+        self.assert_malformed(record)
+
+    def test_malformed_settings_and_details(self):
+        huge = 10 ** 400
+        settings_mutations = [
+            lambda s: s.update(secret="shown"),
+            lambda s: s.update(no_difficult=1),
+            lambda s: s.update(award=True),
+            lambda s: s.update(award=-1),
+            lambda s: s.update(award=2147483648),
+            lambda s: s.update(award=1.5),
+            lambda s: s.update(mods="a;b"),
+            lambda s: s.update(mods="showcourse"),
+            lambda s: s.update(mods=5),
+            lambda s: s.update(gain=-1),
+            lambda s: s.update(gain=float("inf")),
+            lambda s: s.update(gain=float("nan")),
+            lambda s: s.update(gain=3.5e38),
+            lambda s: s.update(gain=huge),
+            lambda s: s.update(gain="5"),
+            lambda s: s.update(attacks={}),
+            lambda s: s.update(attacks=["x"]),
+            lambda s: s["attacks"][0].pop("length"),
+            lambda s: s["attacks"][0].update(length=0),
+            lambda s: s["attacks"][0].update(length=-1),
+            lambda s: s["attacks"][0].update(start=-1),
+            lambda s: s["attacks"][0].update(start=huge),
+            lambda s: s["attacks"][0].update(mods=""),
+            lambda s: s["attacks"][0].update(mods="a=b"),
+            lambda s: s["attacks"][0].update(mods=5),
+        ]
+        for mutate in settings_mutations:
+            record = self.base_record()
+            mutate(record["entries"][0]["settings"])
+            with self.subTest(record=record):
+                self.assert_malformed(record)
+        record = self.base_record()
+        record["entries"][0]["settings"] = "x"
+        self.assert_malformed(record)
+        details_mutations = [
+            lambda d: d.update(scripter="a;b"),
+            lambda d: d.update(scripter="a:b"),
+            lambda d: d.update(banner="a//b"),
+            lambda d: d.update(background="a\\"),
+            lambda d: d.update(description=5),
+            lambda d: d.update(lives=None),
+            lambda d: d.update(lives=True),
+            lambda d: d.update(lives=-1),
+            lambda d: d.update(lives=2147483648),
+            lambda d: d.update(meter=True),
+            lambda d: d.update(meter=-1),
+            lambda d: d.update(meter=huge),
+            lambda d: d.update(repeat=1),
+            lambda d: d.update(repeat="yes"),
+            lambda d: d.update(gain=None),
+            lambda d: d.update(gain=-0.5),
+            lambda d: d.update(gain=float("inf")),
+            lambda d: d.update(gain=huge),
+        ]
+        for mutate in details_mutations:
+            record = self.base_record()
+            mutate(record["details"])
+            with self.subTest(record=record):
+                self.assert_malformed(record)
+
+    def test_unknown_keys_ignored_and_defaults_fill(self):
+        record = self.base_record()
+        record["future_field"] = {"anything": True}
+        record["details"]["extra"] = 1
+        record["entries"][0]["extra"] = 1
+        record["entries"][0]["settings"]["extra"] = 1
+        record["entries"][0]["settings"]["attacks"][0]["x"] = 1
+        record["entries"][1]["special"]["extra"] = 1
+        title, details, entries, status, count = \
+            data.decode_course_queue(record, [self.row()])
+        self.assertEqual((title, status, count),
+                         ("T", "restored", 0))
+        # Unknown keys are lost on the next write.
+        self.assertEqual(
+            data.course_queue_record(title, details, entries),
+            self.base_record())
+        # Missing optional fields take their defaults.
+        self.assertEqual(
+            data.decode_course_queue(
+                {"version": 1, "kind": "fresh"}, []),
+            ("", data.CourseDetails(), [], "restored", 0))
+        minimal = {"version": 1, "kind": "fresh", "entries": [
+            {"kind": "chart", "course_path": "Pack/Song",
+             "type": "dance-single", "difficulty": "Hard",
+             "chart": "", "settings": {}},
+            {"kind": "special", "special": {"kind": "random"},
+             "difficulty": "Hard"}]}
+        _t, _d, entries, status, count = \
+            data.decode_course_queue(minimal, [])
+        self.assertEqual((status, count), ("restored", 1))
+        self.assertEqual(
+            (entries[0]["Pack"], entries[0]["Title"],
+             entries[0]["Meter"], entries[0]["Time"]),
+            ("", "", "", ""))
+        self.assertNotIn("_entry_settings", entries[0])
+        self.assertEqual(
+            entries[1]["_special_entry"],
+            data.SpecialEntry("random"))
+
+    def test_decode_normalizes_mods_and_gains(self):
+        record = self.base_record()
+        settings = record["entries"][0]["settings"]
+        settings["mods"] = "wave,  1.5x ,"
+        settings["gain"] = 0.1
+        settings["attacks"][0]["mods"] = " wave ,"
+        record["details"]["gain"] = 5
+        _t, details, entries, status, _count = \
+            data.decode_course_queue(record, [self.row()])
+        self.assertEqual(status, "restored")
+        restored = entries[0]["_entry_settings"]
+        self.assertEqual(restored.mods, "wave, 1.5x")
+        self.assertEqual(restored.attacks[0].mods, "wave")
+        # Gains are float32-normalized as the dialogs store
+        # them; an integer gain reads back as a float.
+        self.assertNotEqual(restored.gain, 0.1)
+        self.assertEqual(details.gain, 5.0)
+
+    def test_validate_queue_stale_note_library_loaded(self):
+        stale_row = self.row()
+        kinds = [issue.kind for issue in data.validate_queue(
+            [stale_row], [], library_loaded=False)]
+        self.assertNotIn("stale", kinds)
+        # A completed load that found zero charts still
+        # counts the row stale, as does the default.
+        for kwargs in ({"library_loaded": True}, {}):
+            kinds = [issue.kind for issue in data.validate_queue(
+                [stale_row], [], **kwargs)]
+            self.assertIn("stale", kinds)
+        # Only the stale note quiets; other notes still fire.
+        kinds = [issue.kind for issue in data.validate_queue(
+            [stale_row, stale_row], [], library_loaded=False)]
+        self.assertIn("duplicates", kinds)
+        self.assertNotIn("stale", kinds)
+
+    def test_new_public_names_in_all(self):
+        for name in ("course_queue_record", "decode_course_queue",
+                     "heal_queue_placeholders"):
+            self.assertIn(name, data.__all__)

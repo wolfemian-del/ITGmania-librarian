@@ -47,6 +47,21 @@ def make_builder(entries=(), library_rows=()):
     builder._display_order_rows = None
     builder._courses_dir_provider = None
     builder._open_data_paths = None
+    builder.parent = Mock()
+    builder._saved_queue = None
+    builder._report_queue = None
+    builder._library_loaded_cb = None
+    builder._queue_last_persisted = None
+    builder._queue_pending = None
+    builder._queue_pending_error = ""
+    builder._queue_seam_baseline = None
+    builder._queue_held = False
+    builder._queue_persistence_disabled = False
+    builder._queue_mutation_report = False
+    builder._queue_status_note = None
+    builder._suppress_title_report = False
+    builder._title_report_due = False
+    builder._title_debounce_id = None
     builder._management_dialog = None
     builder._dialog_status_var = Mock()
     builder._status_text = None
@@ -1728,14 +1743,22 @@ class CourseBuilderLayoutTests(unittest.TestCase):
 
 
 class _TitleVar:
+    """A title variable with Tk's write trace, for typing tests."""
+
     def __init__(self, value=""):
         self.value = value
+        self._traces = []
 
     def get(self):
         return self.value
 
     def set(self, value):
         self.value = value
+        for callback in list(self._traces):
+            callback()
+
+    def trace_add(self, _mode, callback):
+        self._traces.append(callback)
 
 
 def _open_library():
@@ -4226,7 +4249,7 @@ class CourseBuilderSpecialEntryTests(unittest.TestCase):
             self.assertFalse(builder.validate("Title"))
         mock_mb.showerror.assert_called_once()
 
-    def test_reload_fresh_only_special_silent_and_forgets_undo(self):
+    def test_reload_fresh_only_special_silent_and_heals_undo(self):
         builder = self._builder(
             [self._special("pack-random", pack="Gone")],
             _open_library())
@@ -4237,7 +4260,12 @@ class CourseBuilderSpecialEntryTests(unittest.TestCase):
         with patch.object(course_builder, "messagebox", mock_mb):
             builder.on_library_reloaded()
         mock_mb.askyesno.assert_not_called()
-        self.assertIsNone(builder._last_removal)
+        # Proposal 0042: the no-prompt path heals the undo
+        # snapshot instead of forgetting it; A is not in the
+        # reloaded library, so it returns as it was.
+        self.assertEqual(
+            [row["Title"] for _i, row in builder._last_removal],
+            ["A"])
         self.assertEqual(len(builder.entries), 1)
         self.assertEqual(
             builder.entries[0]["_special_entry"],
@@ -4654,3 +4682,1553 @@ class CourseBuilderSpecialEntryTests(unittest.TestCase):
         label = builder._entry_widgets["secret_default"].cget("text")
         self.assertEqual(label, "Default (shown)")
         builder._entry_buttons["Cancel"].invoke()
+
+
+class _QueueReporter:
+    """The shell's report seam, as a test double.
+
+    Holds the settings value; a failing report leaves it
+    untouched and returns the error, as the shell's
+    transactional report does.
+    """
+
+    def __init__(self, value=None, error="disk full"):
+        self.value = value
+        self.error = error
+        self.failing = False
+        self.calls = []
+
+    def __call__(self, record):
+        self.calls.append(record)
+        if self.failing:
+            return self.error
+        self.value = record
+        return ""
+
+    def paths(self, record=None):
+        record = self.value if record is None else record
+        if not record:
+            return []
+        return [entry.get("course_path")
+                for entry in record["entries"]]
+
+
+class CourseBuilderQueuePersistenceTests(unittest.TestCase):
+    """Proposal 0042: the fresh queue survives close/restart."""
+
+    def _record(self, title="", entries=(), details=None):
+        return library_course.course_queue_record(
+            title, details or library_course.CourseDetails(),
+            list(entries))
+
+    def _make(self, saved=None, selected=(), library=(),
+              loaded=True, reporter=None):
+        state = {"selected": list(selected),
+                 "library": list(library), "loaded": loaded}
+        reporter = reporter or _QueueReporter(saved)
+        builder = CourseBuilder(
+            parent=main_window_fake(), status=Mock(),
+            button_factory=Mock(return_value=Mock()),
+            selected_rows=lambda: list(state["selected"]),
+            library_rows=lambda: list(state["library"]),
+            saved_queue=saved, report_queue=reporter,
+            library_loaded=(lambda: state["loaded"])
+            if loaded is not None else None)
+        builder._test_state = state
+        builder._test_reporter = reporter
+        return builder
+
+    def _open(self, builder):
+        if builder.window is not None:
+            builder.window.winfo_exists.return_value = False
+        window = Mock()
+        window.winfo_exists.return_value = True
+        bindings = {}
+        protocols = {}
+        window.bind.side_effect = (
+            lambda seq, fn: bindings.__setitem__(seq, fn))
+        window.protocol.side_effect = (
+            lambda name, fn: protocols.__setitem__(name, fn))
+        mock_tk = Mock()
+        mock_tk.Toplevel.return_value = window
+        mock_tk.StringVar.side_effect = (
+            lambda value="": _TitleVar(value))
+        mock_ttk = Mock()
+        tree = mock_ttk.Treeview.return_value
+        tree.get_children.return_value = ()
+        tree.selection.return_value = ()
+        with patch.object(course_builder, "tk", mock_tk), \
+                patch.object(course_builder, "ttk", mock_ttk):
+            builder.open_dialog()
+        builder._test_bindings = bindings
+        builder._test_protocols = protocols
+        return window
+
+    def _close(self, builder, answers=True):
+        mock_mb = Mock()
+        if isinstance(answers, list):
+            mock_mb.askyesno.side_effect = answers
+        else:
+            mock_mb.askyesno.return_value = answers
+        with patch.object(course_builder, "messagebox", mock_mb):
+            builder._test_bindings["<Escape>"]()
+        if builder.window.destroy.called:
+            builder.window.winfo_exists.return_value = False
+        return mock_mb
+
+    def _status(self, builder):
+        var = builder._dialog_status_var
+        if isinstance(var, _TitleVar):
+            return var.get()
+        return var.set.call_args[0][0]
+
+    @staticmethod
+    def _titles(builder):
+        return [row["Title"] for row in builder.entries]
+
+    def _state_builder(self, entries, saved, reporter,
+                       library=()):
+        builder = make_builder(entries, library)
+        builder.window = Mock()
+        builder.window.winfo_exists.return_value = True
+        builder.tree = Mock()
+        builder.tree.get_children.return_value = ()
+        builder.tree.selection.return_value = ()
+        builder.count_var = Mock()
+        builder.title_var = _TitleVar()
+        builder.title_var.trace_add(
+            "write", builder._title_var_written)
+        builder._report_queue = reporter
+        builder._queue_last_persisted = saved
+        builder._queue_seam_baseline = saved
+        return builder
+
+    # --- Restore, pre-population, and the Q1 hold -----------
+
+    def test_restore_renders_without_rewriting_the_record(self):
+        alpha, beta = _open_library()
+        settings = library_course.EntrySettings(award=0)
+        alpha = {**alpha, "_entry_settings": settings}
+        special = library_course.special_entry_row(
+            library_course.SpecialEntry("random"), "Medium")
+        details = library_course.CourseDetails(
+            description="Friday", meter=0)
+        saved = self._record("Mine", [alpha, special], details)
+        builder = self._make(saved, selected=[beta],
+                             library=_open_library())
+        self._open(builder)
+        self.assertEqual(builder.title_var.get(), "Mine")
+        self.assertEqual(builder._details, details)
+        self.assertEqual(len(builder.entries), 2)
+        self.assertEqual(
+            library_course.row_entry_settings(
+                builder.entries[0]).award, 0)
+        self.assertIsNotNone(
+            library_course.row_special_entry(builder.entries[1]))
+        self.assertEqual(builder._test_reporter.calls, [])
+        self.assertIn(
+            "Restored saved queue (2 entries); "
+            "selection not added.", self._status(builder))
+        self.assertEqual(builder.tree.insert.call_count, 2)
+        # A no-op refresh still writes nothing.
+        builder.refresh_queue()
+        self.assertEqual(builder._test_reporter.calls, [])
+
+    def test_restore_placeholder_count_in_the_note(self):
+        alpha, beta = _open_library()
+        missing = {**queue_row("Missing"),
+                   "Course path": "Pack/Missing"}
+        saved = self._record("", [alpha, missing])
+        builder = self._make(saved, selected=[beta],
+                             library=[alpha])
+        self._open(builder)
+        self.assertTrue(
+            builder.entries[1].get("_restored_placeholder"))
+        status = self._status(builder)
+        self.assertIn("selection not added", status)
+        self.assertIn(
+            "1 entry could not be matched to the library.",
+            status)
+        self.assertEqual(builder._test_reporter.calls, [])
+
+    def test_held_selection_close_reopen_different_selection(self):
+        alpha, beta = _open_library()
+        builder = self._make(selected=[alpha],
+                             library=_open_library())
+        self._open(builder)
+        self.assertEqual(self._titles(builder), ["Alpha"])
+        self.assertTrue(builder._queue_held)
+        self.assertIn("saved when the queue is first changed",
+                      self._status(builder))
+        mock_mb = self._close(builder)
+        mock_mb.askyesno.assert_not_called()
+        self.assertEqual(builder._test_reporter.calls, [])
+        self.assertIsNone(builder._test_reporter.value)
+        # Exit with the window closed is silent too.
+        with patch.object(course_builder, "messagebox", Mock()):
+            self.assertTrue(
+                builder.confirm_discard_for_app_exit())
+        builder._test_state["selected"] = [beta]
+        self._open(builder)
+        self.assertEqual(self._titles(builder), ["Beta"])
+        self.assertTrue(builder._queue_held)
+        self.assertEqual(builder._test_reporter.calls, [])
+
+    def test_held_rows_over_title_only_restore(self):
+        alpha, _beta = _open_library()
+        saved = self._record("Mine")
+        builder = self._make(saved, selected=[alpha],
+                             library=_open_library())
+        self._open(builder)
+        self.assertEqual(builder.title_var.get(), "Mine")
+        self.assertEqual(self._titles(builder), ["Alpha"])
+        self.assertTrue(builder._queue_held)
+        self.assertEqual(builder._test_reporter.calls, [])
+        self._close(builder)
+        self.assertEqual(builder._test_reporter.value, saved)
+
+    def test_first_change_add_persists_held_rows(self):
+        alpha, beta = _open_library()
+        builder = self._make(selected=[alpha],
+                             library=_open_library())
+        self._open(builder)
+        builder._test_state["selected"] = [beta]
+        builder.add_selected()
+        reporter = builder._test_reporter
+        self.assertFalse(builder._queue_held)
+        self.assertEqual(
+            reporter.paths(), ["Pack/Alpha", "Pack/Beta"])
+
+    def test_first_change_remove_persists_the_rest(self):
+        alpha, beta = _open_library()
+        builder = self._make(selected=[alpha, beta],
+                             library=_open_library())
+        self._open(builder)
+        builder.tree.selection.return_value = ("0",)
+        builder.remove_entries()
+        self.assertEqual(
+            builder._test_reporter.paths(), ["Pack/Beta"])
+
+    def test_first_change_title_typing_persists_held_rows(self):
+        alpha, _beta = _open_library()
+        builder = self._make(selected=[alpha],
+                             library=_open_library())
+        window = self._open(builder)
+        builder.title_var.set("Mine")
+        # Debounced, not written per keystroke.
+        self.assertEqual(builder._test_reporter.calls, [])
+        window.after.assert_called()
+        builder._flush_title_report()
+        reporter = builder._test_reporter
+        self.assertEqual(reporter.value["title"], "Mine")
+        self.assertEqual(reporter.paths(), ["Pack/Alpha"])
+
+    def test_noop_refresh_and_cancelled_clear_keep_the_hold(self):
+        alpha, _beta = _open_library()
+        builder = self._make(selected=[alpha],
+                             library=_open_library())
+        self._open(builder)
+        builder.refresh_queue()
+        builder.refresh_queue([0])  # selection change only
+        builder.tree.selection.return_value = ()
+        builder.remove_entries()  # nothing selected
+        builder.move_entry(-1)  # already at the top
+        builder._test_state["selected"] = []
+        builder.add_selected()  # nothing to add
+        mock_mb = Mock()
+        mock_mb.askyesno.return_value = False
+        with patch.object(course_builder, "messagebox", mock_mb):
+            builder.clear_queue()  # cancelled dialog
+        self.assertTrue(builder._queue_held)
+        self.assertEqual(builder._test_reporter.calls, [])
+
+    def test_clearing_only_held_rows_writes_no_record(self):
+        alpha, _beta = _open_library()
+        for saved in (None, self._record("Mine")):
+            with self.subTest(saved=saved):
+                builder = self._make(
+                    saved, selected=[alpha],
+                    library=_open_library())
+                self._open(builder)
+                mock_mb = Mock()
+                mock_mb.askyesno.return_value = True
+                with patch.object(
+                        course_builder, "messagebox", mock_mb):
+                    builder.clear_queue()
+                self.assertEqual(builder.entries, [])
+                self.assertFalse(builder._queue_held)
+                self.assertEqual(builder._test_reporter.calls, [])
+                self.assertEqual(
+                    builder._test_reporter.value, saved)
+
+    def test_details_and_entry_apply_promote_held_rows(self):
+        alpha, _beta = _open_library()
+        builder = self._make(selected=[alpha],
+                             library=_open_library())
+        self._open(builder)
+        # Even a same-value apply counts as the first change.
+        builder._apply_details(library_course.CourseDetails())
+        self.assertEqual(
+            builder._test_reporter.paths(), ["Pack/Alpha"])
+        builder = self._make(selected=[alpha],
+                             library=_open_library())
+        self._open(builder)
+        builder._apply_entry_settings(
+            0, library_course.EntrySettings())
+        self.assertEqual(
+            builder._test_reporter.paths(), ["Pack/Alpha"])
+
+    def test_bare_builder_ignores_saved_queue(self):
+        alpha, _beta = _open_library()
+        saved = self._record("Mine", [_open_library()[1]])
+        builder = CourseBuilder(
+            parent=main_window_fake(), status=Mock(),
+            button_factory=Mock(return_value=Mock()),
+            selected_rows=lambda: [alpha],
+            library_rows=lambda: _open_library(),
+            saved_queue=saved)
+        self._open(builder)
+        self.assertEqual(self._titles(builder), ["Alpha"])
+        self.assertEqual(builder.title_var.get(), "")
+
+    # --- Every mutation reports ------------------------------
+
+    def test_every_mutation_path_reports(self):
+        alpha, beta = _open_library()
+
+        def fresh(entries=(alpha,)):
+            saved = self._record("", list(entries))
+            reporter = _QueueReporter(saved)
+            builder = self._state_builder(
+                [dict(row) for row in entries], saved, reporter,
+                library=_open_library())
+            return builder, reporter
+
+        def add_selected(builder):
+            builder._selected_rows = lambda: [beta]
+            builder.add_selected()
+
+        def add_filtered(builder):
+            builder._filtered_rows = lambda: [beta]
+            builder.add_filtered()
+
+        def add_playlist(builder):
+            builder._display_order_rows = (
+                lambda: _open_library())
+            builder._expand_and_add(
+                "List", [playlist_record("Pack", "Beta")],
+                frozenset({"dance-single"}),
+                frozenset({"Medium"}))
+
+        def add_special(builder):
+            builder._special_kind = "random"
+            builder._special_vars = {
+                "difficulty_mode": _TitleVar("name"),
+                "difficulty_name": _TitleVar("Medium")}
+            builder._special_dialog = None
+            self.assertIsNone(builder._confirm_add_special())
+
+        def remove(builder):
+            builder.tree.selection.return_value = ("0",)
+            builder.remove_entries()
+
+        def duplicate(builder):
+            builder.tree.selection.return_value = ("0",)
+            builder.duplicate_entries()
+
+        def details(builder):
+            builder._apply_details(
+                library_course.CourseDetails(description="Hi"))
+
+        def entry_settings(builder):
+            builder._apply_entry_settings(
+                0, library_course.EntrySettings(award=2))
+
+        def clear(builder):
+            mock_mb = Mock()
+            mock_mb.askyesno.return_value = True
+            with patch.object(
+                    course_builder, "messagebox", mock_mb):
+                builder.clear_queue()
+
+        cases = [
+            ("add selected", add_selected,
+             ["Pack/Alpha", "Pack/Beta"]),
+            ("add filtered", add_filtered,
+             ["Pack/Alpha", "Pack/Beta"]),
+            ("add playlist", add_playlist,
+             ["Pack/Alpha", "Pack/Beta"]),
+            ("add special", add_special, ["Pack/Alpha", None]),
+            ("remove", remove, []),
+            ("duplicate", duplicate,
+             ["Pack/Alpha", "Pack/Alpha"]),
+            ("details", details, ["Pack/Alpha"]),
+            ("entry settings", entry_settings, ["Pack/Alpha"]),
+            ("clear", clear, []),
+        ]
+        for name, act, expected in cases:
+            with self.subTest(path=name):
+                builder, reporter = fresh()
+                act(builder)
+                self.assertTrue(reporter.calls, name)
+                self.assertEqual(reporter.paths(), expected)
+        # Move, move-to, and undo need two entries.
+        builder, reporter = fresh((alpha, beta))
+        builder.tree.selection.return_value = ("0",)
+        builder.move_entry(1)
+        self.assertEqual(
+            reporter.paths(), ["Pack/Beta", "Pack/Alpha"])
+        builder, reporter = fresh((alpha, beta))
+        builder.tree.selection.return_value = ("1",)
+        builder.move_to_end(True)
+        self.assertEqual(
+            reporter.paths(), ["Pack/Beta", "Pack/Alpha"])
+        builder, reporter = fresh((alpha, beta))
+        builder.tree.selection.return_value = ("0",)
+        builder.remove_entries()
+        reporter.calls.clear()
+        builder.undo_remove()
+        self.assertEqual(
+            reporter.paths(), ["Pack/Alpha", "Pack/Beta"])
+
+    def test_add_failure_note_survives_the_add_status(self):
+        alpha, beta = _open_library()
+        saved = self._record("", [alpha])
+        reporter = _QueueReporter(saved)
+        reporter.failing = True
+        builder = self._state_builder(
+            [dict(alpha)], saved, reporter,
+            library=_open_library())
+        builder._filtered_rows = lambda: [beta]
+        builder.add_filtered()
+        status = builder._dialog_status_var.set.call_args[0][0]
+        self.assertIn("Added 1 filtered chart(s)", status)
+        self.assertIn("Could not save the course queue", status)
+        self.assertEqual(builder._queue_pending[0], "record")
+
+    # --- Append ----------------------------------------------
+
+    def _append(self, builder, directory):
+        path = Path(directory) / "other.crs"
+        path.write_bytes(
+            b"#COURSE:Other;\n#SONG:Pack/Beta:Medium:;\n")
+        mock_fd = Mock(
+            askopenfilename=Mock(return_value=str(path)))
+        mock_mb = Mock()
+        mock_mb.askyesno.return_value = True
+        with patch.object(course_builder, "filedialog", mock_fd), \
+                patch.object(course_builder, "messagebox", mock_mb):
+            builder.append_to_existing()
+        return path
+
+    def test_append_of_held_queue_persists_it(self):
+        alpha, _beta = _open_library()
+        builder = self._make(selected=[alpha],
+                             library=_open_library())
+        self._open(builder)
+        with tempfile.TemporaryDirectory() as directory:
+            self._append(builder, directory)
+        self.assertFalse(builder._queue_held)
+        self.assertEqual(
+            builder._test_reporter.paths(), ["Pack/Alpha"])
+
+    def test_append_of_persisted_queue_reports_nothing(self):
+        # The stored spelling heals on restore; append must
+        # not rewrite the record with the healed fields.
+        alpha, _beta = _open_library()
+        stored = {**alpha, "Course path": "Pack/ALPHA",
+                  "Difficulty": "hard", "Title": "ALPHA"}
+        saved = self._record("", [stored])
+        builder = self._make(saved, library=_open_library())
+        self._open(builder)
+        self.assertEqual(builder.entries[0]["Title"], "Alpha")
+        with tempfile.TemporaryDirectory() as directory:
+            self._append(builder, directory)
+        self.assertEqual(builder._test_reporter.calls, [])
+        self.assertEqual(builder._test_reporter.value, saved)
+
+    def test_append_cancel_keeps_the_hold(self):
+        alpha, _beta = _open_library()
+        builder = self._make(selected=[alpha],
+                             library=_open_library())
+        self._open(builder)
+        mock_fd = Mock(askopenfilename=Mock(return_value=""))
+        with patch.object(course_builder, "filedialog", mock_fd), \
+                patch.object(course_builder, "messagebox", Mock()):
+            builder.append_to_existing()
+        self.assertTrue(builder._queue_held)
+        self.assertEqual(builder._test_reporter.calls, [])
+
+    # --- New / Open / Save transitions -----------------------
+
+    def _course_file(self, directory, raw=None):
+        path = Path(directory) / "mine.crs"
+        path.write_bytes(raw or (
+            b"#COURSE:Mine;\n#SONG:Pack/Alpha:Hard:;\n"))
+        return path
+
+    def _open_course(self, builder, path, answer=True):
+        mock_fd = Mock(
+            askopenfilename=Mock(return_value=str(path)))
+        mock_mb = Mock()
+        mock_mb.askyesno.return_value = answer
+        with patch.object(course_builder, "filedialog", mock_fd), \
+                patch.object(course_builder, "messagebox", mock_mb):
+            builder.open_course()
+        return mock_mb
+
+    def test_title_alone_confirms_new_and_open(self):
+        saved = self._record("Mine")
+        for action in ("new", "open"):
+            with self.subTest(action=action), \
+                    tempfile.TemporaryDirectory() as directory:
+                builder = self._make(
+                    saved, library=_open_library())
+                self._open(builder)
+                # Close/exit do not prompt on a persisted title.
+                with patch.object(
+                        course_builder, "messagebox", Mock()):
+                    self.assertTrue(
+                        builder.confirm_discard_for_app_exit())
+                if action == "new":
+                    mock_mb = Mock()
+                    mock_mb.askyesno.return_value = False
+                    with patch.object(
+                            course_builder, "messagebox",
+                            mock_mb):
+                        builder.new_course()
+                else:
+                    mock_mb = self._open_course(
+                        builder,
+                        self._course_file(directory),
+                        answer=False)
+                mock_mb.askyesno.assert_called_once()
+                message = mock_mb.askyesno.call_args[0][1]
+                self.assertIn("the course title", message)
+                self.assertNotIn("0 queued", message)
+                self.assertEqual(builder.title_var.get(), "Mine")
+
+    def test_title_only_held_new_leaves_no_record(self):
+        alpha, _beta = _open_library()
+        saved = self._record("Mine")
+        builder = self._make(saved, selected=[alpha],
+                             library=_open_library())
+        self._open(builder)
+        mock_mb = Mock()
+        mock_mb.askyesno.return_value = True
+        with patch.object(course_builder, "messagebox", mock_mb):
+            builder.new_course()
+        self.assertIsNone(builder._test_reporter.value)
+        self.assertEqual(builder.entries, [])
+        self.assertEqual(builder.title_var.get(), "")
+        self._close(builder)
+        builder._test_state["selected"] = []
+        self._open(builder)
+        self.assertEqual(builder.title_var.get(), "")
+        self.assertEqual(builder.entries, [])
+
+    def test_open_clears_before_attaching_the_document(self):
+        alpha, _beta = _open_library()
+        saved = self._record("", [alpha])
+        reporter = _QueueReporter(saved)
+        builder = self._make(saved, library=_open_library(),
+                             reporter=reporter)
+        self._open(builder)
+        seen = []
+        original = reporter.__call__
+
+        def watching(record):
+            seen.append((record, builder._document))
+            return original(record)
+
+        builder._report_queue = watching
+        with tempfile.TemporaryDirectory() as directory:
+            self._open_course(
+                builder, self._course_file(directory))
+        self.assertEqual(len(seen), 1)
+        self.assertIsNone(seen[0][0])
+        self.assertIsNone(seen[0][1])  # cleared pre-attach
+        self.assertIsNotNone(builder._document)
+        self.assertIsNone(reporter.value)
+        # Reopen restores nothing beside the file.
+        self._close(builder)
+        builder._test_state["selected"] = []
+        self._open(builder)
+        self.assertEqual(builder.entries, [])
+
+    def test_open_cancel_and_decline_clear_nothing(self):
+        alpha, _beta = _open_library()
+        saved = self._record("", [alpha])
+        builder = self._make(saved, library=_open_library())
+        self._open(builder)
+        mock_fd = Mock(askopenfilename=Mock(return_value=""))
+        with patch.object(course_builder, "filedialog", mock_fd):
+            builder.open_course()
+        self.assertEqual(builder._test_reporter.calls, [])
+        with tempfile.TemporaryDirectory() as directory:
+            self._open_course(
+                builder, self._course_file(directory),
+                answer=False)
+        self.assertEqual(builder._test_reporter.calls, [])
+        self.assertEqual(self._titles(builder), ["Alpha"])
+
+    def test_failed_open_clear_is_pending_and_in_status(self):
+        alpha, _beta = _open_library()
+        saved = self._record("", [alpha])
+        builder = self._make(saved, library=_open_library())
+        self._open(builder)
+        builder._test_reporter.failing = True
+        with tempfile.TemporaryDirectory() as directory:
+            self._open_course(
+                builder, self._course_file(directory))
+        self.assertIsNotNone(builder._document)
+        self.assertEqual(builder._queue_pending, ("clear", None))
+        self.assertIn("Could not remove the saved course queue",
+                      self._status(builder))
+        self.assertIn("Opened mine.crs", self._status(builder))
+
+    def _save_new(self, builder, path):
+        mock_fd = Mock(
+            asksaveasfilename=Mock(return_value=str(path)))
+        mock_mb = Mock()
+        mock_mb.askyesno.return_value = True
+        with patch.object(course_builder, "filedialog", mock_fd), \
+                patch.object(course_builder, "messagebox", mock_mb):
+            builder.save_new()
+        return mock_mb
+
+    def test_save_new_clears_before_attaching_the_shell(self):
+        alpha, _beta = _open_library()
+        saved = self._record("Mine", [alpha])
+        reporter = _QueueReporter(saved)
+        builder = self._make(saved, library=_open_library(),
+                             reporter=reporter)
+        self._open(builder)
+        seen = []
+        original = reporter.__call__
+
+        def watching(record):
+            seen.append((record, builder._document,
+                         dict(builder.entries[0])))
+            return original(record)
+
+        builder._report_queue = watching
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "new.crs"
+            self._save_new(builder, path)
+            self.assertIn(b"#SONG:Pack/Alpha:Hard:;",
+                          path.read_bytes())
+        self.assertEqual(len(seen), 1)
+        self.assertIsNone(seen[0][0])
+        self.assertIsNone(seen[0][1])
+        self.assertNotIn("_queue_id", seen[0][2])
+        self.assertIsNone(reporter.value)
+        self.assertIsNotNone(builder._document)
+
+    def test_save_cancel_and_refusal_clear_nothing(self):
+        alpha, _beta = _open_library()
+        saved = self._record("Mine", [alpha])
+        builder = self._make(saved, library=_open_library())
+        self._open(builder)
+        mock_fd = Mock(asksaveasfilename=Mock(return_value=""))
+        with patch.object(course_builder, "filedialog", mock_fd), \
+                patch.object(course_builder, "messagebox", Mock()):
+            builder.save_new()
+        self.assertEqual(builder._test_reporter.calls, [])
+        self.assertTrue(builder._queue_held is False)
+        # Validation refusal: an unsafe title blocks the save.
+        builder.title_var.set("Bad // Title")
+        builder._flush_title_report()
+        builder._test_reporter.calls.clear()
+        with tempfile.TemporaryDirectory() as directory:
+            self._save_new(builder, Path(directory) / "x.crs")
+        self.assertEqual(builder._test_reporter.calls, [])
+
+    def test_save_as_from_document_clears_nothing(self):
+        alpha, _beta = _open_library()
+        saved = self._record("", [alpha])
+        builder = self._make(saved, library=_open_library())
+        self._open(builder)
+        with tempfile.TemporaryDirectory() as directory:
+            self._open_course(
+                builder, self._course_file(directory))
+            builder._test_reporter.calls.clear()
+            self._save_new(builder, Path(directory) / "copy.crs")
+        self.assertEqual(builder._test_reporter.calls, [])
+
+    def test_clear_fresh_keeps_title_details_record(self):
+        alpha, _beta = _open_library()
+        details = library_course.CourseDetails(description="Hi")
+        saved = self._record("Mine", [alpha], details)
+        builder = self._make(saved, library=_open_library())
+        self._open(builder)
+        mock_mb = Mock()
+        mock_mb.askyesno.return_value = True
+        with patch.object(course_builder, "messagebox", mock_mb):
+            builder.clear_queue()
+        value = builder._test_reporter.value
+        self.assertEqual(value["title"], "Mine")
+        self.assertEqual(value["entries"], [])
+        self.assertEqual(
+            value["details"]["description"], "Hi")
+
+    def test_clear_detach_records_the_kept_title(self):
+        builder = self._make(library=_open_library())
+        self._open(builder)
+        with tempfile.TemporaryDirectory() as directory:
+            self._open_course(
+                builder, self._course_file(directory))
+            mock_mb = Mock()
+            mock_mb.askyesno.return_value = True
+            with patch.object(
+                    course_builder, "messagebox", mock_mb):
+                builder.clear_queue()
+        self.assertIsNone(builder._document)
+        value = builder._test_reporter.value
+        self.assertEqual(value["title"], "Mine")
+        self.assertEqual(value["entries"], [])
+        self._close(builder)
+        self._open(builder)
+        self.assertEqual(builder.title_var.get(), "Mine")
+
+    # --- Pending writes, close, and app exit -----------------
+
+    def test_persisted_fresh_close_and_exit_are_silent(self):
+        alpha, _beta = _open_library()
+        saved = self._record("Mine", [alpha])
+        builder = self._make(saved, library=_open_library())
+        self._open(builder)
+        mock_mb = Mock()
+        with patch.object(course_builder, "messagebox", mock_mb):
+            self.assertTrue(
+                builder.confirm_discard_for_app_exit())
+        mock_mb.askyesno.assert_not_called()
+        mock_mb = self._close(builder)
+        mock_mb.askyesno.assert_not_called()
+        self.assertEqual(builder._test_reporter.calls, [])
+
+    def _pending_record_builder(self):
+        """Held Alpha promoted by adding Beta, report failing."""
+        alpha, beta = _open_library()
+        builder = self._make(selected=[alpha],
+                             library=_open_library())
+        self._open(builder)
+        builder._test_reporter.failing = True
+        builder._test_state["selected"] = [beta]
+        builder.add_selected()
+        self.assertEqual(builder._queue_pending[0], "record")
+        return builder
+
+    def test_pending_record_close_keeps_and_reopen_restores(self):
+        builder = self._pending_record_builder()
+        reporter = builder._test_reporter
+        # Refusing to close stays in the builder.
+        mock_mb = self._close(builder, answers=False)
+        self.assertIn("could not be saved yet",
+                      mock_mb.askyesno.call_args[0][1])
+        self.assertIn("reopening restores it",
+                      mock_mb.askyesno.call_args[0][1])
+        builder.window.destroy.assert_not_called()
+        # Agreeing closes but keeps the pending write.
+        self._close(builder, answers=True)
+        self.assertIsNone(reporter.value)
+        self.assertIsNotNone(builder._queue_pending)
+        builder._test_state["selected"] = [queue_row("Gamma")]
+        self._open(builder)
+        self.assertEqual(self._titles(builder),
+                         ["Alpha", "Beta"])
+        self.assertIn("not been saved yet", self._status(builder))
+        # Once saving works, close retries and is silent.
+        reporter.failing = False
+        mock_mb = self._close(builder)
+        mock_mb.askyesno.assert_not_called()
+        self.assertEqual(reporter.paths(),
+                         ["Pack/Alpha", "Pack/Beta"])
+        self.assertIsNone(builder._queue_pending)
+
+    def test_pending_clear_close_keeps_and_reopen_stays_empty(self):
+        alpha, beta = _open_library()
+        saved = self._record("", [alpha])
+        builder = self._make(saved, library=_open_library())
+        self._open(builder)
+        builder._test_reporter.failing = True
+        mock_mb = Mock()
+        mock_mb.askyesno.return_value = True
+        with patch.object(course_builder, "messagebox", mock_mb):
+            builder.new_course()
+        self.assertEqual(builder._queue_pending, ("clear", None))
+        self.assertIn("Could not remove", self._status(builder))
+        mock_mb = self._close(builder, answers=True)
+        self.assertIn("could not be removed yet",
+                      mock_mb.askyesno.call_args[0][1])
+        self.assertIn("will not bring the consumed queue back",
+                      mock_mb.askyesno.call_args[0][1])
+        builder._test_state["selected"] = [beta]
+        self._open(builder)
+        # Only the held selection; Alpha does not resurrect.
+        self.assertEqual(self._titles(builder), ["Beta"])
+        self.assertTrue(builder._queue_held)
+
+    def test_exit_closed_window_pending_record(self):
+        builder = self._pending_record_builder()
+        self._close(builder, answers=True)
+        mock_mb = Mock()
+        mock_mb.askyesno.return_value = False
+        with patch.object(course_builder, "messagebox", mock_mb):
+            self.assertFalse(
+                builder.confirm_discard_for_app_exit())
+        self.assertIs(mock_mb.askyesno.call_args.kwargs["parent"],
+                      builder.parent)
+        self.assertIn("discards it",
+                      mock_mb.askyesno.call_args[0][1])
+        self.assertIsNotNone(builder._queue_pending)
+        mock_mb.askyesno.return_value = True
+        with patch.object(course_builder, "messagebox", mock_mb):
+            self.assertTrue(
+                builder.confirm_discard_for_app_exit())
+        self.assertIsNone(builder._queue_pending)
+        # Reopening later lands on the last persisted record.
+        builder._test_state["selected"] = []
+        self._open(builder)
+        self.assertEqual(builder.entries, [])
+
+    def test_exit_closed_window_pending_clear_discloses(self):
+        alpha, _beta = _open_library()
+        saved = self._record("", [alpha])
+        builder = self._make(saved, library=_open_library())
+        self._open(builder)
+        builder._test_reporter.failing = True
+        with tempfile.TemporaryDirectory() as directory:
+            self._open_course(
+                builder, self._course_file(directory))
+        self.assertEqual(builder._queue_pending, ("clear", None))
+        # Discard the (clean) document at close; exit then
+        # asks only the pending question, never dirty again.
+        self._close(builder, answers=True)
+        mock_mb = Mock()
+        mock_mb.askyesno.return_value = True
+        with patch.object(course_builder, "messagebox", mock_mb):
+            self.assertTrue(
+                builder.confirm_discard_for_app_exit())
+        mock_mb.askyesno.assert_called_once()
+        self.assertIn("will reappear at next open",
+                      mock_mb.askyesno.call_args[0][1])
+        self.assertIs(mock_mb.askyesno.call_args.kwargs["parent"],
+                      builder.parent)
+
+    def test_exit_both_questions_before_anything_dropped(self):
+        alpha, _beta = _open_library()
+        saved = self._record("", [alpha])
+        builder = self._make(saved, library=_open_library())
+        self._open(builder)
+        builder._test_reporter.failing = True
+        with tempfile.TemporaryDirectory() as directory:
+            self._open_course(
+                builder, self._course_file(directory))
+        builder.title_var.set("Renamed")  # dirty document
+        for answers, expected_asks in (
+                ([False], 1), ([True, False], 2)):
+            mock_mb = Mock()
+            mock_mb.askyesno.side_effect = list(answers)
+            with patch.object(
+                    course_builder, "messagebox", mock_mb):
+                self.assertFalse(
+                    builder.confirm_discard_for_app_exit())
+            self.assertEqual(mock_mb.askyesno.call_count,
+                             expected_asks)
+            self.assertEqual(builder._queue_pending,
+                             ("clear", None))
+            self.assertTrue(builder._is_dirty())
+        mock_mb = Mock()
+        mock_mb.askyesno.side_effect = [True, True]
+        with patch.object(course_builder, "messagebox", mock_mb):
+            self.assertTrue(
+                builder.confirm_discard_for_app_exit())
+        self.assertIsNone(builder._queue_pending)
+
+    def test_failed_b_undone_back_to_a_drops_pending(self):
+        alpha, beta = _open_library()
+        saved = self._record("", [alpha])
+        builder = self._make(saved, library=_open_library())
+        self._open(builder)
+        builder._test_reporter.failing = True
+        builder._test_state["selected"] = [beta]
+        builder.add_selected()
+        self.assertEqual(builder._queue_pending[0], "record")
+        calls = len(builder._test_reporter.calls)
+        builder.tree.selection.return_value = ("1",)
+        builder.remove_entries()
+        # Back to A: no write, no pending write left.
+        self.assertEqual(len(builder._test_reporter.calls), calls)
+        self.assertIsNone(builder._queue_pending)
+        mock_mb = self._close(builder)
+        mock_mb.askyesno.assert_not_called()
+        self._open(builder)
+        self.assertEqual(self._titles(builder), ["Alpha"])
+
+    def test_pending_only_queue_confirms_new_and_open(self):
+        # First write failed: title only, nothing persisted.
+        builder = self._make(library=_open_library())
+        self._open(builder)
+        builder._test_reporter.failing = True
+        builder.title_var.set("Mine")
+        builder._flush_title_report()
+        self.assertEqual(builder._queue_pending[0], "record")
+        mock_mb = Mock()
+        mock_mb.askyesno.return_value = False
+        with patch.object(course_builder, "messagebox", mock_mb):
+            builder.new_course()
+        mock_mb.askyesno.assert_called_once()
+        self.assertIn("the course title",
+                      mock_mb.askyesno.call_args[0][1])
+        with tempfile.TemporaryDirectory() as directory:
+            mock_mb = self._open_course(
+                builder, self._course_file(directory),
+                answer=False)
+        mock_mb.askyesno.assert_called_once()
+        self.assertEqual(builder.title_var.get(), "Mine")
+        self.assertEqual(builder._queue_pending[0], "record")
+
+    def test_held_promoting_failure_confirms_new(self):
+        builder = self._pending_record_builder()
+        mock_mb = Mock()
+        mock_mb.askyesno.return_value = False
+        with patch.object(course_builder, "messagebox", mock_mb):
+            builder.new_course()
+        mock_mb.askyesno.assert_called_once()
+        self.assertEqual(self._titles(builder),
+                         ["Alpha", "Beta"])
+
+    def test_supersession_both_ways_success_and_failure(self):
+        alpha, beta = _open_library()
+        saved = self._record("", [alpha])
+        # Pending clear, then a successful record report.
+        builder = self._make(saved, library=_open_library())
+        self._open(builder)
+        builder._test_reporter.failing = True
+        mock_mb = Mock()
+        mock_mb.askyesno.return_value = True
+        with patch.object(course_builder, "messagebox", mock_mb):
+            builder.new_course()
+        self.assertEqual(builder._queue_pending, ("clear", None))
+        builder._test_reporter.failing = False
+        builder._test_state["selected"] = [beta]
+        builder.add_selected()
+        self.assertIsNone(builder._queue_pending)
+        self.assertEqual(builder._test_reporter.paths(),
+                         ["Pack/Beta"])
+        # Pending clear, then a failed record report: the
+        # record is pending and authoritative on reopen.
+        builder = self._make(saved, library=_open_library())
+        self._open(builder)
+        builder._test_reporter.failing = True
+        with patch.object(course_builder, "messagebox", mock_mb):
+            builder.new_course()
+        builder._test_state["selected"] = [beta]
+        builder.add_selected()
+        self.assertEqual(builder._queue_pending[0], "record")
+        self._close(builder, answers=True)
+        builder._test_state["selected"] = []
+        self._open(builder)
+        self.assertEqual(self._titles(builder), ["Beta"])
+        # Pending record, then a successful clear.
+        builder = self._pending_record_builder()
+        builder._test_reporter.failing = False
+        with patch.object(course_builder, "messagebox", mock_mb):
+            builder.new_course()
+        self.assertIsNone(builder._queue_pending)
+        self.assertIsNone(builder._test_reporter.value)
+        # Pending record over a persisted A, then a failed
+        # clear: the clear is pending and authoritative.
+        builder = self._make(saved, library=_open_library())
+        self._open(builder)
+        builder._test_reporter.failing = True
+        builder._test_state["selected"] = [beta]
+        builder.add_selected()
+        self.assertEqual(builder._queue_pending[0], "record")
+        with patch.object(course_builder, "messagebox", mock_mb):
+            builder.new_course()
+        self.assertEqual(builder._queue_pending, ("clear", None))
+        self._close(builder, answers=True)
+        builder._test_state["selected"] = []
+        self._open(builder)
+        self.assertEqual(builder.entries, [])
+
+    def test_title_flush_on_close_and_exit(self):
+        builder = self._make(library=_open_library())
+        self._open(builder)
+        builder.title_var.set("Mine")
+        mock_mb = self._close(builder)
+        mock_mb.askyesno.assert_not_called()
+        self.assertEqual(builder._test_reporter.value["title"],
+                         "Mine")
+        builder = self._make(library=_open_library())
+        self._open(builder)
+        builder.title_var.set("Mine")
+        with patch.object(course_builder, "messagebox", Mock()):
+            self.assertTrue(
+                builder.confirm_discard_for_app_exit())
+        self.assertEqual(builder._test_reporter.value["title"],
+                         "Mine")
+
+    def test_title_over_document_reports_nothing(self):
+        builder = self._make(library=_open_library())
+        self._open(builder)
+        with tempfile.TemporaryDirectory() as directory:
+            self._open_course(
+                builder, self._course_file(directory))
+        builder._test_reporter.calls.clear()
+        builder.title_var.set("Renamed")
+        builder._flush_title_report()
+        self.assertEqual(builder._test_reporter.calls, [])
+        self.assertTrue(builder._is_dirty())
+
+    # --- Reload healing --------------------------------------
+
+    def _placeholder(self, title="Missing", difficulty="Hard",
+                     settings=None):
+        row = {**queue_row(title, difficulty),
+               "Pack": "Pack", "Course path": f"Pack/{title}",
+               "_restored_placeholder": True}
+        if settings is not None:
+            row["_entry_settings"] = settings
+        return row
+
+    def _reload(self, builder, answer):
+        mock_mb = Mock()
+        mock_mb.askyesno.return_value = answer
+        with patch.object(course_builder, "messagebox", mock_mb):
+            builder.on_library_reloaded()
+        return mock_mb
+
+    def test_reload_heals_placeholder_and_prompt_excludes_it(self):
+        alpha, _beta = _open_library()
+        missing = {"Pack": "Pack", "Title": "Missing",
+                   "Type": "dance-single", "Difficulty": "Hard",
+                   "Meter": "11", "Time": 90,
+                   "Course path": "Pack/Missing", "Chart": ""}
+        settings = library_course.EntrySettings(award=3)
+        saved = self._record("", [
+            alpha, {**missing, "_entry_settings": settings}])
+        builder = self._make(saved, library=[alpha])
+        self._open(builder)
+        self.assertTrue(
+            builder.entries[1].get("_restored_placeholder"))
+        builder.tree.selection.return_value = ("1",)
+        builder._test_state["library"] = [alpha, missing]
+        mock_mb = self._reload(builder, answer=True)
+        message = mock_mb.askyesno.call_args[0][1]
+        self.assertIn("1 queued chart(s)", message)
+        self.assertIn("Restored placeholder entries are kept.",
+                      message)
+        # Ordinary Alpha cleared; healed Missing kept in place
+        # with its settings, selection remapped to it.
+        self.assertEqual(self._titles(builder), ["Missing"])
+        self.assertFalse(
+            builder.entries[0].get("_restored_placeholder"))
+        self.assertEqual(
+            library_course.row_entry_settings(
+                builder.entries[0]).award, 3)
+        builder.tree.selection_set.assert_called_with("0")
+        self.assertEqual(builder._test_reporter.paths(),
+                         ["Pack/Missing"])
+
+    def test_reload_keep_heals_undo_snapshot(self):
+        alpha, beta = _open_library()
+        missing = {"Pack": "Pack", "Title": "Missing",
+                   "Type": "dance-single", "Difficulty": "Hard",
+                   "Meter": "11", "Time": 90,
+                   "Course path": "Pack/Missing", "Chart": ""}
+        saved = self._record("", [alpha, missing])
+        builder = self._make(saved, library=[alpha, beta])
+        self._open(builder)
+        stale_beta = {**beta, "Meter": "1", "Title": "Beta old"}
+        builder._last_removal = [(2, stale_beta)]
+        builder._test_state["library"] = [alpha, beta, missing]
+        self._reload(builder, answer=False)
+        self.assertFalse(
+            builder.entries[1].get("_restored_placeholder"))
+        healed_undo = builder._last_removal[0][1]
+        self.assertEqual(healed_undo["Title"], "Beta")
+        self.assertEqual(healed_undo["Meter"], "7")
+        builder.undo_remove()
+        self.assertEqual(self._titles(builder),
+                         ["Alpha", "Missing", "Beta"])
+
+    def test_reload_no_prompt_only_placeholders_and_specials(self):
+        missing = {"Pack": "Pack", "Title": "Missing",
+                   "Type": "dance-single", "Difficulty": "Hard",
+                   "Meter": "11", "Time": 90,
+                   "Course path": "Pack/Missing", "Chart": ""}
+        special = library_course.special_entry_row(
+            library_course.SpecialEntry("random"), "Medium")
+        saved = self._record("", [missing, special])
+        builder = self._make(saved, library=[])
+        self._open(builder)
+        builder._last_removal = [(2, queue_row("Gone"))]
+        builder._test_state["library"] = [missing]
+        mock_mb = self._reload(builder, answer=True)
+        mock_mb.askyesno.assert_not_called()
+        self.assertFalse(
+            builder.entries[0].get("_restored_placeholder"))
+        self.assertIsNotNone(builder._last_removal)
+        # The healed queue reports through the seam baseline.
+        self.assertEqual(
+            builder._test_reporter.paths()[0], "Pack/Missing")
+
+    def test_reload_answer_over_held_rows_persists(self):
+        alpha, _beta = _open_library()
+        for answer, expected in ((False, ["Pack/Alpha"]),
+                                 (True, [])):
+            with self.subTest(answer=answer):
+                builder = self._make(
+                    selected=[alpha], library=_open_library())
+                self._open(builder)
+                self._reload(builder, answer=answer)
+                self.assertFalse(builder._queue_held)
+                if expected:
+                    self.assertEqual(
+                        builder._test_reporter.paths(), expected)
+                else:
+                    # Clearing held rows writes no record.
+                    self.assertIsNone(
+                        builder._test_reporter.value)
+
+    def test_placeholder_duplicate_move_undo_settings_heal(self):
+        alpha, _beta = _open_library()
+        missing = {"Pack": "Pack", "Title": "Missing",
+                   "Type": "dance-single", "Difficulty": "Hard",
+                   "Meter": "11", "Time": 90,
+                   "Course path": "Pack/Missing", "Chart": ""}
+        saved = self._record("", [missing, alpha])
+        builder = self._make(saved, library=[alpha])
+        self._open(builder)
+        builder.tree.selection.return_value = ("0",)
+        builder.duplicate_entries()
+        self.assertEqual(self._titles(builder),
+                         ["Missing", "Missing", "Alpha"])
+        builder.tree.selection.return_value = ("0",)
+        builder.move_entry(1)
+        builder.tree.selection.return_value = ("2",)
+        builder.remove_entries()
+        builder.undo_remove()
+        self.assertEqual(len(builder.entries), 3)
+        builder._apply_entry_settings(
+            0, library_course.EntrySettings(award=5))
+        builder._test_state["library"] = [alpha, missing]
+        self._reload(builder, answer=False)
+        healed = [row for row in builder.entries
+                  if row["Title"] == "Missing"]
+        self.assertEqual(len(healed), 2)
+        self.assertFalse(any(
+            row.get("_restored_placeholder") for row in healed))
+        self.assertEqual(
+            library_course.row_entry_settings(healed[0]).award,
+            5)
+
+    # --- Document placeholders -------------------------------
+
+    def _saved_placeholder_builder(self, directory,
+                                   difficulty="Hard"):
+        missing = {"Pack": "Pack", "Title": "Missing",
+                   "Type": "dance-single",
+                   "Difficulty": difficulty,
+                   "Meter": "11", "Time": 90,
+                   "Course path": "Pack/Missing", "Chart": ""}
+        saved = self._record("Mine", [missing])
+        builder = self._make(saved, library=[])
+        self._open(builder)
+        self.assertTrue(
+            builder.entries[0].get("_restored_placeholder"))
+        path = Path(directory) / "new.crs"
+        self._save_new(builder, path)
+        self.assertIsNotNone(builder._document)
+        self.assertTrue(
+            builder.entries[0].get("_restored_placeholder"))
+        return builder, path
+
+    def test_document_placeholder_heal_spelling_marks_dirty(self):
+        cases = [
+            # (stored difficulty, library row, dirty, saved)
+            ("Hard",
+             {"Pack": "Pack", "Title": "Missing",
+              "Type": "dance-single", "Difficulty": "Hard",
+              "Meter": "11", "Time": 90,
+              "Course path": "Pack/MISSING", "Chart": ""},
+             True, b"#SONG:Pack/MISSING:Hard:;"),
+            ("hard",
+             {"Pack": "Pack", "Title": "Missing",
+              "Type": "dance-single", "Difficulty": "Hard",
+              "Meter": "11", "Time": 90,
+              "Course path": "Pack/Missing", "Chart": ""},
+             True, b"#SONG:Pack/Missing:Hard:;"),
+            ("Hard",
+             {"Pack": "Pack", "Title": "Missing",
+              "Type": "dance-single", "Difficulty": "Hard",
+              "Meter": "11", "Time": 90,
+              "Course path": "Pack/Missing", "Chart": ""},
+             False, b"#SONG:Pack/Missing:Hard:;"),
+        ]
+        for difficulty, library_row, dirty, line in cases:
+            with self.subTest(difficulty=difficulty,
+                              path=library_row["Course path"]), \
+                    tempfile.TemporaryDirectory() as directory:
+                builder, path = self._saved_placeholder_builder(
+                    directory, difficulty)
+                builder._test_state["library"] = [library_row]
+                mock_mb = self._reload(builder, answer=True)
+                # Excluded from the node-less prompt.
+                mock_mb.askyesno.assert_not_called()
+                self.assertFalse(builder.entries[0].get(
+                    "_restored_placeholder"))
+                self.assertEqual(builder._is_dirty(), dirty)
+                # No effect warning from the heal alone.
+                self.assertIsNone(library_course.effect_warning(
+                    builder._document, builder.entries,
+                    builder._effect_baseline, builder._details))
+                if dirty:
+                    mock_mb = Mock()
+                    mock_mb.askyesno.return_value = True
+                    with patch.object(
+                            course_builder, "messagebox",
+                            mock_mb):
+                        builder.save_course()
+                    self.assertIn(line, path.read_bytes())
+                    self.assertFalse(builder._is_dirty())
+
+    def test_document_reload_prompt_names_placeholders(self):
+        _alpha, beta = _open_library()
+        with tempfile.TemporaryDirectory() as directory:
+            builder, _path = self._saved_placeholder_builder(
+                directory)
+            builder.entries.extend(
+                builder._prepare_added_rows([dict(beta)]))
+            missing = {"Pack": "Pack", "Title": "Missing",
+                       "Type": "dance-single",
+                       "Difficulty": "Hard", "Meter": "11",
+                       "Time": 90,
+                       "Course path": "Pack/Missing",
+                       "Chart": ""}
+            builder._test_state["library"] = [missing, beta]
+            mock_mb = self._reload(builder, answer=True)
+            message = mock_mb.askyesno.call_args[0][1]
+            self.assertIn("1 queued chart(s)", message)
+            self.assertIn("the restored placeholder entries",
+                          message)
+            self.assertEqual(self._titles(builder), ["Missing"])
+
+    # --- Stale note, malformed, future -----------------------
+
+    def test_stale_note_quiet_until_loaded(self):
+        alpha, _beta = _open_library()
+        saved = self._record("", [alpha])
+        builder = self._make(saved, library=[], loaded=False)
+        self._open(builder)
+        builder._preview_labels = [Mock(), Mock(), Mock()]
+        builder._refresh_preview()
+        lines = [label.configure.call_args.kwargs["text"]
+                 for label in builder._preview_labels]
+        self.assertFalse(any("no longer" in line
+                             for line in lines), lines)
+        builder._test_state["loaded"] = True
+        builder._refresh_preview()
+        lines = [label.configure.call_args.kwargs["text"]
+                 for label in builder._preview_labels]
+        self.assertTrue(any("no longer" in line
+                            for line in lines), lines)
+
+    def test_stale_note_without_loaded_callable(self):
+        alpha, _beta = _open_library()
+        saved = self._record("", [alpha])
+        builder = self._make(saved, library=[], loaded=None)
+        self._open(builder)
+        builder._preview_labels = [Mock(), Mock(), Mock()]
+        builder._refresh_preview()
+        lines = [label.configure.call_args.kwargs["text"]
+                 for label in builder._preview_labels]
+        self.assertFalse(any("no longer" in line
+                             for line in lines), lines)
+
+    def test_malformed_record_discarded_and_cleared(self):
+        alpha, _beta = _open_library()
+        saved = {"version": 1, "kind": "fresh",
+                 "entries": "not a list"}
+        builder = self._make(saved, selected=[alpha],
+                             library=_open_library())
+        self._open(builder)
+        self.assertEqual(self._titles(builder), ["Alpha"])
+        self.assertTrue(builder._queue_held)
+        status = self._status(builder)
+        self.assertIn("could not be read and was discarded",
+                      status)
+        self.assertIn("saved when the queue is first changed",
+                      status)
+        self.assertEqual(builder._test_reporter.calls, [None])
+        self.assertIsNone(builder._test_reporter.value)
+        # Persists normally from there.
+        builder._apply_details(
+            library_course.CourseDetails(description="Hi"))
+        self.assertEqual(builder._test_reporter.paths(),
+                         ["Pack/Alpha"])
+
+    def test_failed_malformed_clear_does_not_resurrect(self):
+        alpha, _beta = _open_library()
+        saved = {"version": 1, "kind": "fresh", "title": 7}
+        reporter = _QueueReporter(saved)
+        reporter.failing = True
+        builder = self._make(saved, selected=[alpha],
+                             library=_open_library(),
+                             reporter=reporter)
+        self._open(builder)
+        self.assertEqual(builder._queue_pending, ("clear", None))
+        self.assertIn("could not be read", self._status(builder))
+        self._close(builder, answers=True)
+        builder._test_state["selected"] = []
+        self._open(builder)
+        self.assertEqual(builder.entries, [])
+        self.assertNotIn("could not be read",
+                         self._status(builder))
+
+    def test_future_record_preserved_and_prompts(self):
+        alpha, beta = _open_library()
+        saved = {"version": 2, "kind": "fresh",
+                 "title": "Newer", "entries": []}
+        for action in ("new", "open"):
+            with self.subTest(action=action), \
+                    tempfile.TemporaryDirectory() as directory:
+                reporter = _QueueReporter(saved)
+                builder = self._make(
+                    saved, selected=[alpha],
+                    library=_open_library(), reporter=reporter)
+                self._open(builder)
+                self.assertIn("newer version",
+                              self._status(builder))
+                self.assertEqual(self._titles(builder), ["Alpha"])
+                self.assertFalse(builder._queue_held)
+                self.assertEqual(reporter.calls, [])
+                # Adding a chart reports nothing either.
+                builder._test_state["selected"] = [beta]
+                builder.add_selected()
+                self.assertEqual(reporter.calls, [])
+                if action == "new":
+                    mock_mb = Mock()
+                    mock_mb.askyesno.return_value = False
+                    with patch.object(
+                            course_builder, "messagebox",
+                            mock_mb):
+                        builder.new_course()
+                else:
+                    mock_mb = self._open_course(
+                        builder, self._course_file(directory),
+                        answer=False)
+                mock_mb.askyesno.assert_called_once()
+                self.assertEqual(reporter.calls, [])
+                self.assertEqual(reporter.value, saved)
+
+    def test_future_record_survives_save_and_clear(self):
+        alpha, _beta = _open_library()
+        saved = {"version": 1, "kind": "document",
+                 "title": "Newer"}
+        reporter = _QueueReporter(saved)
+        builder = self._make(saved, selected=[alpha],
+                             library=_open_library(),
+                             reporter=reporter)
+        self._open(builder)
+        builder.title_var.set("Mine")
+        builder._flush_title_report()
+        with tempfile.TemporaryDirectory() as directory:
+            self._save_new(builder, Path(directory) / "n.crs")
+        self.assertEqual(reporter.calls, [])
+        self.assertEqual(reporter.value, saved)
+        mock_mb = Mock()
+        mock_mb.askyesno.return_value = True
+        with patch.object(course_builder, "messagebox", mock_mb):
+            builder.clear_queue()
+        self.assertEqual(reporter.calls, [])
+        self.assertEqual(reporter.value, saved)
+        # The kept title is unsaved fresh content now.
+        self.assertTrue(builder._is_dirty())
+
+    def test_constructor_queue_inputs_are_keyword_only(self):
+        import inspect
+        parameters = inspect.signature(
+            CourseBuilder.__init__).parameters
+        for name in ("saved_queue", "report_queue",
+                     "library_loaded"):
+            self.assertEqual(
+                parameters[name].kind,
+                inspect.Parameter.KEYWORD_ONLY)
+
+    # --- Edge cases from the audit ---------------------------
+
+    def test_unknown_keys_survive_until_next_mutation(self):
+        alpha, beta = _open_library()
+        saved = self._record("", [alpha])
+        saved["future_extra"] = {"x": 1}
+        builder = self._make(saved, library=_open_library())
+        self._open(builder)
+        builder.refresh_queue()
+        self.assertEqual(builder._test_reporter.calls, [])
+        builder._test_state["selected"] = [beta]
+        builder.add_selected()
+        self.assertNotIn("future_extra",
+                         builder._test_reporter.value)
+
+    def test_pending_title_only_with_held_rows_close(self):
+        alpha, _beta = _open_library()
+        builder = self._make(library=_open_library())
+        self._open(builder)
+        builder._test_reporter.failing = True
+        builder.title_var.set("Mine")
+        builder._flush_title_report()
+        self._close(builder, answers=True)
+        builder._test_state["selected"] = [alpha]
+        self._open(builder)
+        self.assertEqual(builder.title_var.get(), "Mine")
+        self.assertEqual(self._titles(builder), ["Alpha"])
+        self.assertTrue(builder._queue_held)
+        self.assertIn("not been saved yet", self._status(builder))
+        # Closing untouched retries the title record only;
+        # the held row is not persisted by the retry.
+        builder._test_reporter.failing = False
+        mock_mb = self._close(builder)
+        mock_mb.askyesno.assert_not_called()
+        value = builder._test_reporter.value
+        self.assertEqual(value["title"], "Mine")
+        self.assertEqual(value["entries"], [])
+
+    def test_append_leaves_a_pending_write_pending(self):
+        alpha, beta = _open_library()
+        saved = self._record("", [alpha])
+        builder = self._make(saved, library=_open_library())
+        self._open(builder)
+        builder._test_reporter.failing = True
+        builder._test_state["selected"] = [beta]
+        builder.add_selected()
+        self.assertEqual(builder._queue_pending[0], "record")
+        calls = len(builder._test_reporter.calls)
+        with tempfile.TemporaryDirectory() as directory:
+            self._append(builder, directory)
+        self.assertEqual(len(builder._test_reporter.calls), calls)
+        self.assertEqual(builder._queue_pending[0], "record")
+
+    def test_append_held_failure_stays_pending_and_confirms(self):
+        alpha, _beta = _open_library()
+        builder = self._make(selected=[alpha],
+                             library=_open_library())
+        self._open(builder)
+        builder._test_reporter.failing = True
+        with tempfile.TemporaryDirectory() as directory:
+            self._append(builder, directory)
+        self.assertFalse(builder._queue_held)
+        self.assertEqual(builder._queue_pending[0], "record")
+        self.assertIn("Could not save", self._status(builder))
+        mock_mb = Mock()
+        mock_mb.askyesno.return_value = False
+        with patch.object(course_builder, "messagebox", mock_mb):
+            builder.new_course()
+        mock_mb.askyesno.assert_called_once()
+
+    def test_failed_save_clear_reopen_does_not_resurrect(self):
+        alpha, _beta = _open_library()
+        saved = self._record("Mine", [alpha])
+        builder = self._make(saved, library=_open_library())
+        self._open(builder)
+        builder._test_reporter.failing = True
+        with tempfile.TemporaryDirectory() as directory:
+            self._save_new(builder, Path(directory) / "n.crs")
+        self.assertEqual(builder._queue_pending, ("clear", None))
+        self.assertIn("Could not remove", self._status(builder))
+        self._close(builder, answers=True)
+        builder._test_state["selected"] = []
+        self._open(builder)
+        self.assertEqual(builder.entries, [])
+        self.assertEqual(builder.title_var.get(), "")
+
+    def test_new_from_clean_document_retries_pending_clear(self):
+        alpha, _beta = _open_library()
+        saved = self._record("", [alpha])
+        builder = self._make(saved, library=_open_library())
+        self._open(builder)
+        builder._test_reporter.failing = True
+        with tempfile.TemporaryDirectory() as directory:
+            self._open_course(
+                builder, self._course_file(directory))
+        self.assertEqual(builder._queue_pending, ("clear", None))
+        builder._test_reporter.failing = False
+        mock_mb = Mock()
+        with patch.object(course_builder, "messagebox", mock_mb):
+            builder.new_course()
+        mock_mb.askyesno.assert_not_called()
+        self.assertIsNone(builder._queue_pending)
+        self.assertIsNone(builder._test_reporter.value)
+
+    def test_close_dirty_document_and_pending_asks_both(self):
+        alpha, _beta = _open_library()
+        saved = self._record("", [alpha])
+        builder = self._make(saved, library=_open_library())
+        self._open(builder)
+        builder._test_reporter.failing = True
+        with tempfile.TemporaryDirectory() as directory:
+            self._open_course(
+                builder, self._course_file(directory))
+        builder.title_var.set("Renamed")
+        mock_mb = self._close(builder, answers=[True, False])
+        self.assertEqual(mock_mb.askyesno.call_count, 2)
+        builder.window.destroy.assert_not_called()
+        self.assertEqual(builder._queue_pending, ("clear", None))
+        mock_mb = self._close(builder, answers=[True, True])
+        self.assertEqual(mock_mb.askyesno.call_count, 2)
+        builder.window.destroy.assert_called()
+
+    def test_reload_keep_retries_a_pending_write(self):
+        alpha, beta = _open_library()
+        saved = self._record("", [alpha])
+        builder = self._make(saved, library=_open_library())
+        self._open(builder)
+        builder._test_reporter.failing = True
+        builder._test_state["selected"] = [beta]
+        builder.add_selected()
+        self.assertEqual(builder._queue_pending[0], "record")
+        builder._test_reporter.failing = False
+        self._reload(builder, answer=False)
+        self.assertIsNone(builder._queue_pending)
+        self.assertEqual(builder._test_reporter.paths(),
+                         ["Pack/Alpha", "Pack/Beta"])
+
+    def test_document_apply_queue_placeholder_heals(self):
+        with tempfile.TemporaryDirectory() as directory:
+            builder, _path = self._saved_placeholder_builder(
+                directory, difficulty="hard")
+            builder._apply_entry_settings(
+                0, library_course.EntrySettings(award=4))
+            missing = {"Pack": "Pack", "Title": "Missing",
+                       "Type": "dance-single",
+                       "Difficulty": "Hard", "Meter": "11",
+                       "Time": 90,
+                       "Course path": "Pack/Missing",
+                       "Chart": ""}
+            builder._test_state["library"] = [missing]
+            self._reload(builder, answer=True)
+            self.assertFalse(builder.entries[0].get(
+                "_restored_placeholder"))
+            self.assertEqual(
+                library_course.row_entry_settings(
+                    builder.entries[0]).award, 4)
+            self.assertIsNone(library_course.effect_warning(
+                builder._document, builder.entries,
+                builder._effect_baseline, builder._details))
+            # The Difficulty respelling alone marks it dirty.
+            self.assertTrue(builder._is_dirty())
+
+    def test_save_held_queue_consumes_the_title_record(self):
+        alpha, _beta = _open_library()
+        saved = self._record("Mine")
+        builder = self._make(saved, selected=[alpha],
+                             library=_open_library())
+        self._open(builder)
+        self.assertTrue(builder._queue_held)
+        with tempfile.TemporaryDirectory() as directory:
+            self._save_new(builder, Path(directory) / "n.crs")
+        self.assertFalse(builder._queue_held)
+        self.assertIsNone(builder._test_reporter.value)

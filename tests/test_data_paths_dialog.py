@@ -617,6 +617,28 @@ class DataPathsCloseTests(unittest.TestCase):
         self.assertEqual(dialog.stats_var.get(), "")
         dialog.save_settings.assert_not_called()
 
+    def test_settings_saved_note_makes_first_run_cancel_save(self):
+        # Proposal 0042: a course queue report saving while the
+        # dialog is open captures the typed Stats path; the
+        # note marks it saved-while-open, so Cancel saves once
+        # after restoring even though Stats opened empty (the
+        # first-run case the restored-row rule does not cover).
+        dialog = self.make(("detected-cache", "", "", ""))
+        dialog.stats_var.set("typed")
+        dialog.note_settings_saved()
+        dialog.close()
+        self.assertEqual(dialog.cache_var.get(), "detected-cache")
+        self.assertEqual(dialog.stats_var.get(), "")
+        dialog.save_settings.assert_called_once()
+
+    def test_settings_saved_note_while_closed_is_a_no_op(self):
+        dialog = self.make(("good-cache", "good-stats", "", ""))
+        dialog._opened_paths = None
+        dialog.note_settings_saved()
+        dialog.close()
+        self.assertEqual(dialog.stats_var.get(), "good-stats")
+        dialog.save_settings.assert_not_called()
+
     def test_load_close_after_switch_delivery_keeps_required(self):
         dialog = self.make(("good-cache", "old-stats", "", ""))
         dialog.cache_var.set("typed-cache")

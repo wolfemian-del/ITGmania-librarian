@@ -487,6 +487,12 @@ class LibraryApp:
         self.course_geometry = None
         self.advanced_search_geometry = None
         self.song_page_geometry = None
+        # The saved fresh course queue record (Proposal 0042), seeded
+        # from settings in _build before the builder is constructed;
+        # None when settings hold no record. The raw value is carried
+        # as-is, future and malformed records included: the builder
+        # decides what it means when it opens.
+        self.course_queue = None
         # Dialogs: a window attribute is None while that dialog is closed. The course builder is a
         # separate component (course_builder.py) that owns its window and queue; it is created in
         # _build, once the status variable exists. The Advanced Search component
@@ -648,12 +654,21 @@ class LibraryApp:
         self.status = tk.StringVar(value="No saved library yet. Choose File → Data paths…, then Load / refresh.")
         tk.Label(top, textvariable=self.status, fg=theme.TEXT_MUTED, bg=theme.BG_WINDOW,
                  font=theme.FONT_BODY).pack(side="right", padx=scale_pixels(8, self._dpi_scale))
-        # The course builder component (course_builder.py): created here because it needs the
-        # status variable above; the Build course button below calls its open_dialog directly.
-        # The geometry it opens with comes from settings (issue #25); it is initialized here,
-        # before any save can run, so a session that never opens the dialog carries the stored
-        # value through unchanged.
-        self.course_geometry = self._valid_course_geometry(self.saved_settings.get("course_geometry"))
+        # The course builder component (course_builder.py):
+        # created here because it needs the status variable
+        # above; the Build course button below calls its
+        # open_dialog directly. The geometry it opens with
+        # comes from settings (issue #25); it is initialized
+        # here, before any save can run, so a session that
+        # never opens the dialog carries the stored value
+        # through unchanged. The saved fresh queue record
+        # (Proposal 0042) is seeded the same way, raw: a future
+        # or malformed value is carried through every save
+        # until the builder opens and decides what it means, so
+        # seeding must not validate it away.
+        self.course_geometry = self._valid_course_geometry(
+            self.saved_settings.get("course_geometry"))
+        self.course_queue = self.saved_settings.get("course_queue")
         # The Proposal 0035 inputs are lambdas evaluated at click
         # time: the builder is built here, before the filter and
         # table exist, so bound methods captured now would read
@@ -675,7 +690,10 @@ class LibraryApp:
             display_order_rows=lambda: self._table.sorted_rows(
                 self._library_rows_for_course()),
             courses_dir_provider=self._courses_dir_provider,
-            open_data_paths=self.open_data_paths_dialog)
+            open_data_paths=self.open_data_paths_dialog,
+            saved_queue=self.course_queue,
+            report_queue=self._report_course_queue,
+            library_loaded=self._library_loaded)
         # The Advanced Search component (advanced_search.py): it edits the search variable's
         # text through its field form; the Advanced… button below calls its open_dialog directly.
         self.advanced_search_geometry = self._valid_advanced_search_geometry(
@@ -1270,6 +1288,17 @@ class LibraryApp:
         # once resized, a position alone once only moved.
         if self.song_page_geometry is not None:
             settings["song_page_geometry"] = self.song_page_geometry
+        # The saved fresh course queue (Proposal 0042): emitted
+        # whenever one is held, so an unrelated save — a filter
+        # pick, a profile switch delivery, a geometry — carries it
+        # through untouched, future and malformed records included,
+        # even before the builder first opens. A bare instance in
+        # tests may not have the attribute yet; that reads as no
+        # record. Clearing the queue sets it to None, and the key
+        # leaves the file.
+        course_queue = getattr(self, "course_queue", None)
+        if course_queue is not None:
+            settings["course_queue"] = course_queue
         # The main window's place (Proposal 0023): the full geometry once
         # the owner has placed the window, and the maximized flag once
         # the window has been placed in any way — moved, resized, or
@@ -1291,6 +1320,54 @@ class LibraryApp:
         except OSError as exc:
             self.status.set(f"Could not save settings: {exc}")
             return str(exc)
+        return ""
+
+    def _library_loaded(self):
+        """Whether a library load has completed (Proposal 0042).
+
+        The builder's stale note stays quiet until one has: before
+        that, a restored chart's absence cannot be told from
+        not-yet-loaded. The loader is built after the builder, so
+        this reads it when called; no loader yet, or a loader with
+        no loaded source paths, is not loaded. A completed load
+        that found zero charts still counts — its source paths
+        are set.
+        """
+        loader = getattr(self, "_loader", None)
+        if loader is None:
+            return False
+        return getattr(loader, "loaded_source_paths", None) is not None
+
+    def _report_course_queue(self, record):
+        """Persist the builder's fresh queue record, or clear it.
+
+        The Proposal 0042 report seam: record is the new record
+        dict, or None to clear. Returns "" on success or the save
+        error text. Transactional: the shell value is set, the
+        settings saved, and on failure the previous value is
+        restored, so a later unrelated save can never write a
+        queue the builder was told did not save (and the store's
+        stale baseline retries the real record on the next
+        report). The missing-table no-op in _save_settings must
+        not read as success here — nothing would have been
+        written — so it returns an error instead. A successful
+        report is a settings save, so if it lands while the Data
+        paths dialog is open it captures that dialog's live path
+        variables; the dialog is marked saved-while-open, only
+        after the save succeeds, so its Cancel saves once after
+        restoring and the box and the file agree.
+        """
+        previous = getattr(self, "course_queue", None)
+        if getattr(self, "_table", None) is None:
+            return "settings cannot be saved yet"
+        self.course_queue = record
+        error = self._save_settings()
+        if error:
+            self.course_queue = previous
+            return error
+        dialog = getattr(self, "_data_paths_dialog", None)
+        if dialog is not None:
+            dialog.note_settings_saved()
         return ""
 
     def _selected_rows_for_course(self):

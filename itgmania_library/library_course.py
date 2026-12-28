@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import math
 import os
 import re
 import stat
@@ -1227,7 +1228,9 @@ def _row_node(row: dict):
 
 
 def validate_queue(entries: list[dict],
-                   library_rows: list[dict]) -> tuple[QueueIssue, ...]:
+                   library_rows: list[dict],
+                   library_loaded: bool = True
+                   ) -> tuple[QueueIssue, ...]:
     """Validate a course queue against the library (Proposal 0035).
 
     The shared entry-validation seam: the builder's live preview
@@ -1248,6 +1251,9 @@ def validate_queue(entries: list[dict],
     A created special entry is exempt from ambiguous and stale
     but stays inside the unsafe-fields backstop, and a created
     pack random whose pack left the library gets its own note.
+    ``library_loaded=False`` silences only the stale note, for
+    a queue restored before the first load completes
+    (Proposal 0042 section 4.2).
     """
     issues = []
     concrete = [row for row in entries if _row_node(row) is None]
@@ -1306,8 +1312,13 @@ def validate_queue(entries: list[dict],
             "duplicates", "note",
             f"{duplicates} duplicate chart(s) in the queue."))
     library_identities = {_chart_identity(row) for row in library_rows}
+    # Before any load completes, absence cannot be told from
+    # not-yet-loaded, so the stale note stays quiet (Proposal
+    # 0042 section 4.2); a completed load that found zero
+    # charts still counts every unmatched row stale.
     stale = sum(1 for row in ordinary
-                if _chart_identity(row) not in library_identities)
+                if _chart_identity(row) not in library_identities) \
+        if library_loaded else 0
     if stale:
         issues.append(QueueIssue(
             "stale", "note",
@@ -1367,6 +1378,490 @@ def validate_queue(entries: list[dict],
         severity_order[issue.severity],
         note_order.get(issue.kind, 2)))
     return tuple(issues)
+
+
+# --- Queue persistence record (Proposal 0042) ---------------------
+# The fresh queue's settings record: course_queue_record encodes
+# it, decode_course_queue restores it against the library, and
+# heal_queue_placeholders re-resolves placeholder rows whenever
+# a library (re)load gives them another chance to match. The
+# encoder never writes a record the decoder would reject: text
+# fields are stringified, a display Meter/Time that is not a
+# finite non-bool number is written as "", and a node-carrying
+# or invalid special row is refused outright. Details and entry
+# settings arrive only from their dialogs or this decoder, both
+# of which validate them, so they need no normalization here.
+
+_QUEUE_RECORD_VERSION = 1
+_QUEUE_INT_MAX = 2147483647
+_QUEUE_FLOAT32_MAX = 3.4028235e38
+_MISSING = object()
+
+
+class _QueueRecordMalformed(Exception):
+    """Internal: the stored queue record cannot be read."""
+
+
+def _queue_text(value) -> str:
+    """An identity/display field as stored text (Proposal 0042)."""
+    return "" if value is None else str(value)
+
+
+def _display_number(value):
+    """A display Meter/Time as stored, or "" when not storable.
+
+    The one acceptance rule encoder and decoder share verbatim
+    (Proposal 0042 section 4.1): a non-bool number whose
+    float() conversion succeeds and is finite is kept as
+    itself — 1e300 included — while NaN, infinity, a bool, a
+    non-number, and an integer too large to convert all read
+    as "" here; the decoder treats that "" result for a
+    non-empty stored value as malformed.
+    """
+    if isinstance(value, bool) \
+            or not isinstance(value, (int, float)):
+        return ""
+    try:
+        number = float(value)
+    except OverflowError:
+        return ""
+    return value if math.isfinite(number) else ""
+
+
+def _settings_record(settings: EntrySettings):
+    """Entry settings as a record dict, or None when all-default.
+
+    Written whole otherwise, so an explicit award 0 and gain
+    0.0 survive the round trip (Proposal 0042 section 4.1).
+    """
+    if settings == _DEFAULT_SETTINGS:
+        return None
+    return {
+        "secret": settings.secret,
+        "no_difficult": settings.no_difficult,
+        "award": settings.award,
+        "mods": settings.mods,
+        "gain": settings.gain,
+        "attacks": [
+            {"start": attack.start, "length": attack.length,
+             "mods": attack.mods}
+            for attack in settings.attacks],
+    }
+
+
+def _details_record(details: CourseDetails) -> dict:
+    """Course details as a record dict, written whole always,
+    so an explicit meter 0 survives (Proposal 0042 section 4.1)."""
+    return {
+        "translit": details.translit,
+        "scripter": details.scripter,
+        "description": details.description,
+        "banner": details.banner,
+        "background": details.background,
+        "lives": details.lives,
+        "repeat": details.repeat,
+        "meter": details.meter,
+        "gain": details.gain,
+    }
+
+
+def _encode_queue_entry(row: dict) -> dict:
+    """One fresh queue row as a record entry (Proposal 0042).
+
+    A node-carrying row is refused rather than encoded without
+    its node, and so is a marked special row the validation
+    backstop would refuse: either record would restore as
+    something other than the row on screen.
+    """
+    if row.get("_course_entry") is not None:
+        raise ValueError(
+            "An opened course entry cannot be stored in the "
+            "saved queue record.")
+    settings = _settings_record(row_entry_settings(row))
+    if "_special_entry" in row:
+        error = _special_row_error(row)
+        if error:
+            raise ValueError(error)
+        special = row_special_entry(row)
+        marker = {"kind": special.kind}
+        if special.kind == "pack-random":
+            marker["pack"] = special.pack
+        elif special.kind in _RANKED_SPECIAL_KINDS:
+            marker["rank"] = special.rank
+        entry = {
+            "kind": "special",
+            "special": marker,
+            "difficulty": _queue_text(row.get("Difficulty")),
+        }
+    else:
+        entry = {
+            "kind": "chart",
+            "course_path": _queue_text(row.get("Course path")),
+            "type": _queue_text(row.get("Type")),
+            "difficulty": _queue_text(row.get("Difficulty")),
+            "chart": _queue_text(row.get("Chart")),
+            "pack": _queue_text(row.get("Pack")),
+            "title": _queue_text(row.get("Title")),
+            "meter": _display_number(row.get("Meter")),
+            "time": _display_number(row.get("Time")),
+        }
+    if settings is not None:
+        entry["settings"] = settings
+    return entry
+
+
+def course_queue_record(title, details, entries):
+    """The settings record mirroring a fresh queue, or None.
+
+    None means wholly empty — no entries, an empty title, and
+    default details — so the settings key is absent rather
+    than holding an empty record (Proposal 0042 section 3).
+    The title is stored exactly as typed. Duplicate entries,
+    order, and count are preserved; there is no entry cap.
+    Raises ValueError for a node-carrying or invalid special
+    row, which a fresh queue must never hold.
+    """
+    title_text = "" if title is None else str(title)
+    if details is None:
+        details = _DETAILS_DEFAULTS
+    entries = list(entries or [])
+    if not entries and not title_text \
+            and details == _DETAILS_DEFAULTS:
+        return None
+    return {
+        "version": _QUEUE_RECORD_VERSION,
+        "kind": "fresh",
+        "title": title_text,
+        "details": _details_record(details),
+        "entries": [_encode_queue_entry(row) for row in entries],
+    }
+
+
+def _required_string(record: dict, field: str) -> str:
+    value = record.get(field, _MISSING)
+    if not isinstance(value, str):
+        raise _QueueRecordMalformed(field)
+    return value
+
+
+def _optional_string(record: dict, field: str) -> str:
+    value = record.get(field, _MISSING)
+    if value is _MISSING:
+        return ""
+    if not isinstance(value, str):
+        raise _QueueRecordMalformed(field)
+    return value
+
+
+def _decode_bounded_int(value, nullable: bool):
+    """An award/lives/meter value: a non-bool int in the range
+    the dialogs enforce, or null where the type allows."""
+    if value is None and nullable:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) \
+            or not 0 <= value <= _QUEUE_INT_MAX:
+        raise _QueueRecordMalformed("bounded int")
+    return value
+
+
+def _decode_bounded_gain(value, nullable: bool):
+    """A gain/attack-time value: finite, non-negative, no
+    larger than the float32 maximum the dialogs enforce, and
+    float32-normalized as they normalize it. The conversion
+    is guarded before any comparison, so a hand-edited
+    integer with hundreds of digits is malformed, never an
+    exception (Proposal 0042 section 4.1)."""
+    if value is None and nullable:
+        return None
+    if isinstance(value, bool) \
+            or not isinstance(value, (int, float)):
+        raise _QueueRecordMalformed("bounded gain")
+    try:
+        number = float(value)
+    except OverflowError:
+        raise _QueueRecordMalformed("bounded gain") from None
+    if not math.isfinite(number) or number < 0 \
+            or number > _QUEUE_FLOAT32_MAX:
+        raise _QueueRecordMalformed("bounded gain")
+    return 0.0 if number == 0 else _float32(number)
+
+
+def _decode_display_number(value):
+    """A stored display Meter/Time: "" or the shared
+    acceptance rule's number, else malformed."""
+    if value == "":
+        return ""
+    number = _display_number(value)
+    if number == "":
+        raise _QueueRecordMalformed("display number")
+    return number
+
+
+def _decode_entry_settings(value) -> EntrySettings:
+    """Stored entry settings, defaults for missing fields.
+
+    Mods are validated and stored canonical, as the dialog
+    stores them; an attack's start/length/mods are required,
+    its length positive, its mods non-empty — the timed
+    attack dialog's rules (Proposal 0042 section 4.1).
+    """
+    if value is _MISSING:
+        return _DEFAULT_SETTINGS
+    if not isinstance(value, dict):
+        raise _QueueRecordMalformed("settings")
+    secret = value.get("secret")
+    if secret is not None and secret not in ("show", "hide"):
+        raise _QueueRecordMalformed("secret")
+    no_difficult = value.get("no_difficult", False)
+    if not isinstance(no_difficult, bool):
+        raise _QueueRecordMalformed("no_difficult")
+    mods, error = normalize_entry_mods(
+        _optional_string(value, "mods"))
+    if error:
+        raise _QueueRecordMalformed("mods")
+    attacks_value = value.get("attacks", [])
+    if not isinstance(attacks_value, list):
+        raise _QueueRecordMalformed("attacks")
+    attacks = []
+    for item in attacks_value:
+        if not isinstance(item, dict) or any(
+                field not in item
+                for field in ("start", "length", "mods")):
+            raise _QueueRecordMalformed("attack")
+        start = _decode_bounded_gain(item["start"], False)
+        length = _decode_bounded_gain(item["length"], False)
+        if length <= 0 or not isinstance(item["mods"], str):
+            raise _QueueRecordMalformed("attack")
+        attack_mods, error = normalize_entry_mods(
+            item["mods"], timed=True)
+        if error or not attack_mods:
+            raise _QueueRecordMalformed("attack mods")
+        attacks.append(TimedAttack(start, length, attack_mods))
+    return EntrySettings(
+        secret=secret,
+        no_difficult=no_difficult,
+        award=_decode_bounded_int(value.get("award"), True),
+        mods=mods,
+        gain=_decode_bounded_gain(value.get("gain"), True),
+        attacks=tuple(attacks),
+    )
+
+
+def _decode_course_details(value) -> CourseDetails:
+    """Stored course details, defaults for missing fields.
+
+    Text is kept exactly as stored unless it carries an
+    unsafe shape the details dialog refuses; lives is a
+    plain int (null is malformed), meter nullable, gain a
+    plain bounded number (Proposal 0042 section 4.1).
+    """
+    if value is _MISSING:
+        return _DETAILS_DEFAULTS
+    if not isinstance(value, dict):
+        raise _QueueRecordMalformed("details")
+    values = {}
+    for field in ("translit", "scripter", "description",
+                  "banner", "background"):
+        text = _optional_string(value, field)
+        if _contains_unsafe_course_text(text):
+            raise _QueueRecordMalformed(field)
+        values[field] = text
+    repeat = value.get("repeat", False)
+    if not isinstance(repeat, bool):
+        raise _QueueRecordMalformed("repeat")
+    values["lives"] = _decode_bounded_int(
+        value.get("lives", 0), False)
+    values["repeat"] = repeat
+    values["meter"] = _decode_bounded_int(
+        value.get("meter"), True)
+    values["gain"] = _decode_bounded_gain(
+        value.get("gain", 0.0), False)
+    return CourseDetails(**values)
+
+
+def _decode_queue_entry(value) -> dict:
+    """One stored entry as a queue row (Proposal 0042).
+
+    A chart entry becomes a placeholder row, which
+    heal_queue_placeholders then resolves against the
+    library; a special entry restores through
+    special_entry_row, so the validation backstop's rules
+    are the restore rules. Identity fields and the special
+    marker/difficulty are required; display fields and
+    settings take defaults when missing. Unknown extra keys
+    are ignored at every level.
+    """
+    if not isinstance(value, dict):
+        raise _QueueRecordMalformed("entry")
+    settings = _decode_entry_settings(
+        value.get("settings", _MISSING))
+    kind = value.get("kind", _MISSING)
+    if kind == "chart":
+        row = {
+            "Pack": _optional_string(value, "pack"),
+            "Title": _optional_string(value, "title"),
+            "Type": _required_string(value, "type"),
+            "Difficulty": _required_string(value, "difficulty"),
+            "Meter": _decode_display_number(
+                value.get("meter", "")),
+            "Time": _decode_display_number(
+                value.get("time", "")),
+            "Course path": _required_string(value, "course_path"),
+            "Chart": _required_string(value, "chart"),
+            "_restored_placeholder": True,
+        }
+    elif kind == "special":
+        marker = value.get("special", _MISSING)
+        if not isinstance(marker, dict):
+            raise _QueueRecordMalformed("special")
+        special_kind = marker.get("kind", _MISSING)
+        pack = marker.get("pack", "")
+        if not isinstance(special_kind, str) \
+                or not isinstance(pack, str):
+            raise _QueueRecordMalformed("special")
+        special = SpecialEntry(
+            special_kind, pack=pack, rank=marker.get("rank"))
+        difficulty = _required_string(value, "difficulty")
+        if special_entry_error(special, difficulty):
+            raise _QueueRecordMalformed("special")
+        row = special_entry_row(special, difficulty)
+    else:
+        raise _QueueRecordMalformed("entry kind")
+    if settings != _DEFAULT_SETTINGS:
+        row["_entry_settings"] = settings
+    return row
+
+
+def _folded_chart_identity(row: dict) -> tuple:
+    """The folded fallback key (Proposal 0042 section 4.2):
+    Course path separators normalized and casefolded, Type
+    and Difficulty folded, Chart exact."""
+    return (
+        _queue_text(row.get("Course path"))
+        .replace("\\", "/").casefold(),
+        _queue_text(row.get("Type")).strip().casefold(),
+        difficulty_key(row.get("Difficulty", "")),
+        row.get("Chart", ""),
+    )
+
+
+def heal_queue_placeholders(rows, library_rows) -> list:
+    """Resolve placeholder rows against the library in place
+    in a new list (Proposal 0042 section 4.2).
+
+    Only rows flagged ``_restored_placeholder`` are touched;
+    every other row passes through as the same object. A
+    placeholder heals by exact identity first — even when a
+    case-variant folder also exists — and otherwise by the
+    folded key only when the folded candidates share one
+    exact identity, so a stored ``Pack/SONG`` facing both
+    ``Pack/song`` and ``Pack/Song`` stays a placeholder
+    rather than silently changing which chart it means.
+    Several library rows sharing the one identity are
+    indistinguishable; the first in library order heals. A
+    healed row is a copy of the library row carrying the
+    placeholder's entry settings and ``_queue_id``, with
+    the placeholder flag cleared; an unhealed placeholder
+    is kept exactly as it was.
+    """
+    rows = list(rows)
+    if not any(row.get("_restored_placeholder") for row in rows):
+        return rows
+    exact = {}
+    folded = {}
+    for library_row in library_rows or []:
+        identity = _chart_identity(library_row)
+        exact.setdefault(identity, library_row)
+        folded.setdefault(
+            _folded_chart_identity(library_row),
+            {}).setdefault(identity, library_row)
+    healed_rows = []
+    for row in rows:
+        if not row.get("_restored_placeholder"):
+            healed_rows.append(row)
+            continue
+        match = exact.get(_chart_identity(row))
+        if match is None:
+            candidates = folded.get(
+                _folded_chart_identity(row), {})
+            if len(candidates) == 1:
+                match = next(iter(candidates.values()))
+        if match is None:
+            healed_rows.append(row)
+            continue
+        healed = dict(match)
+        healed.pop("_restored_placeholder", None)
+        healed.pop("_special_entry", None)
+        healed.pop("_course_entry", None)
+        settings = row_entry_settings(row)
+        if settings != _DEFAULT_SETTINGS:
+            healed["_entry_settings"] = settings
+        else:
+            healed.pop("_entry_settings", None)
+        if "_queue_id" in row:
+            healed["_queue_id"] = row["_queue_id"]
+        else:
+            healed.pop("_queue_id", None)
+        healed_rows.append(healed)
+    return healed_rows
+
+
+def decode_course_queue(value, library_rows) -> tuple:
+    """Restore a stored queue record against the library.
+
+    Returns (title, details, entries, status,
+    placeholder_count), where status is "restored",
+    "absent" (value is None), "malformed", or "future";
+    malformed and future return an empty title, default
+    details, and no entries. Never raises on settings-shaped
+    input (Proposal 0042 section 4.1).
+
+    Future is distinguished by the discriminator alone: a
+    version that is a higher non-bool integer, or a kind
+    string this version does not know, is future however
+    the rest of the record reads, so a downgrade preserves
+    a newer queue instead of discarding it. Anything else
+    unreadable — a missing or wrongly-typed required field,
+    an out-of-range number, one bad entry among good ones —
+    is malformed whole, never a silently dropped entry.
+    Missing optional fields (title, details, entries, and
+    the display/settings fields within them) take their
+    defaults, and unknown extra keys are ignored at every
+    level. Chart entries heal against library_rows exactly
+    as heal_queue_placeholders resolves them; the count is
+    the placeholders still unmatched after that.
+    """
+    if value is None:
+        return ("", CourseDetails(), [], "absent", 0)
+    if not isinstance(value, dict):
+        return ("", CourseDetails(), [], "malformed", 0)
+    version = value.get("version", _MISSING)
+    kind = value.get("kind", _MISSING)
+    if (isinstance(version, int)
+            and not isinstance(version, bool)
+            and version > _QUEUE_RECORD_VERSION) \
+            or (isinstance(kind, str) and kind != "fresh"):
+        return ("", CourseDetails(), [], "future", 0)
+    try:
+        if isinstance(version, bool) \
+                or not isinstance(version, int) \
+                or version != _QUEUE_RECORD_VERSION \
+                or kind != "fresh":
+            raise _QueueRecordMalformed("discriminator")
+        title = _optional_string(value, "title")
+        details = _decode_course_details(
+            value.get("details", _MISSING))
+        entries_value = value.get("entries", [])
+        if not isinstance(entries_value, list):
+            raise _QueueRecordMalformed("entries")
+        entries = [_decode_queue_entry(entry)
+                   for entry in entries_value]
+    except _QueueRecordMalformed:
+        return ("", CourseDetails(), [], "malformed", 0)
+    entries = heal_queue_placeholders(entries, library_rows)
+    placeholders = sum(
+        1 for row in entries if row.get("_restored_placeholder"))
+    return (title, details, entries, "restored", placeholders)
 
 
 def expand_playlist(records, library_rows, display_order_rows,
@@ -4062,9 +4557,11 @@ __all__ = [
     "canonical_mods_line",
     "course_append_bytes",
     "course_library_index",
+    "course_queue_record",
     "course_song_line",
     "course_song_lines",
     "course_trailing_risk",
+    "decode_course_queue",
     "difficulty_key",
     "document_has_anchored_gain",
     "effect_snapshot",
@@ -4079,6 +4576,7 @@ __all__ = [
     "find_ambiguous_course_entries",
     "first_entry_gain_shadow",
     "format_new_course",
+    "heal_queue_placeholders",
     "mixed_chart_types",
     "normalize_entry_mods",
     "parse_course_document",
