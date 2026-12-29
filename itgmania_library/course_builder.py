@@ -2544,7 +2544,9 @@ class CourseBuilder:
         bulk add, "no charts match") must not silently
         replace the warning (PR #427 panel). A status that
         already carries the warning in restore-time words
-        ("not been saved yet") is left as it stands.
+        ("not been saved yet", "could not be removed yet")
+        is left as it stands, so reopening does not say it
+        twice.
         """
         if _append_queue_note:
             note = getattr(self, "_queue_status_note", None)
@@ -2554,7 +2556,8 @@ class CourseBuilder:
             pending = self._queue_pending_state()
             error = getattr(self, "_queue_pending_error", "")
             if pending is not None and error \
-                    and "not been saved yet" not in text:
+                    and "not been saved yet" not in text \
+                    and "could not be removed yet" not in text:
                 failure = self._queue_failure_note(
                     pending[1], error)
                 if failure not in text:

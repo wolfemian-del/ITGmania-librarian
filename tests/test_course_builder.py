@@ -5677,6 +5677,17 @@ class CourseBuilderQueuePersistenceTests(unittest.TestCase):
         # Only the held selection; Alpha does not resurrect.
         self.assertEqual(self._titles(builder), ["Beta"])
         self.assertTrue(builder._queue_held)
+        # The restore note already carries the pending-clear
+        # warning; reopening must not append it a second time
+        # in the failure-note words (PR #427 panel).
+        status = self._status(builder)
+        self.assertEqual(
+            status.count("could not be removed yet"), 1)
+        self.assertNotIn("Could not remove", status)
+        # A later no-save status still carries the warning.
+        builder._set_dialog_status("Added 0 charts (cancelled).")
+        self.assertIn("Could not remove the saved course "
+                      "queue yet", self._status(builder))
 
     def test_exit_closed_window_pending_record(self):
         builder = self._pending_record_builder()
