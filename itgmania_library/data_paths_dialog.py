@@ -215,6 +215,26 @@ class DataPathsDialog:
                               opened[2], opened[3])
         self._saved_while_open = True
 
+    def note_settings_saved(self):
+        """Mark a settings save that landed while the dialog is open.
+
+        A course queue report is a settings save (Proposal 0042),
+        and one can land while this dialog is open — a title
+        debounce flush or a reload report, even though the grab
+        makes builder mutation unreachable — capturing the live
+        typed path variables into the file. Marking it
+        saved-while-open makes Cancel save once after restoring,
+        first run included, so the box and the settings file
+        agree; without the mark, a first-run Cancel (Stats
+        opened empty) restores the box but saves nothing and
+        leaves the typed path on disk. The shell calls this only
+        after the save succeeds; a failed report marks nothing.
+        Nothing happens when the dialog is closed.
+        """
+        if getattr(self, "_opened_paths", None) is None:
+            return
+        self._saved_while_open = True
+
     def close(self, keep_required=False):
         """Dismiss the Data paths dialog without loading.
 
@@ -232,11 +252,14 @@ class DataPathsDialog:
         the dialog is open saves too (note_external_stats
         rebases the Stats baseline), so Cancel saves again
         after restoring, or a discarded typed path would
-        survive in the settings file. Other saves can also
-        land while the dialog is open without the dialog
-        knowing — a moved song page, Advanced Search, or
-        course builder window saving its geometry on a
-        delivery or its own close writes all four live
+        survive in the settings file. A course queue report
+        saving while the dialog is open is marked the same way
+        (note_settings_saved, Proposal 0042), so Cancel saves
+        after restoring there too, first run included. Other
+        saves can also land while the dialog is open without
+        the dialog knowing — a moved song page, Advanced
+        Search, or course builder window saving its geometry
+        on a delivery or its own close writes all four live
         values too — so Cancel also saves whenever it
         actually restored a required row, unless either
         required row opened empty (a first-run Cancel, even

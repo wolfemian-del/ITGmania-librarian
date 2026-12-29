@@ -779,6 +779,264 @@ class FilterPersistenceTests(unittest.TestCase):
 
 
 
+class CourseQueueShellTests(unittest.TestCase):
+    """Proposal 0042 §4.3/§6, shell half: the saved fresh queue
+    record is carried through unrelated saves before the builder
+    ever opens, the report seam writes and clears it
+    transactionally, and a report landing while Data paths is
+    open marks that dialog so its Cancel restores the file."""
+
+    RECORD = {"version": 1, "kind": "fresh", "title": "Friday",
+              "details": {}, "entries": []}
+    FUTURE = {"version": 99, "kind": "fresh", "title": "Later",
+              "details": {}, "entries": []}
+
+    def make_saving_app(self, directory):
+        # A bare shell with just the save machinery, on the
+        # CourseGeometryAppTests pattern. course_queue is left
+        # unset: each test seeds it (or not) itself.
+        instance = object.__new__(app.LibraryApp)
+        instance.settings_path = Path(directory) / "settings.json"
+        instance.cache_var = _ValueVar("/cache")
+        instance.stats_var = _ValueVar("/stats.xml")
+        instance.install_songs_var = _ValueVar("")
+        instance.courses_var = _ValueVar("")
+        instance.column_visibility = {
+            col: Mock(get=Mock(return_value=True))
+            for col in app.HEADERS}
+        instance._table = _mock_table()
+        instance.show_distribution_panel = Mock(
+            get=Mock(return_value=False))
+        instance.distribution_metric = Mock(
+            get=Mock(return_value="Meter"))
+        instance._filter = Mock(
+            pack_picks=Mock(return_value=frozenset()),
+            type_picks=Mock(return_value=frozenset()),
+            difficulty_picks=Mock(return_value=frozenset()),
+            playlist_picks=Mock(return_value=frozenset()))
+        instance.course_geometry = None
+        instance.advanced_search_geometry = None
+        instance.song_page_geometry = None
+        instance.status = Mock()
+        instance._settings_store = stores.SettingsStore(
+            instance.settings_path)
+        instance._settings_store.load()
+        return instance
+
+    @staticmethod
+    def saved(instance):
+        return json.loads(
+            instance.settings_path.read_text(encoding="utf-8"))
+
+    def test_future_record_carried_through_unrelated_saves(self):
+        # Before the builder ever opens: a filter pick, a
+        # geometry save, and a profile switch delivery's save
+        # each rewrite the file for their own reason and must
+        # carry the future record through untouched, or a
+        # downgrade session would destroy a newer queue by
+        # clicking a filter.
+        with tempfile.TemporaryDirectory() as directory:
+            instance = self.make_saving_app(directory)
+            instance.course_queue = dict(self.FUTURE)
+            picks = [frozenset()]
+            instance._filter.pack_picks = Mock(
+                side_effect=lambda: picks[0])
+            instance._save_settings()
+            self.assertEqual(
+                self.saved(instance)["course_queue"], self.FUTURE)
+
+            picks[0] = frozenset({"Pack"})
+            instance._on_filter_pick_changed(
+                "pack", frozenset({"Pack"}))
+            saved = self.saved(instance)
+            self.assertEqual(saved["filter_pack"], ["Pack"])
+            self.assertEqual(saved["course_queue"], self.FUTURE)
+
+            instance._course_geometry_changed("900x620+5+5")
+            saved = self.saved(instance)
+            self.assertEqual(
+                saved["course_geometry"], "900x620+5+5")
+            self.assertEqual(saved["course_queue"], self.FUTURE)
+
+            # The switch delivery sets stats_var and saves
+            # (library_loader); that save carries the record too.
+            instance.stats_var.set("/other/Stats.xml")
+            instance._save_settings()
+            saved = self.saved(instance)
+            self.assertEqual(saved["stats_file"], "/other/Stats.xml")
+            self.assertEqual(saved["course_queue"], self.FUTURE)
+
+    def test_malformed_record_carried_until_the_builder_opens(self):
+        # The shell does not validate the raw value: a malformed
+        # record rides unrelated saves until the builder opens,
+        # discards it, and reports the clear.
+        with tempfile.TemporaryDirectory() as directory:
+            instance = self.make_saving_app(directory)
+            instance.course_queue = "not a record"
+            instance._save_settings()
+            self.assertEqual(
+                self.saved(instance)["course_queue"],
+                "not a record")
+
+    def test_no_record_omits_the_key(self):
+        # Absent attribute (a bare instance that never seeded)
+        # and an explicit None both omit the key.
+        with tempfile.TemporaryDirectory() as directory:
+            instance = self.make_saving_app(directory)
+            instance._save_settings()
+            self.assertNotIn("course_queue", self.saved(instance))
+            instance.course_queue = None
+            instance._course_geometry_changed("900x620+5+5")
+            self.assertNotIn("course_queue", self.saved(instance))
+
+    def test_report_writes_then_clears_the_key(self):
+        with tempfile.TemporaryDirectory() as directory:
+            instance = self.make_saving_app(directory)
+            instance.course_queue = None
+            self.assertEqual(
+                instance._report_course_queue(
+                    dict(self.RECORD)), "")
+            self.assertEqual(instance.course_queue, self.RECORD)
+            self.assertEqual(
+                self.saved(instance)["course_queue"], self.RECORD)
+            # A later unrelated save emits the reported record.
+            instance._course_geometry_changed("900x620+5+5")
+            self.assertEqual(
+                self.saved(instance)["course_queue"], self.RECORD)
+
+            self.assertEqual(
+                instance._report_course_queue(None), "")
+            self.assertIsNone(instance.course_queue)
+            self.assertNotIn("course_queue", self.saved(instance))
+
+    def test_failed_report_reverts_the_shell_value(self):
+        # The builder is told the report failed and keeps the
+        # queue pending; the shell value must go back, or the
+        # next unrelated save would write the discarded queue
+        # the prompt says was not saved. The Data paths dialog
+        # is not marked either: nothing was written.
+        with tempfile.TemporaryDirectory() as directory:
+            instance = self.make_saving_app(directory)
+            instance.course_queue = dict(self.RECORD)
+            instance._data_paths_dialog = Mock()
+            instance._save_settings()
+            newer = dict(self.RECORD, title="Newer")
+            with patch("itgmania_library.library_stores.os",
+                       wraps=os) as mock_os:
+                mock_os.replace.side_effect = OSError("locked")
+                error = instance._report_course_queue(newer)
+            self.assertEqual(error, "locked")
+            self.assertEqual(instance.course_queue, self.RECORD)
+            instance._data_paths_dialog \
+                .note_settings_saved.assert_not_called()
+
+            instance._course_geometry_changed("900x620+5+5")
+            saved = self.saved(instance)
+            self.assertEqual(saved["course_queue"], self.RECORD)
+            self.assertEqual(
+                saved["course_geometry"], "900x620+5+5")
+
+    def test_report_without_a_table_is_an_error_not_a_no_op(self):
+        # _save_settings returns "" when the table does not
+        # exist, for bare test instances; a queue report must
+        # not claim that success, and must revert.
+        with tempfile.TemporaryDirectory() as directory:
+            instance = self.make_saving_app(directory)
+            instance.course_queue = dict(self.RECORD)
+            instance._data_paths_dialog = Mock()
+            instance._table = None
+            error = instance._report_course_queue(
+                dict(self.RECORD, title="Newer"))
+            self.assertTrue(error)
+            self.assertEqual(instance.course_queue, self.RECORD)
+            instance._data_paths_dialog \
+                .note_settings_saved.assert_not_called()
+            self.assertFalse(instance.settings_path.exists())
+
+    def test_report_while_data_paths_open_then_cancel(self):
+        # The #420 shape at its sharpest (Proposal 0042 §6):
+        # first run, Stats opened empty, a typed Stats path, a
+        # queue report landing mid-edit captures the typed path
+        # into the file, and Cancel must restore the required
+        # paths in the settings file, not only in the box.
+        with tempfile.TemporaryDirectory() as directory:
+            instance = self.make_saving_app(directory)
+            instance.cache_var.set("/cache")
+            instance.stats_var.set("")
+            instance.course_queue = None
+            paths = object.__new__(dialog.DataPathsDialog)
+            paths.cache_var = instance.cache_var
+            paths.stats_var = instance.stats_var
+            paths.install_songs_var = instance.install_songs_var
+            paths.courses_var = instance.courses_var
+            paths.save_settings = instance._save_settings
+            paths._opened_paths = ("/cache", "", "", "")
+            paths._saved_while_open = False
+            paths._data_paths_window = None
+            instance._data_paths_dialog = paths
+
+            instance.stats_var.set("typed-stats")
+            self.assertEqual(
+                instance._report_course_queue(
+                    dict(self.RECORD)), "")
+            saved = self.saved(instance)
+            self.assertEqual(saved["stats_file"], "typed-stats")
+            self.assertEqual(saved["course_queue"], self.RECORD)
+
+            paths.close()  # Cancel
+            saved = self.saved(instance)
+            self.assertEqual(saved["stats_file"], "")
+            self.assertEqual(saved["cache_dir"], "/cache")
+            self.assertEqual(saved["course_queue"], self.RECORD)
+            self.assertEqual(instance.stats_var.get(), "")
+
+    def test_library_loaded_follows_the_loader(self):
+        instance = object.__new__(app.LibraryApp)
+        self.assertFalse(instance._library_loaded())
+        instance._loader = None
+        self.assertFalse(instance._library_loaded())
+        instance._loader = Mock(loaded_source_paths=None)
+        self.assertFalse(instance._library_loaded())
+        # A completed load that found zero charts still counts:
+        # its source paths are set.
+        instance._loader = Mock(
+            loaded_source_paths=("/cache", "/stats.xml"))
+        self.assertTrue(instance._library_loaded())
+
+    def test_live_app_seeds_the_saved_queue_raw(self):
+        """Wiring guard (live Tk; skipped headless): the shell
+        seeds course_queue from settings before constructing
+        the builder, future record included, and the builder
+        accepts the Proposal 0042 inputs."""
+        if app.tk is None:
+            self.skipTest("Tkinter is not installed")
+        try:
+            root = app.tk.Tk()
+        except app.tk.TclError:
+            self.skipTest("No display available for Tk")
+        settings_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(settings_dir.cleanup)
+        settings_path = Path(settings_dir.name) / "settings.json"
+        settings_path.write_text(json.dumps(
+            {"course_queue": self.FUTURE}), encoding="utf-8")
+        patcher = patch.object(
+            app.LibraryApp, "_settings_file_path",
+            staticmethod(lambda: settings_path))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        try:
+            application = app.LibraryApp(root)
+            self.assertEqual(application.course_queue, self.FUTURE)
+            builder = application.course_builder
+            self.assertEqual(builder._saved_queue, self.FUTURE)
+            self.assertEqual(builder._report_queue,
+                             application._report_course_queue)
+            self.assertEqual(builder._library_loaded_cb,
+                             application._library_loaded)
+        finally:
+            root.destroy()
+
+
 class PlaylistDeliveryTests(unittest.TestCase):
     """The playlist delivery step on both paths (Proposal 0034 §4/§6):
     records, choices and pruned picks move with a load and with a

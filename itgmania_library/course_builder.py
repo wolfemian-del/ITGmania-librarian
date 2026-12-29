@@ -32,10 +32,13 @@ from itgmania_library.library_course import (
     SpecialEntry,
     adjust_effect_baseline,
     adjust_entry_effect_baseline,
+    chart_identity,
     course_append_bytes,
     course_library_index,
-    criteria_classification,
+    course_queue_record,
     course_song_lines,
+    criteria_classification,
+    decode_course_queue,
     document_has_anchored_gain,
     effect_snapshot,
     effect_warning,
@@ -47,6 +50,7 @@ from itgmania_library.library_course import (
     first_entry_gain_shadow,
     format_course_gain,
     format_new_course,
+    heal_queue_placeholders,
     mixed_chart_types,
     normalize_entry_mods,
     parse_course_document,
@@ -86,6 +90,10 @@ BULK_ADD_CONFIRM_THRESHOLD = 100
 # listing the same way.
 REPORT_LIST_LIMIT = 20
 
+# Title typing reports the queue record after this pause, the
+# search-refresh debounce precedent (Proposal 0042 section 4.3).
+TITLE_REPORT_DEBOUNCE_MS = 200
+
 
 class CourseBuilder:
     """The course-builder dialog and its chart queue.
@@ -116,6 +124,17 @@ class CourseBuilder:
     open_data_paths:    () -> None, or None; handed to the Manage
                         courses dialog for its "Set folder…"
                         affordance
+
+    The Proposal 0042 inputs persist the fresh queue. Without
+    report_queue, persistence is off and behaviour is exactly
+    as before, saved_queue included (it is ignored rather than
+    restored into a queue whose edits would go nowhere):
+    saved_queue:    the raw settings record, or None
+    report_queue:   (record or None) -> "" on success, else the
+                    error text; None clears the record
+    library_loaded: () -> whether a library load has completed;
+                    without it an empty row list reads as not
+                    loaded, as before
     """
 
     # The display scale factor (1.0 at 100% DPI): bare instances in tests
@@ -126,7 +145,9 @@ class CourseBuilder:
                  saved_geometry=None, report_geometry=None, dpi_scale=1.0, *,
                  filtered_rows=None, playlist_names=None, playlist_records=None,
                  chart_picks=None, chart_choices=None, display_order_rows=None,
-                 courses_dir_provider=None, open_data_paths=None):
+                 courses_dir_provider=None, open_data_paths=None,
+                 saved_queue=None, report_queue=None,
+                 library_loaded=None):
         self.parent = parent
         self._status = status
         self._button = button_factory
@@ -140,6 +161,31 @@ class CourseBuilder:
         self._display_order_rows = display_order_rows
         self._courses_dir_provider = courses_dir_provider
         self._open_data_paths = open_data_paths
+        # Fresh-queue persistence (Proposal 0042). The last
+        # successfully persisted record is seeded from the raw
+        # saved value and classified on first open; a failed
+        # report leaves a three-state pending operation (None,
+        # ("record", record), or ("clear", None)) that survives
+        # the dialog closing and is authoritative on reopen.
+        # _queue_seam_baseline is the encoded queue the refresh
+        # seam last reported or restored, so a no-op refresh —
+        # including one rendering a healed spelling — writes
+        # nothing. Held rows are a selection pre-populated at
+        # open, unpersisted until the first user change.
+        self._saved_queue = saved_queue
+        self._report_queue = report_queue
+        self._library_loaded_cb = library_loaded
+        self._queue_last_persisted = saved_queue
+        self._queue_pending = None
+        self._queue_pending_error = ""
+        self._queue_seam_baseline = None
+        self._queue_held = False
+        self._queue_persistence_disabled = False
+        self._queue_mutation_report = False
+        self._queue_status_note = None
+        self._suppress_title_report = False
+        self._title_report_due = False
+        self._title_debounce_id = None
         # The Manage courses dialog, built lazily on first use
         # against the builder window then open (Proposal 0040).
         self._management_dialog = None
@@ -231,26 +277,329 @@ class CourseBuilder:
     def _title_text(self):
         return self.title_var.get() if self.title_var is not None else ""
 
-    def _is_dirty(self):
-        """Whether closing would lose work (Proposal 0036).
+    # --- Fresh-queue persistence (Proposal 0042) ---------------------
+    #
+    # Two questions replace the old single dirty check for fresh
+    # queues: _is_dirty asks whether closing would lose work
+    # (a persisted fresh queue loses nothing; held pre-populated
+    # rows alone are not work), and _would_erase_queue asks
+    # whether New/Open would erase the persisted or pending
+    # record (title alone counts, held rows alone do not). A
+    # bare builder with no report_queue keeps the old answers
+    # to both, prompts included.
 
-        With a document open, dirty means the serialized document
-        differs from the last open/save baseline bytes. A fresh queue
-        has no baseline: any entries (including the selection
-        pre-populated at dialog open) are dirty, a title typed into an
-        otherwise empty fresh queue is not, as today.
+    def _queue_persistence_enabled(self):
+        return getattr(self, "_report_queue", None) is not None
+
+    def _queue_persistence_working(self):
+        """Enabled and not future-disabled for this session."""
+        return self._queue_persistence_enabled() and not getattr(
+            self, "_queue_persistence_disabled", False)
+
+    def _queue_last(self):
+        if hasattr(self, "_queue_last_persisted"):
+            return self._queue_last_persisted
+        return getattr(self, "_saved_queue", None)
+
+    def _queue_pending_state(self):
+        return getattr(self, "_queue_pending", None)
+
+    def _encode_fresh_queue(self):
+        return course_queue_record(
+            self._title_text(),
+            getattr(self, "_details", CourseDetails()),
+            self.entries)
+
+    @staticmethod
+    def _queue_failure_note(record, error):
+        if record is None:
+            return ("Could not remove the saved course queue "
+                    f"yet: {error}")
+        return f"Could not save the course queue yet: {error}"
+
+    def _report_queue_value(self, record):
+        """Report one record (or None to clear); "" or the error.
+
+        A report equal to the last successfully persisted
+        record writes nothing and drops any pending operation:
+        settings already holds exactly that record, so a stale
+        pending write must not outlive the queue returning to
+        it (record A persisted, B fails, Undo returns to A).
+        Skipping the call, rather than relying on the settings
+        store's dedup, keeps an unchanged queue from capturing
+        unrelated live settings variables in a whole-file save.
         """
+        if not self._queue_persistence_working():
+            return ""
+        self._queue_seam_baseline = record
+        if record == self._queue_last():
+            self._queue_pending = None
+            self._queue_pending_error = ""
+            self._clear_queue_failure_status()
+            return ""
+        error = self._report_queue(record) or ""
+        if error:
+            # The pending state is tagged, never a bare record:
+            # a pending clear's payload is None, which must not
+            # read as no pending operation on reopen.
+            self._queue_pending = (
+                ("clear", None) if record is None
+                else ("record", record))
+            self._queue_pending_error = error
+        else:
+            self._queue_last_persisted = record
+            self._queue_pending = None
+            self._queue_pending_error = ""
+            self._clear_queue_failure_status()
+        return error
+
+    def _clear_queue_failure_status(self):
+        """Drop a queue-save failure note success has overtaken.
+
+        Remove/Undo/Duplicate set no status of their own, so a
+        "could not save yet" note would otherwise stay on
+        screen after a later report succeeds (PR #427 panel);
+        the restore-time "not been saved yet" variants are
+        the same warning in other words. The note is the
+        status tail wherever it was appended, so keeping the
+        text before the earliest marker keeps any add report.
+        """
+        self._queue_status_note = None
+        var = getattr(self, "_dialog_status_var", None)
+        if var is None:
+            return
+        try:
+            text = var.get()
+        except Exception:
+            return
+        if not isinstance(text, str):
+            return
+        markers = ("Could not save the course queue yet",
+                   "Could not remove the saved course "
+                   "queue yet",
+                   "The saved course queue could not be "
+                   "removed yet",
+                   "It has not been saved yet",
+                   "The restored queue has not been "
+                   "saved yet")
+        indices = [text.find(marker) for marker in markers]
+        indices = [index for index in indices if index >= 0]
+        if indices:
+            self._set_dialog_status(
+                text[:min(indices)].rstrip(),
+                _append_queue_note=False)
+
+    def _report_current_queue(self):
+        """Report the fresh queue as it stands; "" or the error."""
+        try:
+            record = self._encode_fresh_queue()
+        except ValueError as exc:
+            return str(exc)
+        return self._report_queue_value(record)
+
+    def _explicit_clear_queue(self):
+        """The transition clear (Open/Save/New), never the seam."""
+        if not self._queue_persistence_working():
+            return ""
+        return self._report_queue_value(None)
+
+    def _retry_pending_queue(self):
+        pending = self._queue_pending_state()
+        if pending is None \
+                or not self._queue_persistence_working():
+            return ""
+        return self._report_queue_value(pending[1])
+
+    def _note_queue_mutation(self):
+        """A user change to the queue, before it refreshes.
+
+        Clears the held flag, so the first change reports the
+        whole queue including formerly held rows, and forces
+        the refresh seam to report even when the encoded queue
+        is unchanged (a same-value details apply still counts,
+        and a pending write retries at the next mutation).
+        """
+        self._queue_held = False
+        self._queue_mutation_report = True
+
+    def _seam_report_queue(self):
+        """The mutation seam, at the end of refresh_queue.
+
+        Reports the fresh queue when a mutation path noted a
+        change, or when the encoded queue moved from the seam
+        baseline (a placeholder healing on reload). A no-op
+        refresh reports nothing, held rows report nothing, and
+        with a document open the seam does nothing — which is
+        why Open/Save clear explicitly at the transition.
+        """
+        forced = getattr(self, "_queue_mutation_report", False)
+        self._queue_mutation_report = False
+        if not self._queue_persistence_working():
+            return
+        if getattr(self, "_document", None) is not None:
+            return
+        if getattr(self, "_queue_held", False):
+            return
+        try:
+            record = self._encode_fresh_queue()
+        except ValueError as exc:
+            note = self._queue_failure_note(object(), str(exc))
+            self._queue_status_note = note
+            self._set_dialog_status(note, _append_queue_note=False)
+            return
+        if not forced and record == getattr(
+                self, "_queue_seam_baseline", None):
+            return
+        error = self._report_queue_value(record)
+        if error:
+            # Show it now, and append it to the status the
+            # mutation path sets after refreshing, so an add
+            # report cannot overwrite the failure.
+            note = self._queue_failure_note(record, error)
+            self._queue_status_note = note
+            self._set_dialog_status(note, _append_queue_note=False)
+
+    # Title reporting: a write trace, debounced, flushed before
+    # close, app exit, and every destructive transition.
+    # Programmatic sets (restore, New, Open) are suppressed, a
+    # title typed over a document reports nothing, and typing
+    # is a first user change for held rows.
+
+    def _set_title_programmatic(self, text):
+        self._cancel_title_debounce()
+        self._suppress_title_report = True
+        try:
+            if self.title_var is not None:
+                self.title_var.set(text)
+        finally:
+            self._suppress_title_report = False
+
+    def _title_var_written(self, *_args):
+        if getattr(self, "_suppress_title_report", False):
+            return
+        if not self._queue_persistence_working():
+            return
+        if getattr(self, "_document", None) is not None:
+            return
+        self._queue_held = False
+        self._title_report_due = True
+        if getattr(self, "_title_debounce_id", None) is not None:
+            self._cancel_title_after()
+        window = getattr(self, "window", None)
+        if window is not None:
+            try:
+                self._title_debounce_id = window.after(
+                    TITLE_REPORT_DEBOUNCE_MS,
+                    self._title_debounce_fired)
+            except Exception:
+                self._title_debounce_id = None
+
+    def _cancel_title_after(self):
+        after_id = getattr(self, "_title_debounce_id", None)
+        self._title_debounce_id = None
+        if after_id is None:
+            return
+        window = getattr(self, "window", None)
+        if window is not None:
+            try:
+                window.after_cancel(after_id)
+            except Exception:
+                pass  # the window is already gone
+
+    def _cancel_title_debounce(self):
+        self._title_report_due = False
+        self._cancel_title_after()
+
+    def _title_debounce_fired(self):
+        self._title_debounce_id = None
+        self._flush_title_report()
+
+    def _flush_title_report(self):
+        if not getattr(self, "_title_report_due", False):
+            return ""
+        self._cancel_title_debounce()
+        if not self._queue_persistence_working():
+            return ""
+        if getattr(self, "_document", None) is not None:
+            return ""
+        self._queue_held = False
+        try:
+            record = self._encode_fresh_queue()
+        except ValueError as exc:
+            error = str(exc)
+            note = self._queue_failure_note(object(), error)
+            self._queue_status_note = note
+            self._set_dialog_status(note, _append_queue_note=False)
+            return error
+        error = self._report_queue_value(record)
+        if error:
+            note = self._queue_failure_note(record, error)
+            self._queue_status_note = note
+            self._set_dialog_status(note, _append_queue_note=False)
+        return error
+
+    def _document_dirty(self):
         document = getattr(self, "_document", None)
         if document is None:
-            # Non-default details are dirty even with an empty
-            # queue; a title alone still is not (Proposal 0037).
-            return bool(self.entries) or (
-                getattr(self, "_details", CourseDetails())
-                != CourseDetails())
+            return False
         current = serialize_course_document(
             document, self.entries, self._title_text(),
             getattr(self, "_details", None))
         return current != self._baseline_bytes
+
+    def _fresh_content(self):
+        """Entries, non-default details, or any title text."""
+        return bool(self.entries) or bool(self._title_text()) or (
+            getattr(self, "_details", CourseDetails())
+            != CourseDetails())
+
+    def _is_dirty(self):
+        """Whether closing would lose work (Proposals 0036/0042).
+
+        A dirty document always would. A fresh queue would
+        only when it cannot be saved: a bare builder (entries
+        or non-default details, a title alone still not, as
+        before) or a future-disabled session (title included,
+        since none of it will be written). A persisted or
+        pending fresh queue, and held rows alone, close
+        silently; a pending write gets its own question.
+        """
+        if getattr(self, "_document", None) is not None:
+            return self._document_dirty()
+        if not self._queue_persistence_enabled():
+            return bool(self.entries) or (
+                getattr(self, "_details", CourseDetails())
+                != CourseDetails())
+        if getattr(self, "_queue_persistence_disabled", False):
+            return self._fresh_content()
+        return False
+
+    def _would_erase_queue(self):
+        """Whether New/Open would erase work (Proposal 0042).
+
+        A dirty document, any fresh content in a bare or
+        future-disabled session (the queue on screen is the
+        only copy; a bare builder keeps its old title-alone
+        answer), or a persisted or pending fresh record —
+        title alone included, a queue whose first write failed
+        included. Held rows alone, untouched, erase nothing.
+        """
+        if getattr(self, "_document", None) is not None:
+            return self._document_dirty()
+        if not self._queue_persistence_enabled():
+            return bool(self.entries) or (
+                getattr(self, "_details", CourseDetails())
+                != CourseDetails())
+        if getattr(self, "_queue_persistence_disabled", False):
+            return self._fresh_content()
+        pending = self._queue_pending_state()
+        if pending is not None and pending[0] == "record":
+            return True
+        if pending is not None and pending[0] == "clear":
+            # The record is already consumed (or malformed and
+            # discarded); only held rows or nothing stand here.
+            return False
+        return self._queue_last() is not None
 
     def _discard_message(self, action):
         if getattr(self, "_current_path", None):
@@ -258,23 +607,101 @@ class CourseBuilder:
             return (f"{action} discards the unsaved changes to "
                     f"{name}. Continue anyway?")
         queued = len(self.entries)
-        if getattr(self, "_details", CourseDetails()) \
-                != CourseDetails():
-            if queued:
-                return (f"{action} discards the {queued} queued "
-                        "chart(s) and the unsaved course details. "
-                        "Continue anyway?")
-            return (f"{action} discards the unsaved course "
-                    "details. Continue anyway?")
-        return (f"{action} discards the {queued} queued chart(s). "
-                "Continue anyway?")
+        details = getattr(self, "_details", CourseDetails()) \
+            != CourseDetails()
+        if not self._queue_persistence_enabled():
+            # A bare builder keeps today's wording exactly.
+            if details:
+                if queued:
+                    return (f"{action} discards the {queued} "
+                            "queued chart(s) and the unsaved "
+                            "course details. Continue anyway?")
+                return (f"{action} discards the unsaved course "
+                        "details. Continue anyway?")
+            return (f"{action} discards the {queued} queued "
+                    "chart(s). Continue anyway?")
+        parts = []
+        if queued:
+            parts.append(f"the {queued} queued chart(s)")
+        if self._title_text():
+            parts.append("the course title")
+        if details:
+            parts.append("the unsaved course details")
+        if not parts:
+            parts.append("the saved course queue")
+        if len(parts) == 1:
+            named = parts[0]
+        elif len(parts) == 2:
+            named = f"{parts[0]} and {parts[1]}"
+        else:
+            named = ", ".join(parts[:-1]) + f", and {parts[-1]}"
+        return (f"{action} discards {named}. Continue anyway?")
 
     def _confirm_discard(self, action):
-        if not self._is_dirty():
+        """Confirm New/Open erasing the queue or document."""
+        self._flush_title_report()
+        if not self._would_erase_queue():
             return True
         return messagebox.askyesno(
             "Discard course queue?", self._discard_message(action),
             parent=self.window)
+
+    def _pending_close_message(self):
+        pending = self._queue_pending_state()
+        error = getattr(self, "_queue_pending_error", "")
+        detail = f" ({error})" if error else ""
+        if pending is not None and pending[0] == "clear":
+            return (
+                "The saved course queue could not be removed "
+                f"yet{detail}. Closing keeps that removal "
+                "pending: reopening the builder will not bring "
+                "the old saved queue back, and removing it "
+                "will be retried when the app quits. "
+                "Close anyway?")
+        return (
+            "The course queue could not be saved yet"
+            f"{detail}. Closing keeps it in the builder: "
+            "reopening restores it, and saving will be retried "
+            "when the app quits. Close anyway?")
+
+    def _pending_exit_message(self):
+        pending = self._queue_pending_state()
+        error = getattr(self, "_queue_pending_error", "")
+        detail = f" ({error})" if error else ""
+        if pending is not None and pending[0] == "clear":
+            return (
+                "The saved course queue could not be removed "
+                f"yet{detail}. Quitting anyway means the "
+                "old saved queue will reappear at next open. "
+                "Quit anyway?")
+        return (
+            "The course queue could not be saved yet"
+            f"{detail}. Quitting anyway discards it; reopening "
+            "later restores the last successfully saved queue. "
+            "Quit anyway?")
+
+    def _confirm_close(self, window):
+        """The builder close sequence (Proposal 0042).
+
+        Flush the title, retry a pending write before the
+        geometry save, then ask the unsaved-work question and
+        the pending-write question; agreeing to close keeps
+        the pending write for reopen and app exit. Returns
+        True when the window may be destroyed.
+        """
+        self._flush_title_report()
+        self._retry_pending_queue()
+        if self._is_dirty() and not messagebox.askyesno(
+                "Discard course queue?",
+                self._discard_message("Closing this window"),
+                parent=window):
+            return False
+        if self._queue_pending_state() is not None \
+                and not messagebox.askyesno(
+                    "Course queue not saved yet",
+                    self._pending_close_message(), parent=window):
+            return False
+        return True
 
     @staticmethod
     def _is_created_special(row):
@@ -445,12 +872,151 @@ class CourseBuilder:
             button.winfo_rootx(),
             button.winfo_rooty() + button.winfo_height())
 
+    def _library_loaded(self):
+        """Whether a library load has completed (Proposal 0042).
+
+        Without the callable an empty row list reads as not
+        loaded, as before; with it, a loaded-empty library
+        counts stale rows and a not-yet-loaded one does not
+        report every restored chart stale.
+        """
+        loaded_cb = getattr(self, "_library_loaded_cb", None)
+        if loaded_cb is not None:
+            return bool(loaded_cb())
+        return bool(self._library_rows())
+
+    def _restore_saved_queue(self):
+        """Restore the fresh queue on open; the status note.
+
+        The source is the pending state when one is outstanding
+        (a pending record restores, a pending clear restores
+        nothing), else the last persisted record — the raw
+        saved value on first open, classified here. A future
+        record disables persistence for the session, clears
+        included, and the builder opens empty; a malformed
+        record is discarded and its clear reported through the
+        pending-write path. The selection pre-populates only
+        an empty restored queue, held unpersisted until the
+        first user change (future-disabled: unheld, unsaved
+        fresh content). Restoring rewrites nothing: the seam
+        baseline is the encoded restored queue, held rows
+        excluded, so the restore render reports nothing and a
+        healed spelling reaches settings on the next mutation.
+        """
+        pending = self._queue_pending_state()
+        if pending is not None and pending[0] == "record":
+            value = pending[1]
+        elif pending is not None and pending[0] == "clear":
+            value = None
+        else:
+            value = self._queue_last()
+        title, details, entries, status, placeholders = \
+            decode_course_queue(value, self._library_rows())
+        notes = []
+        self._queue_held = False
+        if status == "future":
+            self._queue_persistence_disabled = True
+            self._queue_last_persisted = value
+            self._queue_seam_baseline = None
+            title, details, entries = "", CourseDetails(), []
+            notes.append(
+                "The saved course queue was made by a newer "
+                "version and was left untouched; queue changes "
+                "will not be saved in this session.")
+        else:
+            self._queue_persistence_disabled = False
+            if status == "malformed":
+                self._queue_last_persisted = value
+                self._queue_seam_baseline = None
+                title, details, entries = "", CourseDetails(), []
+                notes.append(
+                    "Saved course queue could not be read and "
+                    "was discarded.")
+                error = self._explicit_clear_queue()
+                if error:
+                    notes.append(self._queue_failure_note(
+                        None, error))
+            elif pending is not None and pending[0] == "clear":
+                self._queue_seam_baseline = None
+                notes.append(
+                    "The saved course queue could not be "
+                    "removed yet; the old saved queue stays "
+                    "removed.")
+            elif status == "restored":
+                # The baseline is the encoded restored queue:
+                # healed spellings and dropped unknown keys do
+                # not rewrite the record on a no-op refresh.
+                self._queue_seam_baseline = course_queue_record(
+                    title, details, entries)
+            else:  # absent
+                self._queue_seam_baseline = None
+        self.entries = list(entries)
+        self._details = details
+        self._set_title_programmatic(title)
+        restored_parts = []
+        if status == "restored" and title:
+            restored_parts.append("title")
+        if status == "restored" \
+                and details != CourseDetails():
+            restored_parts.append("details")
+        restored_note = (
+            "Restored the saved course "
+            + " and ".join(restored_parts) + "."
+            if restored_parts else "")
+        selected = list(self._selected_rows())
+        if not self.entries and selected:
+            self.entries.extend(
+                self._prepare_added_rows(selected))
+            self._last_removal = None
+            if self._queue_persistence_working():
+                self._queue_held = True
+                if restored_note:
+                    notes.append(restored_note)
+                if pending is not None \
+                        and pending[0] == "record":
+                    notes.append(
+                        "The restored queue has not been "
+                        "saved yet.")
+                notes.append(
+                    "Selection added to the queue; it will be "
+                    "saved when the queue is first changed.")
+            else:
+                notes.append("Selection added to the queue.")
+        elif self.entries and status == "restored":
+            count = len(self.entries)
+            if selected:
+                notes.append(
+                    f"Restored saved queue ({count} entries); "
+                    "selection not added.")
+            else:
+                notes.append(
+                    f"Restored saved queue ({count} entries).")
+            if placeholders and self._library_loaded():
+                # Before any load every entry is unmatched by
+                # construction; the count would be false the
+                # moment the library arrives (PR #427 panel).
+                notes.append(
+                    f"{placeholders} "
+                    f"entr{'y' if placeholders == 1 else 'ies'} "
+                    "could not be matched to the library.")
+            if pending is not None and pending[0] == "record":
+                notes.append(
+                    "It has not been saved yet.")
+        elif restored_note:
+            notes.append(restored_note)
+            if pending is not None and pending[0] == "record":
+                notes.append("It has not been saved yet.")
+        return " ".join(notes)
+
     def open_dialog(self):
         if self.window is not None and self.window.winfo_exists():
             self.window.lift()
             self.window.focus_force()
             return
 
+        # A title debounce from the previous window must not
+        # report over the queue this open restores.
+        self._cancel_title_debounce()
         window = tk.Toplevel(self.parent)
         self.window = window
         window.title("Build a course")
@@ -470,6 +1036,8 @@ class CourseBuilder:
         self._baseline_identities = ()
         self._clear_effect_baseline()
         self._details = CourseDetails()
+        self._queue_held = False
+        self._queue_mutation_report = False
         self._entry_dialog = None
         self._special_dialog = None
         # The management dialog is parented to the builder window,
@@ -503,6 +1071,7 @@ class CourseBuilder:
                  bg=theme.BG_WINDOW,
                  font=theme.FONT_BODY).pack(side="left")
         self.title_var = tk.StringVar()
+        self.title_var.trace_add("write", self._title_var_written)
         tk.Entry(title_row, textvariable=self.title_var,
                  bg=theme.BG_INPUT, fg=theme.TEXT_PRIMARY,
                  insertbackground=theme.CURSOR, relief="flat",
@@ -735,13 +1304,11 @@ class CourseBuilder:
         queue_frame.pack(fill="both", expand=True, padx=side_pad)
 
         def _close(_event=None):
-            # Closing prompts only when something actually changed
-            # (Proposal 0036): a fresh non-empty queue is unsaved work,
-            # an opened course looked at and closed is silent.
-            if self._is_dirty() and not messagebox.askyesno(
-                    "Discard course queue?",
-                    self._discard_message("Closing this window"),
-                    parent=window):
+            # Closing prompts only when work would be lost
+            # (Proposals 0036/0042): a persisted fresh queue and
+            # a clean opened course close silently; a pending
+            # write is retried first and kept if still failing.
+            if not self._confirm_close(window):
                 return "break"
             self.save_window_geometry()
             window.destroy()
@@ -755,8 +1322,17 @@ class CourseBuilder:
         window.focus_force()
         self._placement.record_opening(window)
 
-        self._refresh_preview()  # the preview shows even with an empty queue
-        self.add_selected()
+        if not self._queue_persistence_enabled():
+            self._refresh_preview()  # the preview shows even with an empty queue
+            self.add_selected()
+            return
+        note = self._restore_saved_queue()
+        # Render under the seam baseline the restore set, so
+        # opening is never itself a settings save, then put
+        # the restore note where an add report would land.
+        self.refresh_queue()
+        if note:
+            self._set_dialog_status(note)
 
     @staticmethod
     def _kept_entries_and_selection(entries, selected, keep):
@@ -816,6 +1392,87 @@ class CourseBuilder:
         if update is not None:
             update()
 
+    def _heal_last_removal(self, library_rows):
+        """Re-resolve the undo snapshot against a new library.
+
+        A removed placeholder whose chart returned comes back
+        healed, a removed ordinary row takes the refreshed
+        display fields of its exact-identity library row
+        (settings and queue id carried), and a row whose
+        identity is gone returns as it was, so Undo never
+        restores pre-reload details (Proposal 0042).
+        """
+        if not self._last_removal:
+            return
+        indices = [index for index, _row in self._last_removal]
+        rows = [row for _index, row in self._last_removal]
+        healed = heal_queue_placeholders(rows, library_rows)
+        by_identity = {}
+        for library_row in library_rows:
+            by_identity.setdefault(
+                chart_identity(library_row),
+                library_row)
+        resolved = []
+        for original, row in zip(rows, healed):
+            if original.get("_restored_placeholder") \
+                    or original.get("_course_entry") is not None \
+                    or self._is_created_special(original):
+                resolved.append(row)
+                continue
+            match = by_identity.get(
+                chart_identity(original))
+            if match is None:
+                resolved.append(row)
+                continue
+            refreshed = dict(match)
+            refreshed.pop("_restored_placeholder", None)
+            refreshed.pop("_special_entry", None)
+            refreshed.pop("_course_entry", None)
+            if "_entry_settings" in original:
+                refreshed["_entry_settings"] = \
+                    original["_entry_settings"]
+            else:
+                refreshed.pop("_entry_settings", None)
+            if "_queue_id" in original:
+                refreshed["_queue_id"] = original["_queue_id"]
+            else:
+                refreshed.pop("_queue_id", None)
+            resolved.append(refreshed)
+        self._last_removal = list(zip(indices, resolved))
+
+    def _placeholder_healing_note(self, before):
+        """Status text for placeholders after a reload.
+
+        The remaining unmatched count — including when none
+        healed, since the reload is when the count first
+        becomes knowable if restore ran before any load — or
+        the matched note when all healed, so a restore-time
+        count does not stay on screen after the library
+        arrives (PR #427 panel). A still-pending write's
+        failure note rides along: the reload seam does not
+        retry an unchanged record, and this status must not
+        silently replace the failure warning.
+        """
+        if not before:
+            return None
+        remaining = sum(
+            1 for row in self.entries
+            if row.get("_restored_placeholder"))
+        if not remaining:
+            note = "Restored entries matched to the library."
+        else:
+            note = (
+                f"{remaining} "
+                f"entr{'y' if remaining == 1 else 'ies'} "
+                "could not be matched to the library.")
+        pending = self._queue_pending_state()
+        if pending is not None:
+            error = getattr(self, "_queue_pending_error", "")
+            if error:
+                note += " " + self._queue_failure_note(
+                    pending[1], error)
+        return note
+
     def on_library_reloaded(self):
         """Ask what to do with the queue after the main window loads a fresh library.
 
@@ -825,7 +1482,8 @@ class CourseBuilder:
         can be rebuilt from the new library. Called by LibraryApp after a load;
         does nothing unless the dialog is open. With an empty queue there is
         nothing to ask about, but a removal remembered for Undo remove still holds
-        rows from the previous library, so it is forgotten here.
+        rows from the previous library, so it is forgotten here. Restored
+        placeholder rows heal first and are never asked about (Proposal 0042).
 
         With a document open (Proposal 0036) the node-carrying entries
         are file text, not library rows: they re-resolve silently,
@@ -841,51 +1499,92 @@ class CourseBuilder:
         if getattr(self, "_document", None) is not None:
             self._reload_with_document()
             return
-        concrete = [row for row in self.entries
-                    if row.get("_course_entry") is None
+        # Placeholders retry first, healed or not, and are
+        # excluded from the prompt by position — healing
+        # clears the flag, so remember which rows they were
+        # before it runs (Proposal 0042). They just matched
+        # the new library or are still waiting for it; neither
+        # is a previous-library chart the prompt exists for.
+        library_rows = self._library_rows()
+        placeholder_at = {
+            index for index, row in enumerate(self.entries)
+            if row.get("_restored_placeholder")}
+        self.entries = heal_queue_placeholders(
+            self.entries, library_rows)
+        concrete = [row for index, row in enumerate(self.entries)
+                    if index not in placeholder_at
+                    and row.get("_course_entry") is None
                     and not self._is_created_special(row)]
         if not concrete:
-            # No prompt; undo must not bring back previous-
-            # library rows, and the refresh still runs so a
-            # pack-vanished note can appear (Proposal 0041).
-            self._last_removal = None
+            # No prompt. With only specials and placeholders
+            # queued, the undo snapshot heals instead of being
+            # forgotten; an empty queue still forgets it, as
+            # before. The refresh runs either way, so a
+            # pack-vanished note can appear (Proposal 0041)
+            # and a healed placeholder reports through the seam.
+            if self.entries:
+                self._heal_last_removal(library_rows)
+            else:
+                self._last_removal = None
             self.refresh_queue(self._selected_indices())
+            note = self._placeholder_healing_note(
+                len(placeholder_at))
+            if note:
+                self._set_dialog_status(note)
             return
         queued = len(concrete)
         has_special = any(self._is_created_special(row)
                           for row in self.entries)
+        kept = []
+        if has_special:
+            kept.append("Special entries are kept.")
+        if placeholder_at:
+            kept.append(
+                "Restored placeholder entries are kept.")
         question = (
             "Clear the queued chart(s) so they can be rebuilt "
             "from the reloaded library?")
-        if has_special:
-            question = (
-                "Clear the queued chart(s) so they can be "
-                "rebuilt from the reloaded library? Special "
-                "entries are kept.")
+        if kept:
+            question += " " + " ".join(kept)
+        # Either answer is a first user change for held rows
+        # and reports the resulting queue (Proposal 0042).
         if messagebox.askyesno(
                 "Library reloaded",
                 f"The library was reloaded while a course is being built. The {queued} queued "
                 "chart(s) came from the previous library and may no longer match it.\n\n"
                 + question,
                 parent=self.window):
-            self.entries, selected = \
-                self._kept_entries_and_selection(
-                    self.entries, self._selected_indices(),
-                    lambda row: row.get("_course_entry")
-                    is not None
-                    or self._is_created_special(row))
+            selected_before = self._selected_indices()
+            entries = []
+            selected = []
+            for index, row in enumerate(self.entries):
+                if index in placeholder_at \
+                        or row.get("_course_entry") is not None \
+                        or self._is_created_special(row):
+                    if index in selected_before:
+                        selected.append(len(entries))
+                    entries.append(row)
+            self.entries = entries
             self._last_removal = None  # the remembered removal belonged to the cleared queue
-            if not has_special:
+            if not has_special and not placeholder_at:
                 self._detach_document()
+            self._note_queue_mutation()
             self.refresh_queue(selected)
         else:
             # Keeping the queue still refreshes (Proposal 0035), so
             # entries the reload made stale show in the preview at
             # once, with the selection preserved; the remembered
-            # removal stays undoable, as before.
+            # removal heals against the new library and stays
+            # undoable (Proposal 0042).
+            self._heal_last_removal(library_rows)
+            self._note_queue_mutation()
             self.refresh_queue(self._selected_indices())
+        note = self._placeholder_healing_note(
+            len(placeholder_at))
+        if note:
+            self._set_dialog_status(note)
 
-    def _reresolve_queue(self, rows, index):
+    def _reresolve_queue(self, rows, index, library_rows=()):
         """One queue re-resolved against a library index.
 
         Node rows re-resolve through resolve_course_entries with
@@ -896,7 +1595,14 @@ class CourseBuilder:
         current queue, the saved baseline queue, and every
         recorded Apply queue all pass through here on reload, so
         they are read under exactly the same rules (0039 stage 2).
+        Flagged placeholder rows saved into the course heal here
+        too (Proposal 0042), in every queue alike, so baseline
+        and current heal under the same library and a reload
+        alone warns about nothing; a heal that respells the
+        Course path or Difficulty changes the serialized
+        document, which is what marks it dirty.
         """
+        rows = heal_queue_placeholders(rows, library_rows)
         nodes = [row["_course_entry"] for row in rows
                  if row.get("_course_entry") is not None]
         saved_settings = {
@@ -950,8 +1656,16 @@ class CourseBuilder:
         applies = getattr(self, "_effect_baseline_applies", [])
         # One library index for every queue this reload
         # re-resolves, however many Apply records replay.
-        index = course_library_index(self._library_rows())
-        entries = self._reresolve_queue(self.entries, index)
+        library_rows = self._library_rows()
+        index = course_library_index(library_rows)
+        # Remember the placeholder positions before healing
+        # clears their flags: they are excluded from the
+        # node-less prompt below (Proposal 0042).
+        placeholder_at = {
+            position for position, row in enumerate(self.entries)
+            if row.get("_restored_placeholder")}
+        entries = self._reresolve_queue(
+            self.entries, index, library_rows)
         newly_unresolved = 0
         newly_resolved = 0
         for old_row, new_row in zip(self.entries, entries):
@@ -967,16 +1681,16 @@ class CourseBuilder:
         if self._document is not None:
             if baseline is not None and saved_rows is not None:
                 new_saved_rows = self._reresolve_queue(
-                    saved_rows, index)
+                    saved_rows, index, library_rows)
                 new_baseline = effect_snapshot(
                     self._document, new_saved_rows, saved_details)
                 new_applies = []
                 for kind, before_rows, before_details, \
                         after_rows, after_details in applies:
                     new_before = self._reresolve_queue(
-                        before_rows, index)
+                        before_rows, index, library_rows)
                     new_after = self._reresolve_queue(
-                        after_rows, index)
+                        after_rows, index, library_rows)
                     adjust = (adjust_effect_baseline
                               if kind == "details"
                               else adjust_entry_effect_baseline)
@@ -1021,11 +1735,14 @@ class CourseBuilder:
             self._effect_baseline_details = saved_details
             self._effect_baseline_applies = new_applies
         self.entries = entries
-        # Created special entries are not previous-library
-        # charts: the question counts, and the removal filter
-        # removes, only concrete node-less rows (Proposal 0041).
-        node_less = [row for row in self.entries
-                     if row.get("_course_entry") is None
+        # Created special entries and restored placeholders
+        # are not previous-library charts: the question counts,
+        # and the removal filter removes, only concrete
+        # node-less rows (Proposals 0041/0042).
+        node_less = [row for position, row
+                     in enumerate(self.entries)
+                     if position not in placeholder_at
+                     and row.get("_course_entry") is None
                      and not self._is_created_special(row)]
         has_opened = any(row.get("_course_entry") is not None
                          for row in self.entries)
@@ -1036,10 +1753,17 @@ class CourseBuilder:
             kept.append("the opened course entries")
         if has_special:
             kept.append("the special entries")
+        if placeholder_at:
+            kept.append("the restored placeholder entries")
         if kept:
+            if len(kept) > 2:
+                kept_text = (", ".join(kept[:-1])
+                             + f", and {kept[-1]}")
+            else:
+                kept_text = " and ".join(kept)
             removal_question = (
                 "Remove those chart(s), keeping "
-                + " and ".join(kept) + "?")
+                + kept_text + "?")
         else:
             # Saved-new queue: no opened entries to keep, and the
             # file stays attached either way.
@@ -1053,14 +1777,21 @@ class CourseBuilder:
                 "previous library and may no longer match it.\n\n"
                 + removal_question,
                 parent=self.window):
-            self.entries, selected = \
-                self._kept_entries_and_selection(
-                    self.entries, selected,
-                    lambda row: row.get("_course_entry")
-                    is not None
-                    or self._is_created_special(row))
+            kept_entries = []
+            kept_selected = []
+            for position, row in enumerate(self.entries):
+                if position in placeholder_at \
+                        or row.get("_course_entry") is not None \
+                        or self._is_created_special(row):
+                    if position in selected:
+                        kept_selected.append(len(kept_entries))
+                    kept_entries.append(row)
+            self.entries = kept_entries
+            selected = kept_selected
         self.refresh_queue(selected)
-        if newly_unresolved or newly_resolved:
+        healing_note = self._placeholder_healing_note(
+            len(placeholder_at))
+        if newly_unresolved or newly_resolved or healing_note:
             parts = []
             if newly_unresolved:
                 parts.append(
@@ -1070,6 +1801,13 @@ class CourseBuilder:
             if newly_resolved:
                 parts.append(
                     f"{newly_resolved} newly resolved")
+            if healing_note:
+                clause = healing_note.rstrip(".")
+                if parts:
+                    # A clause after "; " reads lowercase; as
+                    # the whole status it keeps its capital.
+                    clause = clause[0].lower() + clause[1:]
+                parts.append(clause)
             self._set_dialog_status("; ".join(parts) + ".")
 
     def confirm_discard_for_app_exit(self):
@@ -1081,15 +1819,39 @@ class CourseBuilder:
         queue lives. Returns True when quitting may proceed — the dialog is
         closed, nothing is dirty, or the user agrees to discard it
         (Proposal 0036: a clean opened course quits silently).
+
+        With queue persistence (Proposal 0042) the title flushes
+        and a pending write retries even when the builder window
+        is already closed — that state is exactly what the old
+        early return would abandon — and only an agreed exit
+        drops it, after both the unsaved-work question and the
+        pending-write question have been asked. With the window
+        closed, only the pending question runs, parented to the
+        still-live main window: closing already settled the
+        dirty-document question, and the builder object still
+        carries that discarded state.
         """
-        if self.window is None or not self.window.winfo_exists():
-            return True
-        if not self._is_dirty():
-            return True
-        return messagebox.askyesno(
-            "Discard course queue?",
-            self._discard_message("Quitting the app"),
-            parent=self.window)
+        self._flush_title_report()
+        window_open = self.window is not None \
+            and self.window.winfo_exists()
+        self._retry_pending_queue()
+        if window_open and self._is_dirty() \
+                and not messagebox.askyesno(
+                    "Discard course queue?",
+                    self._discard_message("Quitting the app"),
+                    parent=self.window):
+            return False
+        if self._queue_pending_state() is not None:
+            parent = self.window if window_open else getattr(
+                    self, "parent", None)
+            if not messagebox.askyesno(
+                    "Course queue not saved yet",
+                    self._pending_exit_message(), parent=parent):
+                return False
+            # Only this agreed exit drops the pending write.
+            self._queue_pending = None
+            self._queue_pending_error = ""
+        return True
 
     def save_window_geometry(self):
         """Remember the dialog's place if the owner moved or resized it (issue #25).
@@ -1109,6 +1871,7 @@ class CourseBuilder:
             added += 1
         if added:
             self._last_removal = None  # the queue changed, so the remembered positions no longer apply
+            self._note_queue_mutation()
             self.refresh_queue()
 
     def _append_rows(self, rows):
@@ -1117,6 +1880,7 @@ class CourseBuilder:
         if rows:
             self.entries.extend(rows)
             self._last_removal = None  # the queue changed, so positions no longer apply
+            self._note_queue_mutation()
         self.refresh_queue()
 
     def _confirm_bulk_add(self, count, description):
@@ -1678,11 +2442,16 @@ class CourseBuilder:
         rows = self._prepare_added_rows([row])
         self.entries.extend(rows)
         self._last_removal = None  # positions no longer apply
+        self._note_queue_mutation()
         self.refresh_queue([len(self.entries) - 1])
         self._set_dialog_status(report)
         return None
 
     def refresh_queue(self, selected_indices=None):
+        # A queue-save failure note stored for the next status
+        # belongs to the mutation that just refreshed; a new
+        # refresh supersedes it (Proposal 0042).
+        self._queue_status_note = None
         selected_indices = selected_indices or []
         valid = [index for index in selected_indices if 0 <= index < len(self.entries)]
         if self.tree is not None:
@@ -1701,6 +2470,9 @@ class CourseBuilder:
                 self.tree.see(str(valid[0]))
         self._refresh_preview()
         self._tint.reset(str(index) for index in valid)
+        # The mutation seam reports after refreshing, so the
+        # preview the user sees is the queue being saved.
+        self._seam_report_queue()
 
     def _refresh_preview(self):
         """Recompute the summary line and validation preview (Proposal 0035).
@@ -1719,7 +2491,7 @@ class CourseBuilder:
         for row in self.entries:
             try:
                 meters.append(float(row.get("Meter")))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 pass  # a missing or unreadable meter is simply not counted
         if meters:
             def show(value):
@@ -1732,7 +2504,11 @@ class CourseBuilder:
         labels = getattr(self, "_preview_labels", [])
         if not labels:
             return
-        issues = list(validate_queue(self.entries, self._library_rows()))
+        library_rows = self._library_rows()
+        library_loaded = self._library_loaded()
+        issues = list(validate_queue(
+            self.entries, library_rows,
+            library_loaded=library_loaded))
         if getattr(self, "_document", None) is not None \
                 and getattr(self, "_effect_baseline", None) is not None:
             warning = effect_warning(
@@ -1757,8 +2533,36 @@ class CourseBuilder:
                            else ("", theme.TEXT_MUTED))
             label.configure(text=text, fg=color)
 
-    def _set_dialog_status(self, text):
-        """Put an add report in the dialog's capped status box."""
+    def _set_dialog_status(self, text, _append_queue_note=True):
+        """Put an add report in the dialog's capped status box.
+
+        A queue-save failure from the refresh seam is appended
+        to the next status a mutation path sets, so the add
+        report cannot overwrite it (Proposal 0042). While a
+        write is still pending, every later status carries
+        the failure note too: a no-save status (a cancelled
+        bulk add, "no charts match") must not silently
+        replace the warning (PR #427 panel). A status that
+        already carries the warning in restore-time words
+        ("not been saved yet", "could not be removed yet")
+        is left as it stands, so reopening does not say it
+        twice.
+        """
+        if _append_queue_note:
+            note = getattr(self, "_queue_status_note", None)
+            self._queue_status_note = None
+            if note and note not in text:
+                text = f"{text} {note}" if text else note
+            pending = self._queue_pending_state()
+            error = getattr(self, "_queue_pending_error", "")
+            if pending is not None and error \
+                    and "not been saved yet" not in text \
+                    and "could not be removed yet" not in text:
+                failure = self._queue_failure_note(
+                    pending[1], error)
+                if failure not in text:
+                    text = (f"{text} {failure}"
+                            if text else failure)
         if getattr(self, "_dialog_status_var", None) is not None:
             self._dialog_status_var.set(text)
         widget = getattr(self, "_status_text", None)
@@ -1840,6 +2644,7 @@ class CourseBuilder:
         # slid into the first removed slot, or the new last entry when the tail was
         # removed. An emptied queue selects nothing.
         keep = min(indices[-1], len(self.entries) - 1)
+        self._note_queue_mutation()
         self.refresh_queue([keep] if keep >= 0 else [])
 
     def _undo_on_key(self, _event=None):
@@ -1862,6 +2667,7 @@ class CourseBuilder:
             self.entries.insert(index, row)
             restored.append(index)
         self._last_removal = None
+        self._note_queue_mutation()
         self.refresh_queue(restored)
 
     def move_entry(self, direction):
@@ -1883,6 +2689,7 @@ class CourseBuilder:
                     moving.add(index + 1)
         if sorted(moving) != selected_before:
             self._last_removal = None  # entries moved, so the remembered positions no longer apply
+            self._note_queue_mutation()
         self.refresh_queue(sorted(moving))
 
     def _popup_move_menu(self):
@@ -1941,6 +2748,7 @@ class CourseBuilder:
             self.entries.insert(index + 1, copied)
         copies = [index + 1 + rank for rank, index in enumerate(selected)]
         self._last_removal = None  # the queue changed, so positions no longer apply
+        self._note_queue_mutation()
         self.refresh_queue(copies)
 
     def move_to_end(self, top):
@@ -1963,6 +2771,7 @@ class CourseBuilder:
             return
         self.entries = moved
         self._last_removal = None  # entries moved, so positions no longer apply
+        self._note_queue_mutation()
         start = 0 if top else len(rest)
         self.refresh_queue(list(range(start, start + len(block))))
 
@@ -1995,9 +2804,17 @@ class CourseBuilder:
         if getattr(self, "_document", None) is not None:
             self._detach_document()
             # Clear-detach resets the details; the title keeps its
-            # text, as today (Proposal 0037, settled divergence).
+            # text, as today (Proposal 0037, settled divergence),
+            # and that title becomes the fresh record (0042).
             self._details = CourseDetails()
+        # Clearing fresh entries leaves title/details and their
+        # record standing; clearing only held rows reports
+        # only what remains, which the seam's skip-equal rule
+        # leaves unwritten (Proposal 0042).
+        self._note_queue_mutation()
         self.refresh_queue()
+        # The report above already carried the current title.
+        self._cancel_title_debounce()
 
     def validate(self, title=None, prompt_always=False):
         """Save-time validation (Proposals 0035 and 0036).
@@ -2193,6 +3010,7 @@ class CourseBuilder:
             self._effect_baseline = new_baseline
             self._effect_baseline_applies = applies
         self._details = details
+        self._note_queue_mutation()
         self.refresh_queue()
 
     def open_course_details(self):
@@ -2471,6 +3289,7 @@ class CourseBuilder:
             self._effect_baseline = new_baseline
             self._effect_baseline_applies = applies
         self.entries[index] = row
+        self._note_queue_mutation()
         self.refresh_queue([index])
         if self.tree is not None:
             self.tree.focus_set()
@@ -3011,17 +3830,28 @@ class CourseBuilder:
         self._details_vars[field].set(relative)
 
     def new_course(self):
-        """Detach from the open file and start fresh (Proposal 0036)."""
+        """Detach from the open file and start fresh (Proposal 0036).
+
+        The held flag clears only on success, and the record
+        clears explicitly rather than through the seam: after
+        a restored title-only record pre-populates held rows,
+        a seam-silent reset would leave the old title to
+        restore at next open (Proposal 0042).
+        """
         if not self._confirm_discard("Starting a new course"):
             return
         self.entries = []
         self._last_removal = None
-        if self.title_var is not None:
-            self.title_var.set("")
+        self._set_title_programmatic("")
         self._detach_document()
         self._details = CourseDetails()
+        self._queue_held = False
+        error = self._explicit_clear_queue()
         self.refresh_queue()
-        self._set_dialog_status("New course.")
+        report = "New course."
+        if error:
+            report += " " + self._queue_failure_note(None, error)
+        self._set_dialog_status(report)
 
     def _courses_initialdir(self):
         """The resolved courses folder, for picker starting folders.
@@ -3132,14 +3962,20 @@ class CourseBuilder:
         rows = resolve_course_entries(nodes, self._library_rows())
         if not self._confirm_discard("Opening this course"):
             return
+        # Opening consumes the saved queue: the explicit clear
+        # reports after the confirmation and before the
+        # document attaches, since the seam does nothing once
+        # a document is open (Proposal 0042). A failed clear
+        # stays pending and the opened course proceeds.
+        self._queue_held = False
+        clear_error = self._explicit_clear_queue()
         self._document = document
         self._details = document.details
         self.entries = rows
         self._last_removal = None
         self._next_identity = max(
             [node.entry_id for node in nodes], default=-1) + 1
-        if self.title_var is not None:
-            self.title_var.set(document.title)
+        self._set_title_programmatic(document.title)
         self._rebaseline(data, path)
         self.refresh_queue()
         unresolved = sum(
@@ -3150,6 +3986,9 @@ class CourseBuilder:
         if unresolved:
             report += (f" {unresolved} could not be matched to the "
                        "library.")
+        if clear_error:
+            report += " " + self._queue_failure_note(
+                None, clear_error)
         self._set_dialog_status(report)
 
     def save_course(self):
@@ -3285,6 +4124,17 @@ class CourseBuilder:
             messagebox.showerror(
                 "Could not save course", str(exc), parent=self.window)
             return
+        # Saving a fresh queue consumes the saved record: the
+        # explicit clear reports after the file write and
+        # before the document shell attaches (the position-0
+        # fold and queue-id assignment below are document
+        # state, never encoded). Save-as from a document has
+        # no record to clear (Proposal 0042).
+        self._cancel_title_debounce()
+        self._queue_held = False
+        clear_error = ""
+        if getattr(self, "_document", None) is None:
+            clear_error = self._explicit_clear_queue()
         folded = False
         if getattr(self, "_document", None) is None:
             document, _nodes = parse_course_document(data)
@@ -3310,10 +4160,18 @@ class CourseBuilder:
         self.refresh_queue()
         self._status.set(
             f"Saved course with {len(self.entries)} charts to {path}")
+        dialog_report = ""
         if folded:
-            self._set_dialog_status(
+            dialog_report = (
                 "The first entry's time bonus is now the "
                 "course time bonus.")
+        if clear_error:
+            note = self._queue_failure_note(None, clear_error)
+            dialog_report = (
+                f"{dialog_report} {note}" if dialog_report
+                else note)
+        if dialog_report:
+            self._set_dialog_status(dialog_report)
         messagebox.showinfo(
             "Course saved",
             f"Saved {title} with {len(self.entries)} charts.\n\n{path}",
@@ -3405,5 +4263,18 @@ class CourseBuilder:
             return
 
         self._status.set(f"Appended {len(self.entries)} charts to {path}")
+        # Append consumes nothing and reports nothing for an
+        # already-persisted queue — healed spellings stay
+        # unrewritten — but a successful append is the first
+        # user change for held rows and persists them whole
+        # (Proposal 0042).
+        if getattr(self, "_queue_held", False) \
+                and self._queue_persistence_working():
+            self._queue_held = False
+            self._cancel_title_debounce()
+            error = self._report_current_queue()
+            if error:
+                self._set_dialog_status(
+                    self._queue_failure_note(object(), error))
         messagebox.showinfo("Course updated", f"Appended {len(self.entries)} charts.\n\n{path}",
                             parent=self.window)
