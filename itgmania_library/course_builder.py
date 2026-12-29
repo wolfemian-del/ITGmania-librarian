@@ -358,9 +358,11 @@ class CourseBuilder:
 
         Remove/Undo/Duplicate set no status of their own, so a
         "could not save yet" note would otherwise stay on
-        screen after a later report succeeds (PR #427 panel).
-        The note is the status tail wherever it was appended,
-        so keeping the text before it keeps any add report.
+        screen after a later report succeeds (PR #427 panel);
+        the restore-time "not been saved yet" variants are
+        the same warning in other words. The note is the
+        status tail wherever it was appended, so keeping the
+        text before the earliest marker keeps any add report.
         """
         self._queue_status_note = None
         var = getattr(self, "_dialog_status_var", None)
@@ -372,17 +374,20 @@ class CourseBuilder:
             return
         if not isinstance(text, str):
             return
-        for marker in ("Could not save the course queue yet",
-                       "Could not remove the saved course "
-                       "queue yet",
-                       "The saved course queue could not be "
-                       "removed yet"):
-            index = text.find(marker)
-            if index >= 0:
-                self._set_dialog_status(
-                    text[:index].rstrip(),
-                    _append_queue_note=False)
-                return
+        markers = ("Could not save the course queue yet",
+                   "Could not remove the saved course "
+                   "queue yet",
+                   "The saved course queue could not be "
+                   "removed yet",
+                   "It has not been saved yet",
+                   "The restored queue has not been "
+                   "saved yet")
+        indices = [text.find(marker) for marker in markers]
+        indices = [index for index in indices if index >= 0]
+        if indices:
+            self._set_dialog_status(
+                text[:min(indices)].rstrip(),
+                _append_queue_note=False)
 
     def _report_current_queue(self):
         """Report the fresh queue as it stands; "" or the error."""
@@ -1798,7 +1803,11 @@ class CourseBuilder:
                     f"{newly_resolved} newly resolved")
             if healing_note:
                 clause = healing_note.rstrip(".")
-                parts.append(clause[0].lower() + clause[1:])
+                if parts:
+                    # A clause after "; " reads lowercase; as
+                    # the whole status it keeps its capital.
+                    clause = clause[0].lower() + clause[1:]
+                parts.append(clause)
             self._set_dialog_status("; ".join(parts) + ".")
 
     def confirm_discard_for_app_exit(self):
@@ -2529,13 +2538,28 @@ class CourseBuilder:
 
         A queue-save failure from the refresh seam is appended
         to the next status a mutation path sets, so the add
-        report cannot overwrite it (Proposal 0042).
+        report cannot overwrite it (Proposal 0042). While a
+        write is still pending, every later status carries
+        the failure note too: a no-save status (a cancelled
+        bulk add, "no charts match") must not silently
+        replace the warning (PR #427 panel). A status that
+        already carries the warning in restore-time words
+        ("not been saved yet") is left as it stands.
         """
         if _append_queue_note:
             note = getattr(self, "_queue_status_note", None)
             self._queue_status_note = None
             if note and note not in text:
                 text = f"{text} {note}" if text else note
+            pending = self._queue_pending_state()
+            error = getattr(self, "_queue_pending_error", "")
+            if pending is not None and error \
+                    and "not been saved yet" not in text:
+                failure = self._queue_failure_note(
+                    pending[1], error)
+                if failure not in text:
+                    text = (f"{text} {failure}"
+                            if text else failure)
         if getattr(self, "_dialog_status_var", None) is not None:
             self._dialog_status_var.set(text)
         widget = getattr(self, "_status_text", None)

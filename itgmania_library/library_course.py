@@ -1408,9 +1408,11 @@ def validate_queue(entries: list[dict],
 # it, decode_course_queue restores it against the library, and
 # heal_queue_placeholders re-resolves placeholder rows whenever
 # a library (re)load gives them another chance to match. The
-# encoder never writes a record the decoder would reject: text
-# fields are stringified, a display Meter/Time that is not a
-# finite non-bool number is written as "", and a node-carrying
+# encoder never writes a record the decoder would reject:
+# selector identity fields keep only strings (a scalar blanks),
+# other text fields are stringified, a display Meter/Time that
+# is not a finite non-bool number is written as "", and a
+# node-carrying
 # or invalid special row is refused outright. Details and entry
 # settings arrive only from their dialogs or this decoder, both
 # of which validate them, so they need no normalization here.

@@ -5221,6 +5221,72 @@ class CourseBuilderQueuePersistenceTests(unittest.TestCase):
         self.assertIsNone(builder._queue_pending)
         self.assertEqual(self._status(builder), "New course.")
 
+    def test_pending_failure_survives_no_save_statuses(self):
+        alpha, beta = _open_library()
+        saved = self._record("", [alpha])
+        builder = self._make(saved, library=_open_library())
+        self._open(builder)
+        builder._test_reporter.failing = True
+        builder._test_state["selected"] = [beta]
+        builder.add_selected()
+        self.assertEqual(builder._queue_pending[0], "record")
+        # Later statuses that save nothing must not silently
+        # replace the warning while the write is pending.
+        for text in ("Added 0 charts (cancelled).",
+                     "No charts match the filter."):
+            builder._set_dialog_status(text)
+            status = self._status(builder)
+            self.assertIn(text, status)
+            self.assertIn(
+                "Could not save the course queue yet", status)
+            self.assertIsNotNone(builder._queue_pending)
+        # Once saving recovers, the warning clears and later
+        # statuses stand alone again.
+        builder._test_reporter.failing = False
+        builder.tree.selection.return_value = ("0",)
+        builder.duplicate_entries()
+        self.assertIsNone(builder._queue_pending)
+        self.assertNotIn("Could not save", self._status(builder))
+        builder._set_dialog_status("Added 0 charts (cancelled).")
+        self.assertEqual(self._status(builder),
+                         "Added 0 charts (cancelled).")
+
+    def test_not_saved_yet_clears_when_saving_recovers(self):
+        # Entries variant: "It has not been saved yet."
+        builder = self._pending_record_builder()
+        reporter = builder._test_reporter
+        self._close(builder, answers=True)
+        self._open(builder)
+        self.assertIn("It has not been saved yet.",
+                      self._status(builder))
+        reporter.failing = False
+        builder.tree.selection.return_value = ("0",)
+        builder.duplicate_entries()
+        self.assertIsNone(builder._queue_pending)
+        self.assertNotIn("not been saved yet",
+                         self._status(builder))
+        # Title-only variant under held rows: "The restored
+        # queue has not been saved yet."
+        alpha, beta = _open_library()
+        builder = self._make(library=_open_library())
+        self._open(builder)
+        builder._test_reporter.failing = True
+        builder.title_var.set("Mine")
+        builder._flush_title_report()
+        self._close(builder, answers=True)
+        builder._test_state["selected"] = [alpha]
+        self._open(builder)
+        self.assertTrue(builder._queue_held)
+        self.assertIn(
+            "The restored queue has not been saved yet.",
+            self._status(builder))
+        builder._test_reporter.failing = False
+        builder._test_state["selected"] = [beta]
+        builder.add_selected()
+        self.assertIsNone(builder._queue_pending)
+        self.assertNotIn("not been saved yet",
+                         self._status(builder))
+
     def test_large_meter_preview_does_not_block_the_save(self):
         alpha, _beta = _open_library()
         row = {**alpha, "Meter": 10 ** 400}
@@ -6052,6 +6118,27 @@ class CourseBuilderQueuePersistenceTests(unittest.TestCase):
                         builder.save_course()
                     self.assertIn(line, path.read_bytes())
                     self.assertFalse(builder._is_dirty())
+
+    def test_document_healing_note_keeps_its_capital(self):
+        # A heal with no newly resolved/unresolved entries:
+        # the healing note is the whole status, so it must
+        # not be lowercased as if it followed "; ".
+        missing = {"Pack": "Pack", "Title": "Missing",
+                   "Type": "dance-single",
+                   "Difficulty": "Hard", "Meter": "11",
+                   "Time": 90,
+                   "Course path": "Pack/Missing", "Chart": ""}
+        with tempfile.TemporaryDirectory() as directory:
+            builder, _path = self._saved_placeholder_builder(
+                directory)
+            builder._test_state["library"] = [missing]
+            mock_mb = self._reload(builder, answer=True)
+            mock_mb.askyesno.assert_not_called()
+            self.assertFalse(builder.entries[0].get(
+                "_restored_placeholder"))
+            self.assertEqual(
+                self._status(builder),
+                "Restored entries matched to the library.")
 
     def test_document_reload_prompt_names_placeholders(self):
         _alpha, beta = _open_library()

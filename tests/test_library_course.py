@@ -3300,7 +3300,7 @@ class QueuePersistenceRecordTests(unittest.TestCase):
             (entries[1]["meter"], entries[1]["time"]),
             (1e300, 1e300))
         # A string meter and a bool time are not numbers the
-        # shared rule accepts; text fields are stringified.
+        # shared rule accepts; display text fields stringify.
         self.assertEqual(
             (entries[2]["meter"], entries[2]["time"],
              entries[2]["pack"], entries[2]["chart"]),
