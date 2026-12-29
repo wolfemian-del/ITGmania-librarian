@@ -2823,6 +2823,18 @@ class SelectorMisreadTests(unittest.TestCase):
             issues[0].message,
             "2 entries are malformed entries the game "
             "drops (1 #SONG, 1 #SONGSELECT).")
+        # The #SONG-only plural wording is pinned too.
+        raw = (b"#COURSE:T;\n#SONG:#Pack/Song:Medium:;\n"
+               b"#SONG:#Pack/Other:Hard:;\n")
+        _document, rows = _open(raw)
+        issues = data.validate_queue(rows, _library())
+        message = next(
+            issue.message for issue in issues
+            if issue.kind == "malformed-entries")
+        self.assertEqual(
+            message,
+            "2 entries are malformed entries "
+            "the game drops.")
 
 
 class SpecialEntryTests(unittest.TestCase):

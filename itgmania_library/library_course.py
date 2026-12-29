@@ -937,9 +937,11 @@ def _concrete_selector_error(path) -> str | None:
             "pack name starts with '#', which the game "
             "misreads at the start of an entry and drops, "
             "so the chosen song would not play. To save "
-            "this chart, rename the pack folder, reload "
-            "the library, then remove this entry and add "
-            "the chart again.")
+            "this chart, rename the pack folder, start "
+            "ITGmania so it picks up the new name, choose "
+            "Load / refresh here, then remove this entry "
+            "and add the chart again from the new name "
+            "(the old name may still be listed).")
     if path.startswith(
             ("BEST", "WORST", "GRADEBEST", "GRADEWORST")):
         return (
@@ -948,17 +950,22 @@ def _concrete_selector_error(path) -> str | None:
             "(BEST, WORST, GRADEBEST, or GRADEWORST), so "
             "the game would read the entry as a ranked "
             "pick, not the chosen song. To save this "
-            "chart, rename the pack folder, reload the "
-            "library, then remove this entry and add the "
-            "chart again.")
+            "chart, rename the pack folder, start "
+            "ITGmania so it picks up the new name, choose "
+            "Load / refresh here, then remove this entry "
+            "and add the chart again from the new name "
+            "(the old name may still be listed).")
     if path.endswith("*"):
         return (
             f'"{path}" cannot be saved into a course: it '
             "ends with '*', so the game would read the "
             "entry as a random pick, not the chosen song. "
             "To save this chart, rename the song or pack "
-            "folder, reload the library, then remove this "
-            "entry and add the chart again.")
+            "folder, start ITGmania so it picks up the "
+            "new name, choose Load / refresh here, then "
+            "remove this entry and add the chart again "
+            "from the new name (the old name may still be "
+            "listed).")
     return None
 
 
