@@ -1126,11 +1126,11 @@ class CourseEffectWarningTests(unittest.TestCase):
                     snapshot[("entry", 1)][1], ())
                 issues = data.validate_queue(rows, _library())
                 kinds = [issue.kind for issue in issues]
-                self.assertIn("invalid-criteria", kinds)
+                self.assertIn("malformed-entries", kinds)
                 self.assertNotIn("criteria", kinds)
                 message = next(
                     issue.message for issue in issues
-                    if issue.kind == "invalid-criteria")
+                    if issue.kind == "malformed-entries")
                 self.assertIn("malformed #SONGSELECT", message)
                 self.assertIn("game drops", message)
 
@@ -1148,10 +1148,10 @@ class CourseEffectWarningTests(unittest.TestCase):
         kinds = [issue.kind for issue in issues]
         self.assertIn("duplicates", kinds)
         self.assertIn("stale", kinds)
-        self.assertIn("invalid-criteria", kinds[:2])
+        self.assertIn("malformed-entries", kinds[:2])
         message = next(
             issue.message for issue in issues
-            if issue.kind == "invalid-criteria")
+            if issue.kind == "malformed-entries")
         self.assertEqual(
             message,
             "1 entry is a malformed #SONGSELECT entry "
@@ -1165,7 +1165,7 @@ class CourseEffectWarningTests(unittest.TestCase):
         issues = data.validate_queue(rows, _library())
         message = next(
             issue.message for issue in issues
-            if issue.kind == "invalid-criteria")
+            if issue.kind == "malformed-entries")
         self.assertEqual(
             message,
             "2 entries are malformed #SONGSELECT entries "
@@ -1180,7 +1180,7 @@ class CourseEffectWarningTests(unittest.TestCase):
         self.assertEqual(issues[0].kind, "mixed-types")
         self.assertEqual(issues[0].severity, "confirm")
         self.assertIn(
-            "invalid-criteria",
+            "malformed-entries",
             [issue.kind for issue in issues[1:]])
 
     def test_valid_criteria_spellings_stay_criteria(self):
@@ -2674,6 +2674,167 @@ class EntryDeletionUnionTests(unittest.TestCase):
         out = data._piece_text(
             text, 100, None, {}, [(102, 107), (105, 109)])
         self.assertEqual(out, "019")
+
+
+class SelectorMisreadTests(unittest.TestCase):
+    """Issue #424: selectors the game reads as something else."""
+
+    def test_writer_refuses_misread_concrete_paths(self):
+        cases = [
+            ("#Pack/Song", "starts with '#'"),
+            (" #Pack/Song", "starts with '#'"),
+            ("\t#Pack/Song", "starts with '#'"),
+            ("BEST of 2020/Song", "ranked-pick word"),
+            ("WORST/Song", "ranked-pick word"),
+            ("GRADEBEST/Song", "ranked-pick word"),
+            ("GRADEWORST/Song", "ranked-pick word"),
+            ("Pack/Song*", "ends with '*'"),
+            ("Pack/*", "ends with '*'"),
+            ("*", "ends with '*'"),
+        ]
+        for path, needle in cases:
+            with self.subTest(path=path):
+                row = {"Course path": path, "Difficulty": "Medium"}
+                error = data.validate_course_fields([row])
+                self.assertIsNotNone(error)
+                self.assertIn(needle, error)
+                self.assertIn(path, error)
+                # Renaming alone does not unblock a queued
+                # row; the message must say remove/re-add.
+                self.assertIn(
+                    "remove this entry and add the chart "
+                    "again", error)
+                issues = data.validate_queue([row], [])
+                self.assertEqual(
+                    [(i.kind, i.severity) for i in issues
+                     if i.severity == "blocking"],
+                    [("unsafe", "blocking")])
+
+    def test_writer_near_misses_and_exemptions_pass(self):
+        for path in ("best of 2020/Song", "Pack/#Song",
+                     "Pack/BEST Song", "Pack/Song * Mix",
+                     "Worst/Song", "\u00a0#Pack/Song"):
+            with self.subTest(path=path):
+                self.assertIsNone(data.validate_course_fields(
+                    [{"Course path": path,
+                      "Difficulty": "Medium"}]))
+        # A created ranked or random special carries one of
+        # these shapes on purpose; its marker exempts it.
+        for special, difficulty in (
+                (data.SpecialEntry("most-played", rank=1),
+                 "Medium"),
+                (data.SpecialEntry("random"), "9"),
+                (data.SpecialEntry("pack-random", pack="Pack"),
+                 "Medium")):
+            row = data.special_entry_row(special, difficulty)
+            self.assertIsNone(
+                data.validate_course_fields([row]))
+        # An opened row keeps its raw text untouched.
+        _doc, rows = _open(
+            b"#COURSE:T;\n#SONG:#Pack/Song:Medium:;\n")
+        opened = {**rows[0], "Course path": "#Pack/Song"}
+        self.assertIsNone(
+            data.validate_course_fields([opened]))
+        self.assertFalse(any(
+            issue.severity == "blocking"
+            for issue in data.validate_queue(rows, [])))
+        # A failed marker is still blocked by the backstop,
+        # not waved through by the exemption.
+        row = data.special_entry_row(
+            data.SpecialEntry("most-played", rank=1), "Medium")
+        row["Course path"] = "BEST2"
+        self.assertIsNotNone(data.validate_course_fields([row]))
+
+    def test_hash_selector_classifies_invalid_entry(self):
+        library = _library() + [{
+            "Pack": "#Pack", "Title": "Song",
+            "Type": "dance-single", "Difficulty": "Medium",
+            "Meter": "9", "Time": 100,
+            "Course path": "#Pack/Song", "Chart": ""}]
+        for selector in (b"#Pack/Song", b" #Pack/Song",
+                         b"\t#Pack/Song"):
+            with self.subTest(selector=selector):
+                raw = (b"#COURSE:T;\n#SONG:" + selector
+                       + b":Medium:;\n")
+                document, rows = _open(raw, library)
+                self.assertEqual(
+                    rows[0]["_course_entry"].classification,
+                    "invalid-entry")
+                # Raw text is preserved verbatim on save.
+                self.assertEqual(
+                    data.serialize_course_document(
+                        document, rows, document.title),
+                    raw)
+                issues = data.validate_queue(rows, library)
+                kinds = [issue.kind for issue in issues]
+                self.assertIn("malformed-entries", kinds)
+                self.assertNotIn("unresolved", kinds)
+                message = next(
+                    issue.message for issue in issues
+                    if issue.kind == "malformed-entries")
+                self.assertEqual(
+                    message,
+                    "1 entry is a malformed entry "
+                    "the game drops.")
+
+    def test_unicode_space_before_hash_is_not_invalid(self):
+        # Only space/tab before # makes the game drop the
+        # entry; a no-break space is part of the pack name
+        # there, so the reader must not label it malformed
+        # even though its field reader strips the space.
+        raw = "#COURSE:T;\n#SONG:\u00a0#Pack/Song:Medium:;\n"
+        _doc, rows = _open(raw.encode(), _library())
+        self.assertNotEqual(
+            rows[0]["_course_entry"].classification,
+            "invalid-entry")
+
+    def test_invalid_entry_effect_passes_through(self):
+        # Like invalid-criteria: not effect-bearing, so the
+        # sticky gain and pending mods reach the next song
+        # and the row is absent from per_entry.
+        raw = (b"#COURSE:T;\n#GAINSECONDS:30;\n"
+               b"#MODS:TIME=10:LEN=5:MODS=reverse;\n"
+               b"#SONG:#Pack/Song:Medium:;\n"
+               b"#SONG:Pack/Alpha:Hard:;\n")
+        document, rows = _open(raw)
+        snapshot, course_type = data.effect_snapshot(
+            document, rows)
+        self.assertEqual(course_type, "Survival")
+        self.assertNotIn(("entry", 0), snapshot)
+        self.assertNotEqual(snapshot[("entry", 1)][1], ())
+
+    def test_malformed_kinds_combine_and_pack_vanished_second(self):
+        # Both malformed kinds share one preview note, so
+        # pack-vanished stays second (Proposal 0041) instead
+        # of falling behind "and N more issues".
+        raw = (b"#COURSE:T;\n#SONG:#Pack/Song:Medium:;\n"
+               b"#SONGSELECT:GROUP=,;\n"
+               b"#SONG:Pack/Alpha:Hard:;\n")
+        _document, rows = _open(raw)
+        created = data.special_entry_row(
+            data.SpecialEntry("pack-random", pack="Gone"),
+            "Medium")
+        issues = data.validate_queue(
+            rows + [created], _library())
+        kinds = [issue.kind for issue in issues]
+        self.assertEqual(
+            kinds[:2], ["malformed-entries", "pack-vanished"])
+        self.assertEqual(
+            issues[0].message,
+            "2 entries are malformed entries the game "
+            "drops (1 #SONG, 1 #SONGSELECT).")
+        # The #SONG-only plural wording is pinned too.
+        raw = (b"#COURSE:T;\n#SONG:#Pack/Song:Medium:;\n"
+               b"#SONG:#Pack/Other:Hard:;\n")
+        _document, rows = _open(raw)
+        issues = data.validate_queue(rows, _library())
+        message = next(
+            issue.message for issue in issues
+            if issue.kind == "malformed-entries")
+        self.assertEqual(
+            message,
+            "2 entries are malformed entries "
+            "the game drops.")
 
 
 class SpecialEntryTests(unittest.TestCase):

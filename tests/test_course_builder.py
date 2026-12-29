@@ -105,6 +105,54 @@ def make_builder(entries=(), library_rows=()):
     return builder
 
 
+class SelectorMisreadBuilderTests(unittest.TestCase):
+    """Issue #424: the builder preview and save refuse."""
+
+    def test_hash_pack_chart_blocks_preview_and_save(self):
+        row = {"Pack": "#Pack", "Title": "Song",
+               "Type": "dance-single", "Difficulty": "Medium",
+               "Meter": "9", "Time": 100,
+               "Course path": "#Pack/Song", "Chart": ""}
+        builder = make_builder([row], [row])
+        builder._preview_labels = [Mock(), Mock(), Mock()]
+        builder._refresh_preview()
+        lines = [label.configure.call_args.kwargs["text"]
+                 for label in builder._preview_labels]
+        self.assertTrue(any("starts with '#'" in line
+                            for line in lines))
+        mock_mb = Mock()
+        with patch.object(course_builder, "messagebox",
+                          mock_mb):
+            self.assertFalse(builder.validate())
+        mock_mb.showerror.assert_called_once()
+        self.assertIn(
+            "starts with '#'",
+            mock_mb.showerror.call_args[0][1])
+        # Removing the row clears the block.
+        builder.entries = [{
+            **row, "Pack": "Pack",
+            "Course path": "Pack/Song"}]
+        with patch.object(course_builder, "messagebox",
+                          Mock()):
+            self.assertTrue(builder.validate())
+
+
+    def test_open_report_counts_malformed_entries(self):
+        builder = make_queue_builder([])
+        builder.title_var = _TitleVar()
+        builder._confirm_discard = Mock(return_value=True)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mine.crs"
+            path.write_bytes(
+                b"#COURSE:Mine;\n"
+                b"#SONG:#Pack/Song:Medium:;\n"
+                b"#SONG:#Other/Song:Hard:;\n")
+            builder._open_course_path(str(path))
+        self.assertIn(
+            "2 malformed entries are dropped by the game.",
+            builder._dialog_status_var.set.call_args[0][0])
+
+
 class CourseBuilderValidationTests(unittest.TestCase):
     def test_validate_course_entries_delegates_and_rejects_unsafe_comments(self):
         builder = make_builder([{"Course path": "Pack/Song", "Difficulty": "Hard", "Type": "dance-single"}])

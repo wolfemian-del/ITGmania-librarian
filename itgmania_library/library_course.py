@@ -915,6 +915,60 @@ def validate_course_title(title: str) -> str | None:
     return None
 
 
+def _concrete_selector_error(path) -> str | None:
+    """Why a concrete chart's path cannot be written, or None.
+
+    The game reads a selector by its shape before it looks
+    for a song (issue #424): a first non-space/tab ``#``
+    makes its reader drop the entry, an exact-case ranked
+    prefix makes it a ranked pick, and a trailing ``*``
+    makes it a random pick. No spelling of the chosen song
+    survives those readings, so the save is refused, as
+    Proposal 0041 already refuses such pack names for
+    pack-random picks. Created special entries never reach
+    here -- their marker exempts them, and their selector
+    is one of these shapes on purpose.
+    """
+    if not isinstance(path, str):
+        return None
+    if path.lstrip(" \t").startswith("#"):
+        return (
+            f'"{path}" cannot be saved into a course: its '
+            "pack name starts with '#', which the game "
+            "misreads at the start of an entry and drops, "
+            "so the chosen song would not play. To save "
+            "this chart, rename the pack folder, start "
+            "ITGmania so it picks up the new name, choose "
+            "Load / refresh here, then remove this entry "
+            "and add the chart again from the new name "
+            "(the old name may still be listed).")
+    if path.startswith(
+            ("BEST", "WORST", "GRADEBEST", "GRADEWORST")):
+        return (
+            f'"{path}" cannot be saved into a course: its '
+            "pack name starts with a ranked-pick word "
+            "(BEST, WORST, GRADEBEST, or GRADEWORST), so "
+            "the game would read the entry as a ranked "
+            "pick, not the chosen song. To save this "
+            "chart, rename the pack folder, start "
+            "ITGmania so it picks up the new name, choose "
+            "Load / refresh here, then remove this entry "
+            "and add the chart again from the new name "
+            "(the old name may still be listed).")
+    if path.endswith("*"):
+        return (
+            f'"{path}" cannot be saved into a course: it '
+            "ends with '*', so the game would read the "
+            "entry as a random pick, not the chosen song. "
+            "To save this chart, rename the song or pack "
+            "folder, start ITGmania so it picks up the "
+            "new name, choose Load / refresh here, then "
+            "remove this entry and add the chart again "
+            "from the new name (the old name may still be "
+            "listed).")
+    return None
+
+
 def validate_course_fields(rows: list[dict], title: str | None = None) -> str | None:
     """Return a human-readable error if course fields are invalid, else None.
 
@@ -936,6 +990,17 @@ def validate_course_fields(rows: list[dict], title: str | None = None) -> str | 
         return "Song paths cannot contain semicolons, colons, newlines, or '//' comment markers."
     if any(_contains_unsafe_course_text(str(row.get("Difficulty", ""))) for row in rows):
         return "Difficulties cannot contain semicolons, colons, newlines, or '//' comment markers."
+    # Selector-misread block (issue #424): concrete rows
+    # only. Opened rows keep their raw text untouched, and
+    # a row carrying a special marker is judged by the
+    # backstop below, never by its selector's shape.
+    for row in rows:
+        if row.get("_course_entry") is not None \
+                or "_special_entry" in row:
+            continue
+        error = _concrete_selector_error(row.get("Course path"))
+        if error:
+            return error
     # Created-special backstop (Proposal 0041): a marked row
     # whose marker fails its kind's safety rules blocks the
     # save here, in preview and at save time alike, rather
@@ -1239,7 +1304,7 @@ class QueueIssue(NamedTuple):
 
     kind: str       # empty | unsafe | mixed-types | ambiguous | duplicates
     #               | stale | unresolved | random-pick | criteria
-    #               | invalid-criteria | pack-vanished | effect
+    #               | malformed-entries | pack-vanished | effect
     severity: str   # blocking | confirm | note
     message: str
 
@@ -1365,12 +1430,42 @@ def validate_queue(entries: list[dict],
                 f"{'y picks' if vanished == 1 else 'ies pick'} "
                 "from a pack not in the library and will be "
                 "left out by the game."))
-    # Invalid criteria first among these notes: it is the one
-    # the preview must not hide behind "and N more issues".
+    # One combined malformed-entries note, first among these
+    # notes: it is the one the preview must not hide behind
+    # "and N more issues", and combining the two malformed
+    # kinds keeps pack-vanished second, as Proposal 0041
+    # promised (behind only the malformed note).
+    malformed_entry = sum(
+        1 for row in opened
+        if _row_node(row).classification == "invalid-entry")
+    malformed_criteria = sum(
+        1 for row in opened
+        if _row_node(row).classification == "invalid-criteria")
+    malformed = malformed_entry + malformed_criteria
+    if malformed:
+        if malformed_entry and malformed_criteria:
+            message = (
+                f"{malformed} entries are malformed entries "
+                "the game drops "
+                f"({malformed_entry} #SONG, "
+                f"{malformed_criteria} #SONGSELECT).")
+        elif malformed_criteria:
+            message = (
+                "1 entry is a malformed #SONGSELECT entry "
+                "the game drops."
+                if malformed == 1 else
+                f"{malformed} entries are malformed "
+                "#SONGSELECT entries the game drops.")
+        else:
+            message = (
+                "1 entry is a malformed entry "
+                "the game drops."
+                if malformed == 1 else
+                f"{malformed} entries are malformed "
+                "entries the game drops.")
+        issues.append(QueueIssue(
+            "malformed-entries", "note", message))
     for classification, kind, singular, plural in (
-            ("invalid-criteria", "invalid-criteria",
-             "is a malformed #SONGSELECT entry the game drops",
-             "are malformed #SONGSELECT entries the game drops"),
             ("unresolved", "unresolved",
              "could not be matched to the library",
              "could not be matched to the library"),
@@ -1393,13 +1488,15 @@ def validate_queue(entries: list[dict],
                 f"{count} entr{'y' if count == 1 else 'ies'} "
                 f"{wording}."))
     severity_order = {"blocking": 0, "confirm": 1, "note": 2}
-    # Within notes, invalid-criteria leads and pack-vanished
-    # follows (Proposal 0041): duplicate/stale/random-pick
-    # notes must not push either past the preview's two lines.
-    note_order = {"invalid-criteria": 0, "pack-vanished": 1}
+    # Within notes, the combined malformed-entries note
+    # leads and pack-vanished follows (Proposal 0041):
+    # duplicate/stale/random-pick notes must not push them
+    # past the preview's two lines.
+    note_order = {"malformed-entries": 0,
+                  "pack-vanished": 1}
     issues.sort(key=lambda issue: (
         severity_order[issue.severity],
-        note_order.get(issue.kind, 2)))
+        note_order.get(issue.kind, 3)))
     return tuple(issues)
 
 
@@ -2213,8 +2310,8 @@ class CourseEntry:
     inside it. raw is the directive text, suffix its same-line
     trailing text through the newline. classification is the stored
     resolution result (resolved / ambiguous / unresolved /
-    random-pick / criteria / invalid-criteria), read by validation,
-    append refusals, and
+    random-pick / criteria / invalid-criteria /
+    invalid-entry), read by validation, append refusals, and
     the effect comparison rather than re-derived. following_hash
     fingerprints the text that followed the entry at open, so an
     unterminated entry whose following text changed can be repaired;
@@ -4110,7 +4207,11 @@ def resolve_course_entries(entries: list, library_rows: list = (),
     table. A #SONGSELECT node is "criteria" when the game loads
     it and "invalid-criteria" when ParseCourseSongSelect drops
     it for a text-decidable reason (Proposal 0039 stage 1).
-    Classification is by the first field: *, any selector
+    A selector whose first non-space/tab character is #
+    is "invalid-entry": the game's reader drops it before
+    any song lookup (issue #424), so it never resolves,
+    however well the library matches. Classification is
+    otherwise by the first field: *, any selector
     ending in * with two or more non-empty '/'-pieces
     (Pack/*, Pack/foo*, Pack/foo/bar*, the shape written
     Pack\\/foo*; written Pack//foo* is a comment in both
@@ -4136,6 +4237,22 @@ def resolve_course_entries(entries: list, library_rows: list = (),
             rows.append(row)
             continue
         selector = node.path.strip()
+        # The raw field decides: the field reader strips
+        # every Unicode space, but the game's reader drops
+        # the entry only when space/tab precede the # --
+        # a pack named with a non-breaking space before #
+        # loads as a fixed song and must resolve here too.
+        raw_field = (node.raw.split(":", 2)[1]
+                     if node.raw.count(":") >= 1 else selector)
+        if raw_field.lstrip(" \t").startswith("#"):
+            row = {"Pack": "", "Title": selector, "Type": "",
+                   "Difficulty": node.difficulty,
+                   "Meter": "", "Time": ""}
+            row["_course_entry"] = dataclasses.replace(
+                node, classification="invalid-entry")
+            row["_entry_settings"] = node.parsed_settings
+            rows.append(row)
+            continue
         normalized = selector.replace("\\", "/")
         parts = normalized.split("/")
         is_random = (
@@ -4403,11 +4520,12 @@ def effect_snapshot(document: CourseDocument, rows: list,
         row_index += 1
         node = _row_node(row)
         classification = node.classification if node else "resolved"
-        if classification == "invalid-criteria":
+        if classification in ("invalid-criteria",
+                              "invalid-entry"):
             # The game drops the entry: not effect-bearing at
             # all, so pending mods pass through to the next
             # loaded entry and are never attributed here
-            # (Proposal 0039 stage 1).
+            # (Proposal 0039 stage 1; issue #424).
             continue
         if classification == "criteria":
             entry_gain = _criteria_gain(

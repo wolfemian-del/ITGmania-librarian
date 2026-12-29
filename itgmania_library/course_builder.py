@@ -3651,6 +3651,12 @@ class CourseBuilder:
                 "This entry does not match the library, so in "
                 "the game its time bonus and timed mods apply "
                 "to the next matching song.")
+        if node is not None \
+                and node.classification == "invalid-entry":
+            notes.append(
+                "The game drops this malformed entry, so its "
+                "time bonus and timed mods apply to the next "
+                "song; its other settings have no effect.")
         if preserved_attacks and not criteria:
             notes.append(
                 "Some timed attacks on this entry are preserved "
@@ -3981,11 +3987,20 @@ class CourseBuilder:
         unresolved = sum(
             1 for row in rows
             if row["_course_entry"].classification == "unresolved")
+        invalid = sum(
+            1 for row in rows
+            if row["_course_entry"].classification
+            == "invalid-entry")
         report = (f"Opened {os.path.basename(path)}: "
                   f"{len(rows)} entries.")
         if unresolved:
             report += (f" {unresolved} could not be matched to the "
                        "library.")
+        if invalid:
+            report += (
+                f" {invalid} malformed entr"
+                f"{'y is' if invalid == 1 else 'ies are'} "
+                "dropped by the game.")
         if clear_error:
             report += " " + self._queue_failure_note(
                 None, clear_error)
