@@ -936,8 +936,10 @@ def _concrete_selector_error(path) -> str | None:
             f'"{path}" cannot be saved into a course: its '
             "pack name starts with '#', which the game "
             "misreads at the start of an entry and drops, "
-            "so the chosen song would not play. Rename "
-            "the pack folder to save this chart.")
+            "so the chosen song would not play. To save "
+            "this chart, rename the pack folder, reload "
+            "the library, then remove this entry and add "
+            "the chart again.")
     if path.startswith(
             ("BEST", "WORST", "GRADEBEST", "GRADEWORST")):
         return (
@@ -945,15 +947,18 @@ def _concrete_selector_error(path) -> str | None:
             "pack name starts with a ranked-pick word "
             "(BEST, WORST, GRADEBEST, or GRADEWORST), so "
             "the game would read the entry as a ranked "
-            "pick, not the chosen song. Rename the pack "
-            "folder to save this chart.")
+            "pick, not the chosen song. To save this "
+            "chart, rename the pack folder, reload the "
+            "library, then remove this entry and add the "
+            "chart again.")
     if path.endswith("*"):
         return (
             f'"{path}" cannot be saved into a course: it '
             "ends with '*', so the game would read the "
             "entry as a random pick, not the chosen song. "
-            "Rename the song or pack folder to save this "
-            "chart.")
+            "To save this chart, rename the song or pack "
+            "folder, reload the library, then remove this "
+            "entry and add the chart again.")
     return None
 
 
@@ -1292,8 +1297,7 @@ class QueueIssue(NamedTuple):
 
     kind: str       # empty | unsafe | mixed-types | ambiguous | duplicates
     #               | stale | unresolved | random-pick | criteria
-    #               | invalid-criteria | invalid-entry
-    #               | pack-vanished | effect
+    #               | malformed-entries | pack-vanished | effect
     severity: str   # blocking | confirm | note
     message: str
 
@@ -1419,15 +1423,42 @@ def validate_queue(entries: list[dict],
                 f"{'y picks' if vanished == 1 else 'ies pick'} "
                 "from a pack not in the library and will be "
                 "left out by the game."))
-    # Malformed entries first among these notes: they are the one
-    # the preview must not hide behind "and N more issues".
+    # One combined malformed-entries note, first among these
+    # notes: it is the one the preview must not hide behind
+    # "and N more issues", and combining the two malformed
+    # kinds keeps pack-vanished second, as Proposal 0041
+    # promised (behind only the malformed note).
+    malformed_entry = sum(
+        1 for row in opened
+        if _row_node(row).classification == "invalid-entry")
+    malformed_criteria = sum(
+        1 for row in opened
+        if _row_node(row).classification == "invalid-criteria")
+    malformed = malformed_entry + malformed_criteria
+    if malformed:
+        if malformed_entry and malformed_criteria:
+            message = (
+                f"{malformed} entries are malformed entries "
+                "the game drops "
+                f"({malformed_entry} #SONG, "
+                f"{malformed_criteria} #SONGSELECT).")
+        elif malformed_criteria:
+            message = (
+                "1 entry is a malformed #SONGSELECT entry "
+                "the game drops."
+                if malformed == 1 else
+                f"{malformed} entries are malformed "
+                "#SONGSELECT entries the game drops.")
+        else:
+            message = (
+                "1 entry is a malformed entry "
+                "the game drops."
+                if malformed == 1 else
+                f"{malformed} entries are malformed "
+                "entries the game drops.")
+        issues.append(QueueIssue(
+            "malformed-entries", "note", message))
     for classification, kind, singular, plural in (
-            ("invalid-entry", "invalid-entry",
-             "is a malformed entry the game drops",
-             "are malformed entries the game drops"),
-            ("invalid-criteria", "invalid-criteria",
-             "is a malformed #SONGSELECT entry the game drops",
-             "are malformed #SONGSELECT entries the game drops"),
             ("unresolved", "unresolved",
              "could not be matched to the library",
              "could not be matched to the library"),
@@ -1450,12 +1481,12 @@ def validate_queue(entries: list[dict],
                 f"{count} entr{'y' if count == 1 else 'ies'} "
                 f"{wording}."))
     severity_order = {"blocking": 0, "confirm": 1, "note": 2}
-    # Within notes, the malformed-entry notes lead and
-    # pack-vanished follows (Proposal 0041): duplicate/
-    # stale/random-pick notes must not push them past the
-    # preview's two lines.
-    note_order = {"invalid-entry": 0, "invalid-criteria": 1,
-                  "pack-vanished": 2}
+    # Within notes, the combined malformed-entries note
+    # leads and pack-vanished follows (Proposal 0041):
+    # duplicate/stale/random-pick notes must not push them
+    # past the preview's two lines.
+    note_order = {"malformed-entries": 0,
+                  "pack-vanished": 1}
     issues.sort(key=lambda issue: (
         severity_order[issue.severity],
         note_order.get(issue.kind, 3)))
