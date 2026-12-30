@@ -53,4 +53,4 @@ line in each file's header is the record; this index summarizes it.
 | [0040](0040-course-management.md) | Course management: a courses folder, a course list, and rename/duplicate/delete | Accepted 2026-12-23; Delete-backend amendment accepted 2026-12-25 | — |
 | [0041](0041-add-special-entries.md) | Add special entries: random and ranked picks in the course builder | Accepted 2026-12-27 | PR #425 |
 | [0042](0042-queue-persistence.md) | Queue persistence: the fresh course queue survives restart | Accepted 2026-12-28 | PR #427 |
-| [0043](0043-course-scanner-fidelity.md) | Course scanner fidelity: the game's missing-`;` recovery, empty selectors, and colon-less directives | Draft | — |
+| [0043](0043-course-scanner-fidelity.md) | Course scanner fidelity: the game's missing-`;` recovery, empty selectors, and colon-less directives | Accepted 2026-12-29 | — |
