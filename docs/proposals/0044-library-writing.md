@@ -10,6 +10,38 @@
 
 ---
 
+## Revision 4 (2026-12-30, from ChatGPT-6 on Revision 3)
+
+Revision 4 folds the single P2 in ChatGPT-6's Revision 3 review,
+before Claude's lane: the manifest-reconciliation sub-operation
+Revision 3 placed outside the plan operation list now has an
+explicit place in the audit contract. The intent record lists a
+plan's app-state sub-operations beside its operations — each
+naming the backup/manifest entry it will act on, the condition
+under which it runs, and the containing gate that authorizes it,
+without becoming a library operation or acquiring a class of its
+own — and the outcome record carries a result for every one of
+them, so a missing-backup-entry-only prune with an empty
+operation list still leaves an auditable record of which entry
+it removed and whether that succeeded (§§4.2, 4.3, 4.5). The
+boundary with the refused-plan rule is pinned explicitly: a plan
+declined, or refused before any backup is taken and before any
+sub-operation is performed, writes no audit record, while backup
+cleanup or manifest reconciliation performed for a stopped or
+refused plan runs only under an intent record naming it and is
+closed by the outcome record — and if no such record can be
+appended and is known not to have landed, the entry is left in
+place and reported stale or missing for a later audited prune,
+never removed unaudited to tidy a refusal (§4.5). The plan outcome vocabulary and the
+confirmation counts are stated over sub-operations as well as
+operations, so a failed entry removal cannot read as complete
+by vacuity (§§4.3, 4.4), and §6 pins the empty-operation prune,
+the stopped/refused cleanup, and the audit-append-failure
+boundary with stage labels and named mutations. The finding was
+checked against the Revision 3 text before folding; it
+reproduced — §4.5's schemas named only operations with targets
+and per-operation outcomes.
+
 ## Revision 3 (2026-12-30, from ChatGPT-6 and Greptile on Revision 2)
 
 Revision 3 folds ChatGPT-6's Revision 2 review and Greptile's
@@ -678,7 +710,11 @@ gate while remaining outside the plan's operation list, so the
 exact-one-class rule is never stretched over a manifest edit.
 The same authorization covers the backup cleanup a refused or
 stopped plan performs on its own entries (§4.5): it is part of
-that plan, not a separately gated operation. Audit-log
+that plan, not a separately gated operation. Outside the
+operation list is not outside the audit log: every such
+sub-operation is named in the containing plan's intent record
+and closed with a result in its outcome record (§4.5), which is
+what makes a sub-operation-only plan auditable at all. Audit-log
 rotation has no row: it is not an operation in §4.3's
 vocabulary, and choosing Q2's rotation alternative would
 require an amendment defining the operation, its target shape,
@@ -713,11 +749,36 @@ A plan is a pure, inspectable value built before anything is written:
   exists for permanent deletion or for writing under `Cache/` except
   stage 3's per-song cache recycle, which is a recycle operation
   whose target confinement is stated in §4.7.
+- **App-state sub-operations**, the backup-manifest work the plan
+  will perform as part of applying (§4.2), of two kinds:
+  manifest-entry removal (a prune removing an entry whose
+  `.bak` it recycled, or a missing-backup entry with no file to
+  recycle) and backup disposition/cleanup — one for every
+  backup entry the plan takes, deciding the state that entry is
+  left in: retained `applied` for a confirmed-applied replace,
+  retained `unresolved` for an unconfirmed one, or removed,
+  `.bak` file and entry together, for a replace confirmed not
+  applied, including never-attempted replaces of a stopped
+  plan. Each sub-operation
+  names the entry it acts on (the creating plan's identifier,
+  the backup file name, and the original path in configured
+  spelling), the condition under which it runs (a removal only
+  where its corresponding recycle reports `recycled`, or, for
+  a missing-backup entry, on revalidation alone; a disposition
+  decided by whether its replace is confirmed applied,
+  confirmed not applied, or unconfirmed), and the containing
+  plan's gate state that authorizes it. A sub-operation is not an operation: it has no
+  class or confinement root of its own, and a plan whose
+  operation list is empty may still carry sub-operations.
 - **Targets in configured spelling** for display and confirmation,
   with containment and identity decided by realpath at revalidation,
   following `_validated_target`.
 - **Counts and consequences** in user terms: files created/replaced/
-  recycled/moved, references that will break or be updated (scores,
+  recycled/moved, backup-manifest entries that will be removed
+  or reconciled — named as sub-operations, separately from the
+  operation counts, so a sub-operation-only prune confirms as
+  removing a manifest entry and changing no library file —
+  references that will break or be updated (scores,
   favorites, playlists, course entries), and the engine-visible
   consequence ("the game will reparse these songs on next load",
   "favorites order within sections will be re-sorted by the theme").
@@ -732,7 +793,12 @@ A plan is a pure, inspectable value built before anything is written:
   preconditions additionally include the classification itself: each
   cache file's song is still absent across the current mount model
   at apply, so a song restored while the preview was open keeps its
-  cache.
+  cache. A plan carrying sub-operations likewise revalidates the
+  entry facts it relies on — the entry still present with the
+  disposition the preview showed, its `.bak` still absent for a
+  missing-backup-entry removal, an unacknowledged `unresolved`
+  entry still not prunable — so a stale preview cannot remove
+  an entry whose state has changed under it.
 
 Building a plan writes nothing. Applying one leaves the app
 responsive: apply runs off the UI thread or in chunks that return to
@@ -783,8 +849,12 @@ backups taken and verified, then the audit intent record appended
 and fsynced, then the first library mutation. A failure before the
 first library mutation refuses whole and writes nothing *to the
 library*; backup files taken for a refused plan are removed with
-their manifest entries under the same lock, so no backup claims a
-replacement that never happened. Once the intent record is written,
+their manifest entries under the same lock, as backup-cleanup
+sub-operations named in the plan's intent record and closed in
+its outcome record (§4.5), so no backup claims a replacement
+that never happened — and where no intent record naming the
+cleanup can be appended, the entries are left and reported
+stale rather than removed unaudited (§4.5). Once the intent record is written,
 an outcome record always closes it (§4.5) — including a refusal at
 the first operation's final revalidation — so a refused plan never
 surfaces at the next launch as a dangling intent; only a process
@@ -808,22 +878,43 @@ The toggle change itself commits under the §4.1 settings lock,
 independent of the apply lock this plan holds, so the user can
 actually flip it mid-apply. A target changed under the plan, or a filesystem
 failure (a locked file, a full disk) stops the plan at that
-operation. The outcome vocabulary is closed: **complete** (every operation
-applied), **no-change** (stopped before any confirmed mutation),
-**partial** (stopped with at least one confirmed mutation and
-operations remaining), and **indeterminate** (stopped with a
-mutation's result unconfirmed), with a never-list-violation flag
+operation. The outcome vocabulary is closed, and it is stated over
+sub-operations as well as operations, so an empty operation
+list cannot make a plan complete by vacuity: **complete**
+(every operation applied and every due sub-operation confirmed
+done), **no-change** (stopped before any confirmed library
+mutation and before any due sub-operation that was the plan's
+work was done), **partial** (stopped with at least one
+confirmed library mutation, or some due sub-operation work
+done, and operations or due sub-operations remaining or
+failed), and **indeterminate** (stopped with a library
+mutation's or a due sub-operation's result unconfirmed).
+Backup cleanup is restorative, not plan work: removing the
+backups a refused or stopped plan itself took does not move
+its outcome out of no-change, and a cleanup that fails or
+cannot be confirmed is named per sub-operation and leaves its
+entry to the stale/missing reporting (§4.5) without making a
+library-unchanged plan partial or indeterminate — the outcome
+class describes the library and the plan's due work, and the
+sub-operation results describe the manifest, exactly, beside
+it, with a never-list-violation flag
 — confirmed, or possible where a permanent deletion cannot be
 ruled out (§4.5's recycle mapping) — that can accompany any of
 them: a sole-operation `permanently-deleted` is
 complete-with-violation, not success. Precedence is pinned so
 the vocabulary cannot be gamed by ordering: any unconfirmed
-mutation makes the outcome indeterminate however many confirmed
-mutations preceded it; partial requires at least one confirmed
-mutation and no unconfirmed one; complete requires every
-operation confirmed applied. The
+library mutation or due sub-operation makes the outcome
+indeterminate however many confirmed mutations preceded it;
+partial requires at least one confirmed library mutation or
+due sub-operation done and no unconfirmed one; complete requires every
+operation confirmed applied and every due sub-operation
+confirmed done — a missing-backup-entry-only prune whose entry
+removal fails with the entry confirmed still present is
+no-change, not complete, and a prune whose recycles land but
+whose manifest-entry removal fails is partial, leaving the
+missing-backup entries for reconciliation (§4.5). The
 outcome report and the audit log (§4.5) carry that outcome and name exactly
-which operations completed, which did not, and the recovery guidance
+which operations and sub-operations completed, which did not, and the recovery guidance
 for the resulting state — for a rename whose reference updates did
 not all land, which references still name the old path and that the
 stage 5 reference-repair preview — seeded by the old-to-new path
@@ -841,7 +932,11 @@ a different safety object.
 
 One confirmation per plan, showing the plan's counts, targets (or a
 scrollable list when there are many), reference breakage, and
-engine-visible consequence. Friction scales with class:
+engine-visible consequence; a plan carrying sub-operations
+names them in the confirmation in their own terms — manifest
+entries to be removed or reconciled — and a sub-operation-only
+prune confirms as exactly that, with no library change implied
+by an empty operation list. Friction scales with class:
 
 - `profile_text` and `additive`: a plain confirm naming what will be
   created or changed. Creating a brand-new playlist file that
@@ -937,9 +1032,13 @@ and entry, disposition `applied`. A replace confirmed not
 applied — refused at its final revalidation, failed with the
 target confirmed unchanged, or never attempted because the plan
 stopped earlier — has its `.bak` file and manifest entry removed
-under the apply lock and named in the outcome record, rather
-than stranded under the never-prune-most-recent rule claiming a
-replacement that never happened; this covers the later,
+under the apply lock as a backup-cleanup sub-operation, named
+with its result in the outcome record (§4.5's audit schema),
+rather than stranded under the never-prune-most-recent rule
+claiming a replacement that never happened; the file is removed
+before the entry, mirroring the prune order below, so a failure
+between the two leaves a missing-backup entry for
+reconciliation rather than an orphan backup. This covers the later,
 never-attempted replaces of a partial or indeterminate plan
 exactly as it covers a no-change plan's. A replace whose result
 is unconfirmed — the indeterminate case — keeps its backup and
@@ -957,8 +1056,18 @@ third party has since changed the file, or the target is gone)
 leaves it unresolved until the user explicitly acknowledges
 the state, recorded in the audit log like a dangling-intent
 acknowledgement, after which it is prunable under the usual
-rules. The outcome record names the retained unresolved
-entries alongside the removed never-attempted ones. The same
+rules. A hash-match reconciliation that changes an entry's
+disposition outside a plan is likewise recorded before the
+manifest replacement lands — an audit record naming the entry,
+which hash matched, and the disposition it moves to, appended
+under the apply lock, as a standalone record like an
+acknowledgement, not an intent awaiting an outcome; if that
+record cannot be appended, the disposition is left unchanged
+and reported, never changed unaudited. The outcome record names, per sub-operation, the
+retained unresolved entries alongside the removed
+never-attempted ones and the entries left `applied`, each with
+its resulting disposition, so no backup entry a plan took is
+left unaccounted for by its outcome. The same
 unresolved treatment covers a dangling intent's backups: a
 crash after the intent record may have applied any of its
 replaces, so an entry still marked `pending` whose plan has a
@@ -986,24 +1095,70 @@ atomic manifest replacement above; a partial prune leaves entries
 for exactly the backups that remain, and a crash between a recycle
 and the manifest replacement leaves a missing-backup entry for the
 reconciliation above, never a manifest claiming a usable backup
-that is not there.
+that is not there. Each entry removal is a sub-operation in the
+prune plan's intent and outcome records (below), including the
+missing-backup-entry-only prune, whose operation list is empty
+and whose intent record therefore carries the removal as its
+sole work, under the `in_place` gate its preconditions state
+(§4.2).
 
 **Audit log.** Every plan that reaches apply appends JSON-lines records to
 `library-writing-audit.jsonl` in the config directory: an intent
-record before the first mutation (UTC timestamp, plan identifier,
-classes, operations with targets, backup locations) and an outcome
-record after (the §4.3 outcome — complete, no-change, partial, or
-indeterminate, plus any never-list-violation flag — per-operation
-outcomes, and, for a move, its source and destination and which
-references remain un-updated, so the intent and outcome pair seeds
-reference repair, §4.7). If the
+record before the first mutation — library or sub-operation —
+(UTC timestamp, plan identifier, classes, operations with
+targets, backup locations, and the plan's app-state
+sub-operations, each naming its kind, the backup/manifest entry
+it acts on by creating plan identifier, backup file name, and
+original path in configured spelling, the entry's disposition
+when the intent is written — `pending` for a backup the plan
+itself took, the previewed disposition for a prune entry —
+the condition under which it runs, and the containing plan's
+gate state authorizing it) and an outcome record after
+(the §4.3 outcome — complete, no-change, partial, or
+indeterminate, plus any never-list-violation flag —
+per-operation outcomes, a result for every sub-operation the
+intent named, and, for a move, its source and destination and
+which references remain un-updated, so the intent and outcome
+pair seeds reference repair, §4.7). The sub-operation result
+vocabulary is closed: `removed` (the entry, and for backup
+cleanup its `.bak` file, are gone), `retained` (the entry
+remains, with its resulting disposition named — `applied` or
+`unresolved` for a backup the plan took, unchanged where a
+removal's condition was not met, as when a recycle did not
+report `recycled`), `failed` (the sub-operation was attempted
+and the entry is confirmed still present), and
+`not-attempted` (the plan stopped before its condition could be decided — a
+removal whose recycle was never attempted — or no audit
+record naming it could be appended). Every result but
+`removed` names the entry's resulting disposition. A due sub-operation
+whose result cannot be confirmed is reported as such and
+makes the plan indeterminate (§4.3), never folded into
+`removed` or `failed`; an unconfirmed backup cleanup is
+likewise reported as such beside a no-change outcome, its
+entry read thereafter as stale or missing, never assumed
+removed. This schema
+is what covers the degenerate plans: a
+missing-backup-entry-only prune has an empty operation list,
+and its intent and outcome records carry the entry removal as
+the plan's sole named work and its result; a stopped or
+refused plan's backup cleanup and manifest reconciliation are
+sub-operations of that plan, named in its intent under their
+conditions and closed with results in its outcome, not tidying
+that happens off the record. If the
 intent record cannot be written, the plan refuses before
 mutating — and because an append can land a complete, readable
-record and then fail at `fsync`, that refusal first attempts
+record and then fail at `fsync`, that refusal attempts
 to close any possibly-landed intent with a no-change outcome
-record under the same lock, naming the backup cleanup, so a
+record under the same lock, naming each backup-cleanup
+sub-operation and its result, so a
 refused plan does not surface at the next launch as an
-interrupted one; only if that outcome append also fails, or a
+interrupted one. That ambiguous case is the one exception to
+the boundary below: where the intent may have landed, the
+cleanup proceeds under it and the outcome attempt after the
+cleanup is the closing record, naming the actual results;
+where the append is known not to have landed, no cleanup
+proceeds unaudited and the entries are left stale. Only if
+that outcome append also fails, or a
 torn partial line is all that landed, is the residue left to
 the dangling-intent and torn-line reporting below, and the
 failure is reported at the time either way.
@@ -1023,8 +1178,11 @@ shows that plan as running, holder named, and offers no
 acknowledgement or lock removal for it. With the lock free, an
 unmatched intent means the process or machine stopped
 mid-apply, and it is surfaced in the settings UI and at the
-next apply's confirmation, naming the plan and its targets, so
-the user can check the library state it may have left; it is
+next apply's confirmation, naming the plan, its targets, and
+its sub-operations' entries — a dangling sub-operation-only
+prune names the manifest entry whose removal is unconfirmed,
+exactly as a dangling move names its paths — so
+the user can check the library and manifest state it may have left; it is
 never silently treated as either success or failure. A lock
 file present with no outcome is the ambiguous middle case —
 holder possibly still running, possibly crashed — and is
@@ -1048,9 +1206,31 @@ intent append above is the one refusal that must attempt the
 same closure without knowing whether its intent landed. The log is not separately
 disableable — a user who enables library writing gets the record of
 what it did — and it is never written under `Cache/` or anywhere the
-game cleans. A plan that fails revalidation before its intent record, or is
-declined, writes no audit record, since nothing happened; the
-refusal is shown to the user at the time. Audit records are the app's own state, in the same
+game cleans. The refused-plan boundary is explicit. A plan
+that is declined, or that fails revalidation before any backup
+is taken and before any sub-operation is performed, writes no
+audit record, since nothing happened; the refusal is shown to
+the user at the time. Once backups have been taken or a
+sub-operation is due — backup cleanup for a plan refused after
+its backups, manifest reconciliation for a stopped plan, the
+entry removal of a sub-operation-only prune — the plan is
+auditable work: no manifest entry is removed and no backup
+cleanup is performed except under an intent record, already
+appended for the containing plan, that names that
+sub-operation, and its result is named in the outcome record
+closing that intent. A refusal that happens after backups are
+taken but before the intent record — a later backup unwritable,
+for instance — therefore appends its intent record naming the
+cleanup sub-operations before performing them, and closes it
+with a no-change outcome naming their results; no library
+mutation follows, and a crash in between leaves a dangling
+intent whose backups read `unresolved` until acknowledged and
+reconciled, the safe direction. If no intent record naming
+the cleanup can be appended at all, the cleanup does not
+happen: the backup files and entries are left in place,
+reported at the time and thereafter as the stale entries above,
+removable by a later audited prune plan — never removed
+unaudited to tidy a refusal, and never silently adopted. Audit records are the app's own state, in the same
 category as settings: writing them is not library writing and is not
 gated.
 
@@ -1300,7 +1480,8 @@ confirm-and-apply service, mirroring how the builder reports through
 constructor seams today. The one-sentence description: *given a
 plan, it decides whether the plan may apply, shows what it will do,
 refuses whole if any precondition fails before the first mutation,
-and otherwise applies operations in order, stopping and reporting
+and otherwise applies operations and their sub-operations in
+order, stopping and reporting
 exactly where it stopped if one fails.* It is not transactional
 and does not claim to be (§4.3). Feature stages own their domain logic (what an orphan is, how a
 playlist serializes) and must not reach past the write layer to touch
@@ -1495,13 +1676,21 @@ failing test, per house practice.
   exist for applied and partial plans, an intent record is closed by
   an outcome record when the first operation then refuses — leaving
   no dangling intent at next launch — and no audit record exists for
-  a declined plan or one refused before its intent; an audit-intent
+  a declined plan or one refused before any backup is taken and
+  before any sub-operation is performed, while a plan refused
+  after its backups are taken appends an intent naming its
+  cleanup sub-operations and an outcome naming their results;
+  an audit-intent
   append or fsync failure refuses before the first library mutation,
   including the ambiguous case where the intent line landed
   complete and readable before `fsync` raised, which is closed
-  by an outcome record and leaves no dangling intent, and
+  by an outcome record naming the cleanup results and leaves no
+  dangling intent, and
   backups and manifest entries taken for a pre-mutation refusal
-  are cleaned up; opening the settings UI during a running
+  are cleaned up under that record — or, where no intent record
+  naming the cleanup can be appended and the append is known
+  not to have landed, left in place and reported stale, never
+  removed unaudited; opening the settings UI during a running
   apply shows its unmatched intent as in-flight with the holder
   named, not as a dangling interruption, and offers no
   acknowledgement for it; an append after a torn final line produces a readable new
@@ -1513,6 +1702,50 @@ failing test, per house practice.
   outcome record on a post-intent refusal, deleting an
   indeterminate replace's backup with the never-attempted ones,
   and pruning an `unresolved` entry must each fail.
+- **Sub-operation audit (stage 1 infrastructure — backup store
+  and audit log land there, §4.7 — exercised end-to-end by
+  stage 2's first applies and the first prune plan):** a
+  missing-backup-entry-only prune, operation list empty,
+  confirms as removing that manifest entry and changing no
+  library file, requires `in_place`, and leaves an intent
+  record naming the entry (creating plan identifier, backup
+  file name, original path, disposition, containing gate) and
+  an outcome record naming its result — `removed` with outcome
+  complete when the entry goes, `failed` with outcome
+  no-change, never complete, when the manifest replacement
+  fails with the entry confirmed still present, and
+  indeterminate when the removal's result cannot be confirmed;
+  a prune whose recycles land but whose entry removal fails
+  reports partial and leaves exactly the missing-backup
+  entries its outcome names `failed`; a stopped or refused
+  plan's outcome carries a result for every sub-operation its
+  intent named — later never-attempted replaces' backups
+  `removed`, confirmed-applied entries `retained` as
+  `applied`, an unconfirmed replace's entry `retained` as
+  `unresolved`, a removal whose recycle did not report
+  `recycled` `retained` with disposition unchanged, and any
+  sub-operation the plan stopped before `not-attempted` — with
+  backup cleanup alone never moving a library-unchanged plan
+  out of no-change; a sub-operation-only prune whose entry
+  facts changed since preview (entry gone, `.bak` present
+  again, entry since marked `unresolved` and unacknowledged)
+  refuses at
+  revalidation with no audit record and no entry removed; a
+  dangling sub-operation-only intent surfaces naming the
+  entry, not as an empty plan; a settings-UI hash
+  reconciliation changing a disposition appends its record
+  naming the entry and the hash that matched before the
+  manifest replacement, and with the audit log unwritable
+  leaves the disposition unchanged. Mutations: omitting
+  sub-operations from the intent record, omitting a
+  sub-operation result from the outcome record, recording an
+  empty-operation prune complete when its entry removal
+  failed, removing a manifest entry before any intent record
+  naming it, cleaning up a refused plan's backups unaudited
+  when the audit append is known not to have landed, giving a
+  sub-operation a class or operation-list entry of its own,
+  and changing a disposition by hash reconciliation without
+  its audit record must each fail.
 - **Never-list:** no operation kind constructs a permanent delete, a
   cache-content write, or an `index.cache` target — audit-log
   rotation included, which has no operation kind at all (§4.2);
