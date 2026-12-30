@@ -68,6 +68,8 @@ from itgmania_library.library_course import (
     timed_attack_from_input,
     validate_course_fields,
     validate_course_title,
+    verify_course_append,
+    verify_course_write,
     validate_queue,
     write_course_bytes_atomically,
 )
@@ -2837,6 +2839,30 @@ class CourseBuilder:
                           "until a chart is added.")
         elif title is not None and self._title_changed(title):
             error = validate_course_title(title)
+        if error is None and \
+                getattr(self, "_document", None) is None:
+            # Restored details (Proposal 0042) bypass the
+            # details dialog's changed-field validation, so
+            # a leading-'#' free-text value restored from a
+            # saved queue is blocked here, naming the field,
+            # rather than written where the game reads it
+            # as a new directive (Proposal 0043 stage 1).
+            details = getattr(self, "_details", CourseDetails())
+            for field, label in (
+                    ("translit", "Translit"),
+                    ("scripter", "Scripter"),
+                    ("description", "Description"),
+                    ("banner", "Banner"),
+                    ("background", "Background")):
+                if str(getattr(details, field)).lstrip(
+                        " \t").startswith("#"):
+                    error = (
+                        f"{label} cannot start with '#': the "
+                        "game reads a '#' at the start of the "
+                        "value as a new directive, so it would "
+                        "be lost. Edit it in Course details, "
+                        "then save again.")
+                    break
         if error is None:
             concrete = [row for row in self.entries
                         if row.get("_course_entry") is None]
@@ -2931,6 +2957,14 @@ class CourseBuilder:
                       "banner", "background"):
             text = str(raw.get(field, "")).strip()
             values[field] = text
+            if text != getattr(current, field) and \
+                    str(raw.get(field, "")).lstrip(
+                        " \t").startswith("#"):
+                return None, (
+                    f"{labels[field]} cannot start with '#': "
+                    "the game reads a '#' at the start of the "
+                    "value as a new directive, so it would be "
+                    "lost.")
             if text != getattr(current, field) and (
                     any(char in text for char in (";", ":", "\r", "\n"))
                     or "//" in text or text.endswith("\\")):
@@ -4025,6 +4059,12 @@ class CourseBuilder:
 
     def _save_current(self):
         title = self.title_var.get().strip()
+        # Prospective output (Proposal 0043 stage 1): the
+        # exact repaired bytes are built first, every
+        # confirmation is computed against them, and those
+        # same bytes -- never a reserialization -- are what
+        # the backstop verifies and the write replaces.
+        data = self._serialized_bytes(title)
         if not self.validate(title):
             return
         path = self._current_path
@@ -4053,7 +4093,15 @@ class CourseBuilder:
                         "since it was opened. Overwrite those changes?",
                         parent=self.window):
                     return
-        data = self._serialized_bytes(title)
+        refusal = verify_course_write(
+            data, getattr(self, "_document", None),
+            self.entries, title,
+            getattr(self, "_details", None))
+        if refusal is not None:
+            messagebox.showerror(
+                "Could not save course", refusal,
+                parent=self.window)
+            return
         try:
             write_course_bytes_atomically(data, path)
         except OSError as exc:
@@ -4083,6 +4131,10 @@ class CourseBuilder:
         check. Rows are not given nodes by the save.
         """
         title = self.title_var.get().strip()
+        # Prospective output, as in _save_current: build the
+        # exact bytes first, confirm against them, write
+        # those same bytes (Proposal 0043 stage 1).
+        data = self._serialized_bytes(title)
         if not self.validate(title):
             return
         if getattr(self, "_current_path", None):
@@ -4132,7 +4184,15 @@ class CourseBuilder:
                         "Save there anyway?",
                         parent=self.window):
                 return
-        data = self._serialized_bytes(title)
+        refusal = verify_course_write(
+            data, getattr(self, "_document", None),
+            self.entries, title,
+            getattr(self, "_details", None))
+        if refusal is not None:
+            messagebox.showerror(
+                "Could not save course", refusal,
+                parent=self.window)
+            return
         try:
             write_course_bytes_atomically(data, path)
         except OSError as exc:
@@ -4270,6 +4330,13 @@ class CourseBuilder:
             messagebox.showwarning(title, str(exc), parent=self.window)
             return
 
+        refusal = verify_course_append(
+            existing, addition, self.entries)
+        if refusal is not None:
+            messagebox.showwarning(
+                "Cannot append safely", refusal,
+                parent=self.window)
+            return
         try:
             with open(path, "ab") as handle:
                 handle.write(addition)

@@ -6545,3 +6545,169 @@ class CourseBuilderQueuePersistenceTests(unittest.TestCase):
             self._save_new(builder, Path(directory) / "n.crs")
         self.assertFalse(builder._queue_held)
         self.assertIsNone(builder._test_reporter.value)
+
+
+class ScannerFidelityBuilderTests(unittest.TestCase):
+    """Proposal 0043 stage 1 at the builder surface."""
+
+    def _builder(self, entries=()):
+        builder = make_builder(entries, _open_library())
+        builder.title_var = _TitleVar()
+        return builder
+
+    def _open(self, builder, path):
+        mock_fd = Mock(askopenfilename=Mock(return_value=str(path)))
+        mock_mb = Mock()
+        mock_mb.askyesno.return_value = True
+        with patch.object(course_builder, "filedialog", mock_fd), \
+                patch.object(course_builder, "messagebox", mock_mb):
+            builder.open_course()
+        return mock_mb
+
+    def test_open_report_doubled_tag_malformed_count(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mine.crs"
+            path.write_bytes(
+                b"#COURSE:Mine;\n"
+                b"#SONG:#SONG:Pack/Alpha:Hard:;\n")
+            builder = self._builder()
+            self._open(builder, path)
+            self.assertEqual(len(builder.entries), 2)
+            report = builder._dialog_status_var.set.call_args[0][0]
+            self.assertIn(
+                "1 malformed entry is dropped by the game.",
+                report)
+
+    def test_preview_malformed_first_pack_vanished_second(self):
+        document, nodes = library_course.parse_course_document(
+            b"#COURSE:T;\n#SONG:#SONG:Pack/Alpha:Hard:;\n")
+        rows = library_course.resolve_course_entries(
+            nodes, _open_library())
+        created = library_course.special_entry_row(
+            library_course.SpecialEntry(
+                "pack-random", pack="Gone"), "Medium")
+        builder = self._builder(rows + [created])
+        builder._preview_labels = [Mock(), Mock(), Mock()]
+        builder._refresh_preview()
+        lines = [label.configure.call_args.kwargs["text"]
+                 for label in builder._preview_labels]
+        self.assertIn("malformed entry", lines[0])
+        self.assertIn("pack not in the library", lines[1])
+
+    def test_details_dialog_leading_hash_refused(self):
+        builder = self._builder()
+        raw = {"translit": "", "scripter": "",
+               "description": "#foo", "banner": "",
+               "background": "", "lives": "", "meter": "",
+               "gain": "", "repeat": False}
+        details, error = builder._details_from_input(raw)
+        self.assertIsNone(details)
+        self.assertIn("Description cannot start with '#'", error)
+
+    def test_restored_title_and_details_blocked_at_save(self):
+        alpha = dict(_open_library()[0])
+        builder = self._builder([alpha])
+        builder._details = library_course.CourseDetails(
+            description="#foo")
+        mock_mb = Mock()
+        with patch.object(course_builder, "messagebox", mock_mb):
+            self.assertFalse(builder.validate("Mine"))
+        self.assertIn(
+            "Description cannot start with '#'",
+            mock_mb.showerror.call_args[0][1])
+        builder._details = library_course.CourseDetails()
+        mock_mb = Mock()
+        with patch.object(course_builder, "messagebox", mock_mb):
+            self.assertFalse(builder.validate("#1 Hits"))
+        self.assertIn(
+            "start with '#'",
+            mock_mb.showerror.call_args[0][1])
+
+    def test_backstop_refusal_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mine.crs"
+            original = (b"#SONG:Pack/Alpha:Hard:;\n"
+                        b"#COURSE:Title\\\n"
+                        b"#SONG:Pack/Beta:Medium:;\n")
+            path.write_bytes(original)
+            builder = self._builder()
+            self._open(builder, path)
+            builder.entries = builder.entries[:1]
+            mock_mb = Mock()
+            mock_mb.askyesno.return_value = True
+            with patch.object(course_builder, "messagebox",
+                              mock_mb):
+                builder.save_course()
+            self.assertEqual(path.read_bytes(), original)
+            self.assertIn(
+                "Edit the course title",
+                mock_mb.showerror.call_args[0][1])
+
+    def test_prospective_bytes_confirmed_are_bytes_written(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mine.crs"
+            original = (b"#COURSE:Mine;\n"
+                        b"#SONG:Pack/Alpha:Hard:;\n"
+                        b"#GAINSECONDS:30;\n"
+                        b"#SONG:Pack/Beta:Medium:;\n")
+            path.write_bytes(original)
+            builder = self._builder()
+            self._open(builder, path)
+            builder.entries = list(reversed(builder.entries))
+            prospective = builder._serialized_bytes(
+                builder.title_var.get())
+            # Declining the effect confirmation writes
+            # nothing.
+            mock_mb = Mock()
+            mock_mb.askyesno.return_value = False
+            with patch.object(course_builder, "messagebox",
+                              mock_mb):
+                builder.save_course()
+            self.assertEqual(path.read_bytes(), original)
+            # Confirming writes the prospective bytes exactly,
+            # with no reserialization between confirmation
+            # and write.
+            mock_mb = Mock()
+            mock_mb.askyesno.return_value = True
+            with patch.object(course_builder, "messagebox",
+                              mock_mb):
+                builder.save_course()
+            self.assertEqual(path.read_bytes(), prospective)
+
+
+    def test_save_writes_prospective_bytes_not_reserialized(self):
+        # Proposal 0043 section 4.5: confirmations are
+        # computed against the prospective bytes and those
+        # same bytes are written. Mutating the queue during
+        # validation must not change what lands on disk --
+        # a reserialize-after-confirmation implementation
+        # would write the mutated queue instead.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mine.crs"
+            original = (b"#COURSE:Mine;\n"
+                        b"#SONG:Pack/Alpha:Hard:;\n"
+                        b"#SONG:Pack/Beta:Medium:;\n")
+            path.write_bytes(original)
+            builder = self._builder()
+            self._open(builder, path)
+            builder.title_var.set("Renamed")
+            builder._serialized_bytes("Renamed")
+
+            def mutate_during_validate(title=None,
+                                       prompt_always=False):
+                builder.entries = list(
+                    reversed(builder.entries))
+                return True
+
+            builder.validate = mutate_during_validate
+            mock_mb = Mock()
+            mock_mb.askyesno.return_value = True
+            with patch.object(course_builder, "messagebox",
+                              mock_mb):
+                builder.save_course()
+            # The backstop verifies the prospective bytes
+            # against the queue as it now stands, so the
+            # mutated queue refuses rather than writing
+            # either version silently.
+            self.assertEqual(path.read_bytes(), original)
+            mock_mb.showerror.assert_called_once()

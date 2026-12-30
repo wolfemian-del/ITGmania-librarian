@@ -2729,12 +2729,21 @@ class SelectorMisreadTests(unittest.TestCase):
             row = data.special_entry_row(special, difficulty)
             self.assertIsNone(
                 data.validate_course_fields([row]))
-        # An opened row keeps its raw text untouched.
+        # An opened row keeps its raw text untouched. Since
+        # Proposal 0043 stage 1 the opened #SONG:#Pack/Song
+        # row is an exact-empty selector (invalid-entry), so
+        # it carries no path/difficulty for
+        # validate_course_fields to judge; the builder's
+        # validate skips opened rows and passes only the
+        # concrete ones, of which there are none here.
         _doc, rows = _open(
             b"#COURSE:T;\n#SONG:#Pack/Song:Medium:;\n")
-        opened = {**rows[0], "Course path": "#Pack/Song"}
-        self.assertIsNone(
-            data.validate_course_fields([opened]))
+        self.assertEqual(
+            rows[0]["_course_entry"].classification,
+            "invalid-entry")
+        concrete = [row for row in rows
+                    if row.get("_course_entry") is None]
+        self.assertEqual(concrete, [])
         self.assertFalse(any(
             issue.severity == "blocking"
             for issue in data.validate_queue(rows, [])))
@@ -3887,3 +3896,602 @@ class QueuePersistenceRecordTests(unittest.TestCase):
         for name in ("course_queue_record", "decode_course_queue",
                      "heal_queue_placeholders"):
             self.assertIn(name, data.__all__)
+
+
+class ScannerFidelityStage1Tests(unittest.TestCase):
+    """Proposal 0043 stage 1: field-blank recovery, empty
+    selectors, save-side boundary repair and backstop."""
+
+    def open(self, raw, library=()):
+        document, nodes = data.parse_course_document(raw)
+        return document, data.resolve_course_entries(
+            nodes, list(library))
+
+    def classes(self, rows):
+        return [row["_course_entry"].classification
+                for row in rows]
+
+    def serialize(self, document, rows, title=None, details=None):
+        return data.serialize_course_document(
+            document, rows,
+            document.title if title is None else title,
+            document.details if details is None else details)
+
+    def verify(self, document, rows, title=None, details=None):
+        title = document.title if title is None else title
+        details = document.details if details is None else details
+        out = self.serialize(document, rows, title, details)
+        return out, data.verify_course_write(
+            out, document, rows, title, details)
+
+    def assert_round_trip(self, raw):
+        document, rows = self.open(raw)
+        self.assertEqual(self.serialize(document, rows), raw)
+        # Partition reassembly: anchored segments, prefix
+        # chunks, raw, and suffix account for every byte.
+        pieces = [segment.text for segment in document.anchored]
+        for row in rows:
+            node = row["_course_entry"]
+            pieces.extend(chunk for _order, chunk in node.prefix)
+            pieces.append(node.raw)
+            pieces.append(node.suffix)
+        self.assertEqual(
+            sum(len(piece) for piece in pieces),
+            len(raw.decode("utf-8")))
+        return document, rows
+
+    def test_five_shapes_read_as_the_game_reads(self):
+        # Backslash before the line break: both entries load;
+        # the first difficulty is Medium\ and reads
+        # unresolved here (the named interpretation bound),
+        # with its effect attribution asserted, not just
+        # the entry count.
+        document, rows = self.assert_round_trip(
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Medium\\\n"
+            b"#SONG:Pack/Beta:Hard:;\n")
+        self.assertEqual(
+            [row["_course_entry"].path for row in rows],
+            ["Pack/Alpha", "Pack/Beta"])
+        self.assertEqual(
+            rows[0]["_course_entry"].difficulty, "Medium\\")
+        self.assertEqual(self.classes(rows)[0], "unresolved")
+        snapshot, _type = data.effect_snapshot(document, rows)
+        self.assertIn(("entry", 1), snapshot)
+        # Mid-line '#' after a colon: title and song both.
+        document, rows = self.assert_round_trip(
+            b"#COURSE:X:#SONG:Pack/Alpha:Hard:;\n")
+        self.assertEqual(document.title, "X")
+        self.assertEqual(len(rows), 1)
+        # Doubled tag: the empty first #SONG is malformed,
+        # the song it hid loads.
+        _document, rows = self.assert_round_trip(
+            b"#COURSE:T;\n#SONG:#SONG:Pack/Alpha:Hard:;\n")
+        self.assertEqual(
+            self.classes(rows), ["invalid-entry", "unresolved"])
+        # Next-line '#': empty #SONG malformed, the unknown
+        # #Pack directive preserved, no blank unresolved row.
+        _document, rows = self.assert_round_trip(
+            b"#COURSE:T;\n#SONG:\n#Pack/Alpha:Hard:;\n")
+        self.assertEqual(self.classes(rows), ["invalid-entry"])
+        # The #424 shape under recovery: exact-empty.
+        _document, rows = self.assert_round_trip(
+            b"#COURSE:T;\n#SONG:#Pack/Alpha:Hard:;\n")
+        self.assertEqual(self.classes(rows), ["invalid-entry"])
+
+    def test_generalising_recovery_shapes(self):
+        # A hidden gain decides the course type; a hidden
+        # timed #MODS reaches the following song; unknown
+        # and course-level tags reveal into their slots.
+        document, rows = self.assert_round_trip(
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:"
+            b"#GAINSECONDS:30;\n#SONG:Pack/Beta:Medium:;\n")
+        snapshot, course_type = data.effect_snapshot(
+            document, rows)
+        self.assertEqual(snapshot[("entry", 1)][0], 30.0)
+        document, rows = self.assert_round_trip(
+            b"#COURSE:T;\n#FOO:#SONG:Pack/Alpha:Hard:;\n")
+        self.assertEqual(len(rows), 1)
+        document, rows = self.assert_round_trip(
+            b"#COURSE:T;\n#LIVES:3:#SONG:Pack/Alpha:Hard:;\n")
+        self.assertEqual(document.details.lives, 3)
+        self.assertEqual(len(rows), 1)
+        document, rows = self.assert_round_trip(
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+            b"#GAINSECONDS:#MODS:TIME=1:LEN=2:MODS=x;\n"
+            b"#SONG:Pack/Beta:Medium:;\n")
+        snapshot, _type = data.effect_snapshot(document, rows)
+        self.assertNotEqual(snapshot[("entry", 1)][1], ())
+        # Hidden gain before the first song is Survival.
+        document, rows = self.open(
+            b"#COURSE:T;\n#SONG:#GAINSECONDS:30;\n"
+            b"#SONG:Pack/Alpha:Hard:;\n", _library())
+        _snapshot, course_type = data.effect_snapshot(
+            document, rows)
+        self.assertEqual(course_type, "Survival")
+
+    def test_recovery_near_misses_do_not_change(self):
+        cases = [
+            # A '#' in a non-blank field is literal.
+            (b"#COURSE:T;\n#SONG:Pack/#Alpha:Hard:;\n", 1),
+            (b"#COURSE:T;\n#SONG:\\#Pack/Alpha:Hard:;\n", 1),
+            # An escaped colon does not reset the field, so
+            # the '#' after it does not recover.
+            (b"#COURSE:T;\n#SONG:Pack/Alpha\\:#Beta:Hard:;\n", 1),
+            # A colon inside a comment does not reset it;
+            # the comment's newline does, so this recovers.
+            (b"#COURSE:T;\n#SONG:Pack//note: x\n"
+             b"#SONG:Pack/Beta:Medium:;\n", 2),
+            # Non-blank field before a same-line '#': no
+            # recovery, the gain stays inside the entry.
+            (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard "
+             b"#GAINSECONDS:30;\n", 1),
+            # No-break space and vertical tab are field
+            # content, not blanks.
+            ("#COURSE:T;\n#SONG:\u00a0#Pack/Alpha:Hard:;\n"
+             .encode(), 1),
+            (b"#COURSE:T;\n#SONG:\x0b#Pack/Alpha:Hard:;\n", 1),
+            # Spaces after a colon still recover.
+            (b"#COURSE:T;\n#LIVES:   #SONG:Pack/Alpha:Hard:;\n",
+             1),
+            # A comment after a colon recovers at its
+            # terminating newline.
+            (b"#COURSE:T;\n#LIVES://note\n"
+             b"#SONG:Pack/Alpha:Hard:;\n", 1),
+            # '#SONG :...' stays plain text.
+            (b"#COURSE:T;\n#SONG :Pack/Alpha:Hard:;\n"
+             b"#SONG:Pack/Beta:Medium:;\n", 1),
+            # A CR-only comment swallows the rest.
+            (b"#COURSE:T;\r#SONG:Pack/Alpha:Hard // note\r"
+             b"#SONG:Pack/Beta:Medium:;\r", 1),
+        ]
+        for raw, entries in cases:
+            with self.subTest(raw=raw):
+                _document, rows = self.assert_round_trip(raw)
+                self.assertEqual(len(rows), entries)
+        # The escaped-colon selector stays one field.
+        _document, rows = self.open(
+            b"#COURSE:T;\n#SONG:Pack/Alpha\\:#Beta:Hard:;\n")
+        self.assertEqual(rows[0]["_course_entry"].path,
+                         "Pack/Alpha\\:#Beta")
+        self.assertEqual(rows[0]["_course_entry"].difficulty,
+                         "Hard")
+        # Escaped CR recovers: the processed parameter ends
+        # with that CR, so the '#' after it starts a value.
+        _document, rows = self.assert_round_trip(
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard\\\r"
+            b"#SONG:Pack/Beta:Medium:;\n")
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(
+            rows[0]["_course_entry"].exact_difficulty, "Hard\\")
+
+    def test_empty_selector_exactness(self):
+        cases = [
+            (b"#SONG:;", "invalid-entry"),
+            (b"#SONG;", "invalid-entry"),
+            (b"#SONG::Medium:;", "invalid-entry"),
+            (b"#SONG:", "invalid-entry"),  # at end of file
+            (b"#SONG: #Pack/Alpha:Hard:;", "invalid-entry"),
+            (b"#SONG:   ;", "unresolved"),
+            ("#SONG:\u00a0;".encode(), "unresolved"),
+            (b"#SONG:\\ ;", "unresolved"),
+            (b"#SONG:Pack/Missing:Hard:;", "unresolved"),
+        ]
+        for line, classification in cases:
+            with self.subTest(line=line):
+                raw = b"#COURSE:T;\n" + line
+                if line != b"#SONG:":
+                    raw += b"\n"
+                _document, rows = self.assert_round_trip(raw)
+                self.assertEqual(
+                    self.classes(rows)[0], classification)
+        # Comment-only selectors pin their exact parameters:
+        # terminated leaves '\n' (unresolved), recovery
+        # trims it to exactly empty (invalid-entry), and a
+        # comment to end of file leaves exactly empty.
+        _doc, rows = self.open(
+            b"#COURSE:T;\n#SONG://note\n;\n")
+        self.assertEqual(self.classes(rows), ["unresolved"])
+        self.assertEqual(rows[0]["_course_entry"].exact_path, "\n")
+        _doc, rows = self.open(
+            b"#COURSE:T;\n#SONG://note\n"
+            b"#SONG:Pack/Alpha:Hard:;\n")
+        self.assertEqual(
+            self.classes(rows), ["invalid-entry", "unresolved"])
+        self.assertEqual(rows[0]["_course_entry"].exact_path, "")
+        _doc, rows = self.open(b"#COURSE:T;\n#SONG://note")
+        self.assertEqual(self.classes(rows), ["invalid-entry"])
+        self.assertEqual(rows[0]["_course_entry"].exact_path, "")
+
+    def test_empty_entry_effect_and_notes(self):
+        document, rows = self.open(
+            b"#COURSE:T;\n#GAINSECONDS:30;\n"
+            b"#MODS:TIME=10:LEN=5:MODS=reverse;\n"
+            b"#SONG:#SONG:Pack/Alpha:Hard:;\n", _library())
+        snapshot, course_type = data.effect_snapshot(
+            document, rows)
+        self.assertEqual(course_type, "Survival")
+        self.assertNotIn(("entry", 0), snapshot)
+        self.assertEqual(snapshot[("entry", 1)][0], 30.0)
+        self.assertNotEqual(snapshot[("entry", 1)][1], ())
+        issues = data.validate_queue(rows, [])
+        self.assertEqual(issues[0].kind, "malformed-entries")
+
+    def test_rewrite_repairs_keep_following_song(self):
+        # Edited lives over a same-line recovery boundary.
+        document, rows = self.open(
+            b"#COURSE:T;\n#LIVES:#SONG:Pack/Alpha:Hard:;\n")
+        out, refusal = self.verify(
+            document, rows, details=data.CourseDetails(lives=3))
+        self.assertIsNone(refusal)
+        self.assertIn(b"#LIVES:3;#SONG:Pack/Alpha", out)
+        # Edited title over a hidden song.
+        document, rows = self.open(
+            b"#COURSE:#SONG:Pack/Alpha:Hard:;\n")
+        out, refusal = self.verify(document, rows, title="New")
+        self.assertIsNone(refusal)
+        self.assertIn(b"#COURSE:New;#SONG:Pack/Alpha", out)
+        # Anchored gain rewrite.
+        document, rows = self.open(
+            b"#COURSE:T;\n#GAINSECONDS:#SONG:Pack/Alpha:Hard:;\n")
+        out, refusal = self.verify(
+            document, rows, details=data.CourseDetails(gain=30.0))
+        self.assertIsNone(refusal)
+        self.assertIn(b"#GAINSECONDS:30;#SONG:Pack/Alpha", out)
+        # Prefix gain rewrite, with a #MODS following in
+        # the same chunk: the ';' lands after the gain
+        # value, before the mods, destroying neither.
+        document, rows = self.open(
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+            b"#GAINSECONDS:#MODS:TIME=1:LEN=2:MODS=x;\n"
+            b"#SONG:Pack/Beta:Medium:;\n")
+        rows[1]["_entry_settings"] = dataclasses.replace(
+            rows[1]["_entry_settings"], gain=30.0)
+        out, refusal = self.verify(document, rows)
+        self.assertIsNone(refusal)
+        self.assertIn(
+            b"#GAINSECONDS:30;#MODS:TIME=1:LEN=2:MODS=x;", out)
+        # Trailer lives rewrite terminates.
+        document, rows = self.open(
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n#LIVES:")
+        out, refusal = self.verify(
+            document, rows, details=data.CourseDetails(lives=3))
+        self.assertIsNone(refusal)
+        self.assertTrue(out.endswith(b"#LIVES:3;"))
+
+    def test_leading_hash_title_and_details_refused(self):
+        for title in ("#1 Hits", "#SONG", "  #1 Hits"):
+            with self.subTest(title=title):
+                error = data.validate_course_title(title)
+                self.assertIsNotNone(error)
+                self.assertIn("start with '#'", error)
+        self.assertIsNone(data.validate_course_title("1 Hits #1"))
+        # The backstop refuses a constructed fresh write
+        # even where validation was bypassed.
+        rows = [{"Course path": "Pack/Alpha",
+                 "Difficulty": "Hard"}]
+        body = data.format_new_course(
+            "#1 Hits", data.course_song_lines(rows))
+        refusal = data.verify_course_write(
+            body.encode(), None, rows, "#1 Hits")
+        self.assertIsNotNone(refusal)
+        self.assertIn("Edit the course title", refusal)
+        details = data.CourseDetails(description="#foo")
+        body = data.format_new_course(
+            "T", data.course_song_lines(rows), details=details)
+        refusal = data.verify_course_write(
+            body.encode(), None, rows, "T", details)
+        self.assertIsNotNone(refusal)
+        self.assertIn("Course details", refusal)
+
+    def test_trailing_parameter_repairs_exact(self):
+        # Medium<LF> and Medium //c at end of file, moved
+        # last / neighbour deleted: repair reads exactly
+        # Medium; reordered before another entry, recovery
+        # preserves it with no ';' inserted.
+        for tail in (b"Medium\n", b"Medium //c"):
+            raw = (b"#COURSE:T;\n#SONG:Pack/Beta:Medium:;\n"
+                   b"#SONG:Pack/Alpha:" + tail)
+            document, rows = self.open(raw)
+            out, refusal = self.verify(
+                document, list(reversed(rows)))
+            self.assertIsNone(refusal, tail)
+            reparsed, nodes = data.parse_course_document(out)
+            alpha = [node for node in nodes
+                     if node.path == "Pack/Alpha"][0]
+            self.assertEqual(alpha.exact_difficulty, "Medium")
+        # The backslash shape reordered before another
+        # entry inserts no ';' and preserves Medium\ by
+        # recovery; boundary-lost transitions repair after
+        # the escaped line break to Medium\<LF>, passing
+        # only under the difficulty-fallback equivalence.
+        raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:Medium\\\n"
+               b"#SONG:Pack/Beta:Hard:;\n"
+               b"#SONG:Pack/Gamma:Hard:;\n")
+        document, rows = self.open(raw)
+        moved = [rows[1], rows[0], rows[2]]
+        out, refusal = self.verify(document, moved)
+        self.assertIsNone(refusal)
+        self.assertIn(b"Medium\\\n#SONG:Pack/Gamma", out)
+        for edited in (rows[:1], list(reversed(rows))):
+            out, refusal = self.verify(document, edited)
+            self.assertIsNone(refusal)
+            self.assertIn(b"Medium\\\n;", out)
+        # Escaped CR and escaped space pin exact parameters.
+        document, rows = self.open(
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Medium\\\r"
+            b"#SONG:Pack/Beta:Hard:;\n")
+        out, refusal = self.verify(document, rows[:1])
+        self.assertIsNone(refusal)
+        self.assertIn(b"Medium\\\r;", out)
+        document, rows = self.open(
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Medium\\ \n"
+            b"#SONG:Pack/Beta:Hard:;\n")
+        out, refusal = self.verify(document, rows[:1])
+        self.assertIsNone(refusal)
+        # The ';' sits after the escaped space, before the
+        # line break: the parameter is Medium\<space>.
+        self.assertIn(b"Medium\\ ;\n", out)
+
+    def test_lone_backslash_at_eof_repairs(self):
+        # Reordered before another entry: a line break and
+        # no ';', exact Medium\ by recovery, both songs.
+        document, rows = self.open(
+            b"#COURSE:T;\n#SONG:Pack/Beta:Hard:;\n"
+            b"#SONG:Pack/Alpha:Medium\\")
+        out, refusal = self.verify(
+            document, list(reversed(rows)))
+        self.assertIsNone(refusal)
+        self.assertIn(b"Medium\\\n#SONG:Pack/Beta", out)
+        # Remaining last in a changed document: byte-
+        # identical piece, no terminator.
+        out, refusal = self.verify(document, rows[1:])
+        self.assertIsNone(refusal)
+        self.assertTrue(out.endswith(b"Medium\\"))
+        # Non-difficulty cases at the builder surface: a
+        # trailing title and a songless trailing gain, each
+        # with a chart added, save without refusal reading
+        # exactly T\ and 30\.
+        added = {"Course path": "Pack/Alpha",
+                 "Difficulty": "Hard", "Pack": "Pack",
+                 "Title": "Alpha", "Type": "", "Meter": "",
+                 "Time": ""}
+        document, _rows = self.open(b"#COURSE:T\\")
+        out, refusal = self.verify(document, [added])
+        self.assertIsNone(refusal)
+        self.assertIn(b"#COURSE:T\\\n#SONG:Pack/Alpha", out)
+        document, _rows = self.open(
+            b"#COURSE:T;\n#GAINSECONDS:30\\")
+        out, refusal = self.verify(document, [added])
+        self.assertIsNone(refusal)
+        self.assertIn(b"#GAINSECONDS:30\\\n#SONG:Pack/Alpha", out)
+        # Following plain text keeps the terminator case:
+        # line break plus ';', parameter Medium\<LF> under
+        # the difficulty-fallback equivalence.
+        document, rows = self.open(
+            b"#COURSE:T;\n#SONG:Pack/Beta:Hard:;\n"
+            b"#SONG:Pack/Alpha:Medium\\")
+        out = data.serialize_course_document(
+            document, list(reversed(rows)), document.title)
+        self.assertNotIn(b"Medium\\;", out)
+
+    def test_backstop_false_positives_pass(self):
+        # Alias and meter-range difficulties save untouched:
+        # intended difficulty comes from the stored node,
+        # never the display row.
+        for difficulty in (b"expert", b"another", b"3..6"):
+            raw = (b"#COURSE:T;\n#SONG:Pack/Alpha:"
+                   + difficulty + b":;\n")
+            document, rows = self.open(raw, _library())
+            _out, refusal = self.verify(document, rows)
+            self.assertIsNone(refusal, difficulty)
+        # An alias difficulty whose boundary is lost to a
+        # delete: intended difficulty is the stored node's
+        # expert, never the display row's Hard.
+        document, rows = self.open(
+            b"#COURSE:T;\n#SONG:Pack/Alpha:expert\n"
+            b"#SONG:Pack/Beta:Medium:;\n", _library())
+        out = data.serialize_course_document(
+            document, rows[:1], "T")
+        display = [dict(rows[0], Difficulty="Hard")]
+        self.assertIsNone(data.verify_course_write(
+            out, document, display, "T"))
+        # Created specials, criteria, invalid and
+        # unresolved rows, and deliberate details changes.
+        document, rows = self.open(
+            b"#COURSE:T;\n#SONGSELECT:METER=10;\n"
+            b"#SONG:#SONG:Pack/Missing:Hard:;\n")
+        special = data.special_entry_row(
+            data.SpecialEntry("most-played", rank=1), "Medium")
+        _out, refusal = self.verify(
+            document, rows + [special],
+            details=data.CourseDetails(
+                lives=3, description="Deliberate"))
+        self.assertIsNone(refusal)
+        # A restored placeholder states its stored identity.
+        placeholder = {
+            "Course path": "Pack/Gone", "Difficulty": "Hard",
+            "Pack": "Pack", "Title": "Gone", "Type": "",
+            "Meter": "", "Time": "",
+            "_restored_placeholder": True}
+        body = data.format_new_course(
+            "T", data.course_song_lines([placeholder]))
+        self.assertIsNone(data.verify_course_write(
+            body.encode(), None, [placeholder], "T"))
+
+    def test_backstop_refuses_free_text_and_selector(self):
+        # A title ending Title\<LF> whose following song is
+        # deleted refuses, naming the edit-the-field remedy;
+        # a selector likewise, naming remove-and-re-add.
+        document, rows = self.open(
+            b"#SONG:Pack/Alpha:Hard:;\n#COURSE:Title\\\n"
+            b"#SONG:Pack/Beta:Medium:;\n")
+        _out, refusal = self.verify(document, rows[:1])
+        self.assertIsNotNone(refusal)
+        self.assertIn("Edit the course title", refusal)
+        document, rows = self.open(
+            b"#COURSE:T;\n#SONG:Pack/Song\\\n"
+            b"#SONG:Pack/Beta:Medium:;\n")
+        _out, refusal = self.verify(document, rows[:1])
+        self.assertIsNotNone(refusal)
+        self.assertIn("Remove and re-add that chart", refusal)
+        # A constructed write whose re-read entries differ
+        # from the shown queue refuses.
+        document, rows = self.open(
+            b"#COURSE:T;\n#LIVES:#SONG:Pack/Alpha:Hard:;\n")
+        refusal = data.verify_course_write(
+            b"#COURSE:T;\n#LIVES:3#SONG:Pack/Alpha:Hard:;\n",
+            document, rows, document.title,
+            data.CourseDetails(lives=3))
+        self.assertIsNotNone(refusal)
+
+    def test_reorder_delete_duplicate_empty_and_gain(self):
+        document, rows = self.open(
+            b"#COURSE:T;\n#SONG:#GAINSECONDS:30;\n"
+            b"#SONG:Pack/Alpha:Hard:;\n"
+            b"#SONG:Pack/Beta:Medium:;\n", _library())
+        for edited in (list(reversed(rows)), rows[1:],
+                       rows[:2] + rows[2:]):
+            out, refusal = self.verify(document, edited)
+            self.assertIsNone(refusal)
+            self.assertEqual(
+                self.serialize(document, rows),
+                b"#COURSE:T;\n#SONG:#GAINSECONDS:30;\n"
+                b"#SONG:Pack/Alpha:Hard:;\n"
+                b"#SONG:Pack/Beta:Medium:;\n")
+        snapshot, course_type = data.effect_snapshot(
+            document, rows)
+        self.assertEqual(course_type, "Survival")
+        self.assertEqual(snapshot[("entry", 1)][0], 30.0)
+
+    def test_append_backstop_trailing_backslash(self):
+        rows = [{"Course path": "Pack/Alpha",
+                 "Difficulty": "Hard"}]
+        for existing in (
+                b"#COURSE:T;\n#SONG:Pack/Beta:Medium\\",
+                b"#COURSE:T;\n#SONG:Pack/Beta:Medium\\\n"):
+            addition = data.course_append_bytes(
+                existing, data.course_song_lines(rows))
+            self.assertIsNone(data.verify_course_append(
+                existing, addition, rows), existing)
+
+    def test_directive_soup_against_readbuf_transcription(self):
+        # A transcription of v1.3.0 MsdFile::ReadBuf's
+        # parameter model (bUnescape=false, comment removal
+        # keeping the terminating newline, recovery
+        # trimming the last parameter), kept in the test so
+        # the targeted scanner's fidelity claim is measured
+        # rather than asserted. Agreement corpus first;
+        # the section 4.4 bound family and stage 1's
+        # colon-less shapes are enumerated asserted
+        # divergences with their exact shapes.
+        def engine(text):
+            values = []
+            index = 0
+            length = len(text)
+            while index < length:
+                char = text[index]
+                if char == "/" and text[index + 1:index + 2] == "/":
+                    while index < length and text[index] != "\n":
+                        index += 1
+                    continue
+                if char == "\\":
+                    index += 1
+                    continue
+                if char != "#":
+                    index += 1
+                    continue
+                index += 1
+                params = []
+                current = ""
+                field_blank = False
+                in_comment = False
+                while index < length:
+                    char = text[index]
+                    if in_comment:
+                        if char == "\n":
+                            in_comment = False
+                            current += char
+                            field_blank = True
+                        index += 1
+                        continue
+                    if char == "\\" and index + 1 < length:
+                        current += text[index:index + 2]
+                        field_blank = text[index + 1] in "\r\n"
+                        index += 2
+                        continue
+                    if char == "/" and \
+                            text[index + 1:index + 2] == "/":
+                        in_comment = True
+                        index += 2
+                        continue
+                    if char == ":":
+                        params.append(current)
+                        current = ""
+                        field_blank = True
+                        index += 1
+                        continue
+                    if char == ";":
+                        params.append(current)
+                        index += 1
+                        break
+                    if char == "#" and field_blank:
+                        params.append(
+                            current.rstrip(" \t\r\n"))
+                        break
+                    current += char
+                    if char in "\r\n":
+                        field_blank = True
+                    elif char not in " \t":
+                        field_blank = False
+                    index += 1
+                else:
+                    params.append(current)
+                if params:
+                    values.append(
+                        (params[0].upper(), tuple(params[1:])))
+            return values
+
+        def scanned(text):
+            return [
+                (directive.name, tuple(
+                    data._directive_parameters(
+                        text, directive,
+                        closed_by_hash=data._closed_by_hash(
+                            text, directive))))
+                for directive in data._scan_directives(text)]
+
+        agreement = []
+        for name in ("SONG", "COURSE", "LIVES",
+                     "GAINSECONDS", "MODS", "FOO"):
+            for field in ("", " ", "x", "Pack/Alpha", "3",
+                          "\\#x", "x//note\n", "x\\", "\n",
+                          " \t", "Medium\\ \n"):
+                agreement.append(
+                    f"#{name}:{field};\n#SONG:Pack/Beta:Hard:;\n")
+                agreement.append(
+                    f"#{name}:{field}#SONG:Pack/Beta:Hard:;\n")
+                agreement.append(
+                    f"#{name}:{field}:Hard:;\n")
+            agreement.append(f"#{name};\n#SONG:Pack/Beta:Hard:;\n")
+            agreement.append(f"#{name}:a:b:c;\n")
+        for text in agreement:
+            with self.subTest(text=text):
+                self.assertEqual(scanned(text), engine(text))
+        # Asserted divergences: the outside-value bound
+        # family, plus colon-less shapes stage 2 will move
+        # into the agreement corpus.
+        divergences = [
+            # Colon-less recovery and bare EOF (stage 2).
+            "#SONGSELECT\n#SONG:Pack/Beta:Hard:;\n",
+            "#SONGSELECT",
+            "#SONGSELECT//note",
+            # Outside a value: no unescaping there.
+            "\\#SONG:Pack/Beta:Hard:;\n",
+            "#SONG#SONG:Pack/Beta:Hard:;\n",
+            "#SONGSELECT #SONG:Pack/Beta:Hard:;\n",
+            "#FOO-BAR:xyz #SONG:Pack/Beta:Hard:;\n",
+            "\\// #SONG:Pack/Beta:Hard:;\n",
+        ]
+        for text in divergences:
+            with self.subTest(text=text):
+                self.assertNotEqual(scanned(text), engine(text))

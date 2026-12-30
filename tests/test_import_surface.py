@@ -196,6 +196,8 @@ class ImportSurfaceTests(unittest.TestCase):
             "timed_attack_from_input",
             "validate_course_fields",
             "validate_course_title",
+            "verify_course_append",
+            "verify_course_write",
             "write_course_bytes_atomically",
         ), module=library_course)
 
