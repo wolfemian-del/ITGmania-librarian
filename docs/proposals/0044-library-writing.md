@@ -10,6 +10,52 @@
 
 ---
 
+## Revision 3 (2026-12-30, from ChatGPT-6 and Greptile on Revision 2)
+
+Revision 3 folds ChatGPT-6's Revision 2 review and Greptile's
+re-trigger on Revision 2, before Claude's lane. Backup disposition
+for an indeterminate replace is pinned: the backup and manifest
+entry are retained and marked unresolved, never pruned until
+reconciliation, while backups for never-attempted later replaces
+are removed (§4.5). The operation table no longer mixes plan
+operations with app-state sub-operations: recycling a `.bak` is
+the `in_place` plan operation, and manifest reconciliation is a
+sub-operation authorized by the containing plan's gate but
+outside its operation list (§4.2). The Q2 audit-rotation
+alternative is removed from the normative table; choosing
+rotation would require an amendment defining its operation
+against the append-only contract (§§4.2, 7). Per-song cache
+deletion while the game runs is labelled [INFERRED], and stage
+3's proposal must verify the concurrency assumptions before
+§4.6's running-safe exception is unconditional (§§2.2, 2.3, 4.6,
+4.7). Greptile's items fold in the same pass: the explicit reset
+forces its write past the settings store's equality dedup
+(`false` equals `0` in Python) and verifies it by fresh re-read,
+and a failed settings re-read refuses the save rather than
+merging an empty dict over an unreadable file (§4.1); an intent
+record belonging to a still-running apply is in-flight, not
+dangling (§4.5); reference repair refuses a new path that does
+not resolve in the current mount model (§4.7); the Preferences
+paragraph names the debug-overlay re-read exception (W2) without
+treating it as a safe shared-editing surface (§§2.2, 2.3); the
+theme favorites toggle's unanchored, LF-only matching — a suffix
+path can match another song's line and a CRLF line does not
+match at all — is named in the favorites contract stage 2 must
+design around (§§2.3, 4.7); exiting during an apply stops the
+plan at an operation boundary and records its outcome before
+the window is destroyed (§4.3); an intent append whose result
+is ambiguous is closed by an outcome record attempt, so a
+refused plan does not surface as interrupted (§4.5); and the
+recycle outcome mapping is completed, including
+`no-confirmed-result` as indeterminate with a possible
+never-list violation (§§4.3, 4.5). The pre-push audit then
+pinned outcome precedence, the manifest entry's unresolved
+state and its reconciliation, and the gate for a
+missing-backup-entry-only prune plan, which has no library
+operation to carry it. Every finding was checked against the
+Revision 2 text and the base code before folding; all
+reproduced.
+
 ## Revision 2 (2026-12-30, from ChatGPT-6 and Greptile's re-trigger)
 
 Revision 2 folds ChatGPT-6's Revision 1 review and Greptile's
@@ -213,21 +259,34 @@ setting.
 
 The governing pattern in the persistence domains the scouting
 reports actually inspected [CODE, reported; nothing executed]:
-**the inspected files are read once, held in memory, and rewritten
-whole at save points — no merge, no re-read** (`Profile::SaveAllToDir`
+**the inspected files are read into memory and rewritten whole at
+save points — no merge on save** (`Profile::SaveAllToDir`
 and `Profile::SaveStatsXmlToDir`, `PrefsManager::SavePrefsToDisk`;
-checks W1, W2, §2.3). That is not a universal engine law: theme
+checks W1, W2, §2.3). The one named re-read exception is
+Preferences: the debug overlay can call
+`PrefsManager::ReadPrefsFromDisk()` during a running session
+(W2), deliberately re-reading an external edit — which does not
+make `Preferences.ini` a safe shared-editing surface, since the
+game can still save its in-memory state over it afterwards.
+That is not a universal engine law: theme
 `CustomSaveFunction` hooks can write files no inventory here
 enumerates, and favorites are theme-owned with their own timing
 (§2.3). The verdicts below are per file, each resting on its own
 check:
 
 - **Safe while running:** a new `.crs` (already shipped; an explicit
-  Reload is still needed to load it; W3). Per-song cache-file deletion is
-  safe even running, subject to reload and stale directory listings;
-  the game reparses and rebuilds on its next load of that song
-  (the ChatGPT-6 report's practical conclusions; N9 establishes the
-  distinct orphan-persistence mechanism, §2.3).
+  Reload is still needed to load it; W3). Per-song cache-file
+  deletion while running is believed safe [INFERRED] — the game
+  reparses and rebuilds on its next load of that song, subject to
+  reload and stale directory listings — but that rests on the
+  ChatGPT-6 report's untagged practical-conclusions table and the
+  rebuild mechanism, not on a dedicated check or an executed
+  test; N9 establishes the distinct orphan-persistence
+  mechanism, not runtime deletion safety (§2.3). Stage 3's
+  proposal must verify the concurrency assumptions, especially
+  interaction with a simultaneous load or cache write, before
+  §4.6 treats this as an unconditional safe exception; until
+  then the closed-game rule is the default it must displace.
 - **Never while running:** profiles (`Stats.xml`/`Stats.xml.gz` per W1; `Editable.ini`/`Type.ini` per the report's §5.1 persistence inventory and `Profile::SaveAllToDir` sequence), `Preferences.ini` (W2; rewritten fresh
   from registered preferences; unknown keys and comments are dropped),
   favorites (theme-owned, §2.3), existing course files rewritten by
@@ -320,7 +379,14 @@ them:
   containing `---` are mangled on rewrite, an empty file gets no
   header), intra-section song order is not; paths naming missing songs are preserved verbatim on
   rewrite (sorting last); add/remove matching is case-sensitive; no
-  signing, hashes, or sidecars.
+  signing, hashes, or sidecars. The theme's own toggle matching
+  is weaker than exact-line matching [CODE, reported; the quoted
+  `string.match(favoritesString, strPlainText(path) .. "\n")`
+  pattern in Grok's report]: it has no beginning-of-line anchor,
+  so `Pack/Song` can match inside an `OtherPack/Song` line, and
+  it expects a literal LF after the path, so a CRLF line does
+  not match at all. Stage 2's writer must not replicate either
+  flaw (§4.7).
 - **Playlists are not written by the theme in any inspected path**
   [CODE, reported, scoped to Grok's inspected files plus tree search;
   `SortMenu/default.lua` `AddPlaylists` and
@@ -336,16 +402,20 @@ them:
   establishes.
 - **Cache and write checks N1–N9, W1–W5** (ChatGPT-6, v1.3.0 source,
   nothing executed). Confirmed by source, by check, except where
-  noted: per-song cache deletion safety (the report's untagged
-  practical-conclusions table, resting on the reparse-on-next-load
-  mechanism; cited separately from N9, whose entry establishes
-  orphan persistence, not deletion safety),
+  noted: per-song cache deletion safety while running
+  [INFERRED] (the report's untagged practical-conclusions table,
+  resting on the reparse-on-next-load mechanism, with no
+  dedicated check or executed test behind the runtime claim;
+  cited separately from N9, whose entry establishes orphan
+  persistence, not deletion safety; stage 3 verifies, §2.2),
   the `index.cache` wipe scope (N6, `SongCacheIndex::ReadCacheIndex`),
   hand-edited caches surviving Reload (N7), the filename collision
   (N5, `SongCacheIndex::GetCacheFilePath`), orphaned caches
   persisting indefinitely (N9), Stats pairing and signing (W1,
   `Profile::LoadStatsFromDir`/`SaveStatsXmlToDir`), `Preferences.ini`
-  whole-file rewrite (W2, `PrefsManager::SavePrefsToDisk`),
+  whole-file rewrite on save (W2, `PrefsManager::SavePrefsToDisk`;
+  the debug overlay's runtime `ReadPrefsFromDisk` re-read is
+  W2's named exception, §2.2),
   new-`.crs` safety with Reload required (W3), course-cache
   staleness on overwrite (N8), FastLoad hiding a changed simfile
   until Reload (N4), and read-only-mount write refusal without
@@ -455,7 +525,20 @@ missing, bool, negative, float, or otherwise non-integer
 `gate_generation`, missing or non-dict `classes`, or non-bool class
 values is malformed (gates closed, reported, resettable the same
 way). The explicit reset writes a fresh all-closed record at
-`gate_generation` 0. Each committed toggle save that changes
+`gate_generation` 0, under the settings lock and only against
+the same unreadable record the dialog opened on — if another
+instance changed it meanwhile, the reset refuses and reloads
+like any toggle change. The reset write is forced past the
+settings store's equality dedup and verified by a fresh re-read
+before success is reported [CODE, base `ab94f82`:
+`SettingsStore.save` in `library_stores.py` skips the write
+when the new dict equals its baseline, and Python equality
+treats a malformed `gate_generation: false` as equal to the
+reset's `0`, so an unforced reset could report success while
+the next fresh reader still sees the malformed record]. The
+same forced, verified write applies to any committed toggle
+save whose record differs from disk only in value types Python
+equality conflates (`false`/`0`, `true`/`1`). Each committed toggle save that changes
 `enabled` or `classes` increments the generation exactly once;
 a save that changes neither does not increment it. Unknown top-level keys are preserved on rewrite exactly as
 unknown class keys are. Enable-all and the class switches are live
@@ -481,7 +564,20 @@ change re-reads the on-disk record and carries that verbatim —
 including its absence — so saving a filter in one window can never
 silently re-enable writing another window turned off, with no
 read/write window left for the record itself: the re-read, the merge,
-and the atomic whole-file write happen inside one lock hold. A
+and the atomic whole-file write happen inside one lock hold.
+Absence means confirmed absence only: a re-read that fails —
+the file exists but cannot be read or decoded — refuses the
+save, reported, with the file left untouched, rather than
+merging an empty dict over it [CODE, base `ab94f82`:
+`SettingsStore.load` returns `{}` for a missing file and for a
+read or decode error alike, distinguished only by
+`last_read_error`, so a merge that does not check it would
+erase a gate record this version must preserve, future-version
+records included]. The same refusal covers a toggle change
+and the explicit reset: no settings write proceeds from a
+failed re-read. Stage 1 pins how the refusal surfaces for
+unrelated saves, whose current behaviour on an unreadable file
+is to run on defaults; preserving the file is not optional. A
 toggle change likewise compares the on-disk record with the one the
 dialog opened on under the lock and refuses, reloading the dialog
 state, if another instance changed it meanwhile; a committed change
@@ -537,10 +633,9 @@ feature that built the plan:
 | Replace an existing song/pack file, simfile and audio included | `in_place` | song roots |
 | Recycle a banner or other single file in a song folder, except simfile/audio | `in_place` | song roots |
 | Recycle a simfile or audio file | `structural` | song roots |
-| Recycle backup-store files (pruning), including removing a missing-backup manifest entry | `in_place` | backup store |
+| Recycle backup-store `.bak` files (pruning) | `in_place` | backup store |
 | Create a pack directory to move into | `structural` | song roots |
 | Move/rename a song/pack folder; recycle a song/pack folder | `structural` | song roots |
-| Rotate/truncate the audit log (only if Q2's alternative is chosen) | `in_place` | config directory |
 | Replace favorites/playlist references (stage 5) | `profile_text` | profile directory |
 | Replace `Stats.xml` or `Stats.xml.gz` references (stage 5; exactly one payload exists after a game save, §2.3 W1, and the plan names which) | `profile_data` | profile directory |
 | Replace course-entry references (stage 5) | `structural` | courses folders |
@@ -554,9 +649,7 @@ else in the profile; `profile_data` targets are the Stats payload
 only, never `Editable.ini`/`Type.ini`, and `LastGood/` is never a
 target (stage 5 states how it treats the backup copy in its
 preview); backup pruning targets `<plan-id>-<index>.bak` files only,
-never `manifest.json` as a recycle target (removing a
-missing-backup entry edits the manifest as an app-state
-sub-operation of the prune plan, §4.5); stage 3 targets are regular
+never `manifest.json` as a recycle target; stage 3 targets are regular
 files directly under `Cache/Songs`; song-root single-file operations
 target files directly inside a song or pack folder; a created pack
 directory sits directly under a song root; move/recycle folder
@@ -573,11 +666,31 @@ with the destination parent checked like any target; creating a new
 pack directory to move into is a `structural` create-directory
 operation in the same plan under §4.4's ordered exception.
 App-state writes (lock, backup store, manifest, audit, snapshot
-refresh) are not plan operations and are not gated (§4.5); the table
-covers library targets, which is the claim Revision 1 makes.
+refresh) are not plan operations (§4.5); the table covers
+library targets, which is the claim Revision 1 makes. Manifest
+reconciliation is the worked example of the split: recycling a
+`.bak` file is the `in_place` plan operation, while removing
+its manifest entry — including removing a missing-backup entry
+that has no file to recycle — is a non-library app-state
+sub-operation performed as part of the prune plan under the
+apply lock, authorized by that containing plan's `in_place`
+gate while remaining outside the plan's operation list, so the
+exact-one-class rule is never stretched over a manifest edit.
+The same authorization covers the backup cleanup a refused or
+stopped plan performs on its own entries (§4.5): it is part of
+that plan, not a separately gated operation. Audit-log
+rotation has no row: it is not an operation in §4.3's
+vocabulary, and choosing Q2's rotation alternative would
+require an amendment defining the operation, its target shape,
+its audit-of-audit behaviour, and its recovery semantics
+against §4.5's append-only contract (§7).
 A plan's required-class set is exactly the union of its operations'
-classes, and it requires each of them (and the master) enabled;
-there is no class ordering and no "highest" shortcut. Reference updates are gated by the file touched:
+classes — plus, for a plan whose only work is an app-state
+sub-operation, the containing gate stated in its preconditions,
+so a missing-backup-entry-only prune still requires `in_place`
+even though its operation list is empty — and it requires each
+of them (and the master) enabled; there is no class ordering
+and no "highest" shortcut. Reference updates are gated by the file touched:
 favorites/playlists `profile_text`, `Stats.xml` `profile_data`, and
 course-entry updates `structural` — course writing alone stays
 ungated (§3), but rewriting course entries as part of a rename is
@@ -626,7 +739,22 @@ responsive: apply runs off the UI thread or in chunks that return to
 the event loop, and the Library writing dialog can be opened and a
 toggle committed while a plan applies — the §6 kill-switch pin
 exercises exactly that interaction in one instance, so a synchronous
-apply that blocks the dialog does not satisfy this contract. A plan
+apply that blocks the dialog does not satisfy this contract.
+Exiting is part of the same contract [CODE, base `ab94f82`:
+`LibraryApp._close_app` in `library_librarian.py` is the single
+exit path and today cancels only the loader before destroying
+the root]: an exit requested while a plan applies does not
+destroy the window under a worker that may still mutate. It
+either refuses with the running plan named, leaving the app
+exactly as it was — before any exit-time geometry or settings
+save — or requests a stop at the next operation
+boundary and completes the exit only after the outcome record
+is appended and the apply lock released; an operation already
+in flight is never interrupted mid-mutation to hurry an exit.
+Stage 1's infrastructure PR pins which of the two its shell
+implements; a partial write abandoned without a recorded
+outcome, or a worker writing after the window is gone, is not
+an acceptable third outcome. A plan
 is **not transactional**, and
 the user-facing contract says so: what is guaranteed is that a
 precondition failure found before the first mutation refuses whole
@@ -659,10 +787,11 @@ their manifest entries under the same lock, so no backup claims a
 replacement that never happened. Once the intent record is written,
 an outcome record always closes it (§4.5) — including a refusal at
 the first operation's final revalidation — so a refused plan never
-surfaces at the next launch as a dangling intent; only a process or
-machine stop, or a failed outcome append itself, between intent and
-outcome leaves one dangling, and the failed append is reported at
-the time as well. It then revalidates
+surfaces at the next launch as a dangling intent; only a process
+or machine stop between intent and outcome, a failed outcome
+append itself, or an ambiguous intent append whose outcome
+closure also fails (§4.5) leaves one dangling, and the failed
+append is reported at the time as well. It then revalidates
 each operation's target, destination, confinement, classification
 (stage 3 orphan status rechecked per operation, including roots
 still present, so a song restored or a root unplugged mid-bulk
@@ -684,8 +813,15 @@ applied), **no-change** (stopped before any confirmed mutation),
 **partial** (stopped with at least one confirmed mutation and
 operations remaining), and **indeterminate** (stopped with a
 mutation's result unconfirmed), with a never-list-violation flag
-that can accompany any of them — a sole-operation
-`permanently-deleted` is complete-with-violation, not success. The
+— confirmed, or possible where a permanent deletion cannot be
+ruled out (§4.5's recycle mapping) — that can accompany any of
+them: a sole-operation `permanently-deleted` is
+complete-with-violation, not success. Precedence is pinned so
+the vocabulary cannot be gamed by ordering: any unconfirmed
+mutation makes the outcome indeterminate however many confirmed
+mutations preceded it; partial requires at least one confirmed
+mutation and no unconfirmed one; complete requires every
+operation confirmed applied. The
 outcome report and the audit log (§4.5) carry that outcome and name exactly
 which operations completed, which did not, and the recovery guidance
 for the resulting state — for a rename whose reference updates did
@@ -768,7 +904,11 @@ would trip over it — recorded in a versioned backup manifest: one JSON documen
 "entries": [...]}` where each entry holds plan identifier, original
 path in configured spelling, realpath, backup file name, UTC
 ISO-8601 timestamp, SHA-256 of the backed-up bytes, SHA-256 of the
-replacement bytes, and original file mode. Backup files are named
+replacement bytes, original file mode, and a disposition —
+`pending` when taken, then `applied`, `not-applied`, or
+`unresolved` as the plan's outcome decides it below; the
+disposition is what makes an indeterminate replace's backup
+visibly different from an ordinary retained one. Backup files are named
 `<plan-id>-<index>.bak` inside `backups/`, created exclusively; a
 name collision refuses the plan. Plan identifiers are
 `<UTC timestamp>-<random suffix>` generated at plan build; a
@@ -791,22 +931,55 @@ verified before any backup is used or counted), and its entry is
 removable by a prune plan that finds nothing to recycle. The backup is written and verified before the replace
 applies; if the backup cannot be written, the plan refuses. Backups
 are taken for every replace before the first mutation (§4.3), so
-their disposition is decided for every outcome: on a no-change or
-partial outcome, the `.bak` files and manifest entries for replaces
-that did not apply are removed under the apply lock and named in the
-outcome record, rather than stranded under the never-prune-most-
-recent rule claiming replacements that never happened; entries for
-replaces that did apply stay. A crash between a manifest entry
-landing and the intent record leaves an entry whose plan has no
-intent, and an entry whose outcome says its replace did not apply
-is likewise stale: both are reported on read and removable by a
-prune plan, never silently adopted or relied on. Recycle
+their disposition is decided for every outcome, per replace and
+not just per plan. A replace confirmed applied keeps its backup
+and entry, disposition `applied`. A replace confirmed not
+applied — refused at its final revalidation, failed with the
+target confirmed unchanged, or never attempted because the plan
+stopped earlier — has its `.bak` file and manifest entry removed
+under the apply lock and named in the outcome record, rather
+than stranded under the never-prune-most-recent rule claiming a
+replacement that never happened; this covers the later,
+never-attempted replaces of a partial or indeterminate plan
+exactly as it covers a no-change plan's. A replace whose result
+is unconfirmed — the indeterminate case — keeps its backup and
+entry with disposition `unresolved`: deleting it could destroy
+the only known pre-replace copy of a file that may already have
+been replaced. An unresolved entry is never prunable and never
+counted as an ordinary retained backup until reconciliation
+establishes it is no longer needed: the settings UI compares
+the target's current SHA-256 against the backed-up and
+replacement hashes the entry already carries — matching the
+replacement means the replace landed and the entry becomes
+`applied`; matching the backed-up bytes means it did not and
+the backup is removable as not-applied; matching neither (a
+third party has since changed the file, or the target is gone)
+leaves it unresolved until the user explicitly acknowledges
+the state, recorded in the audit log like a dangling-intent
+acknowledgement, after which it is prunable under the usual
+rules. The outcome record names the retained unresolved
+entries alongside the removed never-attempted ones. The same
+unresolved treatment covers a dangling intent's backups: a
+crash after the intent record may have applied any of its
+replaces, so an entry still marked `pending` whose plan has a
+dangling intent is read as unresolved, none of them is
+stale-removable, and each is reconciled as above once the
+intent is acknowledged. By contrast, a crash between a manifest entry landing
+and the intent record leaves an entry whose plan has no intent
+and therefore, by §4.3's sequence, no library mutation: that
+entry, and an entry whose outcome says its replace did not
+apply but whose cleanup never landed, are stale — reported on
+read and removable by a prune plan, never silently adopted or
+relied on. Recycle
 operations need no backup copy: the Recycle Bin is the backup, which
 is why deletion is recycle-only. Backup retention (how many, how old,
 when pruned) is Q1 in §7; the umbrella pins only that pruning is
 itself a plan under the `in_place` gate, never silent, never
-automatic under any retention cap, and never prunes the most recent
-backup of a file, identity by realpath. A prune plan recycles the
+automatic under any retention cap, never prunes the most recent
+backup of a file, identity by realpath, and never prunes an
+`unresolved` entry (above) — the never-prune-most-recent rule
+does not substitute for reconciliation, since an unresolved
+backup may not be the most recent one for its file. A prune plan recycles the
 `.bak` files first and removes their manifest entries only for
 recycles that report `recycled`, under the apply lock with the
 atomic manifest replacement above; a partial prune leaves entries
@@ -824,7 +997,16 @@ indeterminate, plus any never-list-violation flag — per-operation
 outcomes, and, for a move, its source and destination and which
 references remain un-updated, so the intent and outcome pair seeds
 reference repair, §4.7). If the
-intent record cannot be written, the plan refuses before mutating.
+intent record cannot be written, the plan refuses before
+mutating — and because an append can land a complete, readable
+record and then fail at `fsync`, that refusal first attempts
+to close any possibly-landed intent with a no-change outcome
+record under the same lock, naming the backup cleanup, so a
+refused plan does not surface at the next launch as an
+interrupted one; only if that outcome append also fails, or a
+torn partial line is all that landed, is the residue left to
+the dangling-intent and torn-line reporting below, and the
+failure is reported at the time either way.
 Appends happen only under the §4.3 apply lock, as a single write of
 one newline-terminated record at end-of-file, so concurrent
 instances cannot interleave records. Before appending, the writer
@@ -833,11 +1015,22 @@ earlier append, no trailing newline) is terminated with a newline
 first, so the new record starts clean and the torn bytes remain a
 separately reported corrupt line rather than poisoning the next
 record. A torn line is tolerated on read and reported, never
-rewritten. An intent record with no outcome record — the process or
-machine stopped mid-apply — is surfaced in the settings UI and at
-the next apply's confirmation, naming the plan and its targets, so
-the user can check the library state it may have left; it is never
-silently treated as either success or failure. The intent record is
+rewritten. An intent record with no outcome record is dangling
+only when no apply is running: while the apply lock is held,
+an unmatched intent is the normal in-flight state of the plan
+holding it — opening the Library writing settings mid-apply
+shows that plan as running, holder named, and offers no
+acknowledgement or lock removal for it. With the lock free, an
+unmatched intent means the process or machine stopped
+mid-apply, and it is surfaced in the settings UI and at the
+next apply's confirmation, naming the plan and its targets, so
+the user can check the library state it may have left; it is
+never silently treated as either success or failure. A lock
+file present with no outcome is the ambiguous middle case —
+holder possibly still running, possibly crashed — and is
+reported as such with its holder details (§4.3), never
+presented as a confirmed interruption while its holder may be
+alive. The intent record is
 fsynced before the first mutation (§4.3's sequence), so a crash
 cannot keep the mutations and lose the intent. Once the user has
 checked the named targets, the settings UI records an
@@ -848,9 +1041,11 @@ never interleaves; an
 acknowledged dangling intent stops surfacing, and the log itself is
 never edited to clear it. Once an intent record is written, the
 outcome record is appended on every path that reaches a decision —
-complete, partial, or refused at an operation's final revalidation
-with nothing mutated — so dangling means the process stopped, not
-that a plan was refused. The log is not separately
+complete, partial, indeterminate, or refused at an operation's
+final revalidation with nothing mutated — so dangling means the
+process stopped, not that a plan was refused; the ambiguous
+intent append above is the one refusal that must attempt the
+same closure without knowing whether its intent landed. The log is not separately
 disableable — a user who enables library writing gets the record of
 what it did — and it is never written under `Cache/` or anywhere the
 game cleans. A plan that fails revalidation before its intent record, or is
@@ -882,13 +1077,25 @@ is a never-list violation reported as such, never a success, and
 every outcome other than `recycled` (`refused`, `failed`,
 `no-confirmed-result`, `permanently-deleted`, backend unavailable)
 stops the plan. Whether the stopped plan is reported partial depends
-on what actually changed: partial means at least one library
-mutation completed. A first operation refused with its target
-confirmed still present, and nothing before it, is a no-change
-refusal, not a partial apply; `failed` or `no-confirmed-result`
-with the target's state unconfirmed is reported as indeterminate,
-never as nothing-changed; and `permanently-deleted` is a mutation
-that happened, reported as the never-list violation it is.
+on what actually changed, and the mapping is pinned per sink
+outcome [CODE, base `ab94f82`: `classify_outcome` in
+`library_recycle_bin.py` returns `no-confirmed-result` whenever
+the target is confirmed gone without recycle evidence — vetoed
+or not — and `failed` only when the target is confirmed present
+or its existence could not be told]. `refused`, or `failed`
+with the target confirmed still present, is a confirmed
+non-mutation for that operation: the plan is no-change if
+nothing before it mutated, partial if something did.
+`no-confirmed-result` — target gone, no evidence it reached
+the Recycle Bin, a permanent deletion not ruled out — is
+indeterminate with a possible never-list violation, never
+no-change and never partial, however much of the plan preceded
+it. `failed` with existence unconfirmed is likewise
+indeterminate, with the same possible-violation flag.
+`permanently-deleted` is a confirmed mutation and a confirmed
+never-list violation. Backend unavailability mid-plan is a
+confirmed non-mutation for that operation, reported by what
+preceded it like `refused`.
 Backend availability is also a
 preflight precondition (§4.3), so unavailability is normally a
 refusal before any mutation, not a mid-plan surprise. Off Windows, where the sink's evidence is
@@ -916,8 +1123,14 @@ proposal amending this section:
   alike, is not governed by this list (§§3, 5). Where detection is
   impossible, the confirmation states the closed-game requirement
   plainly instead of pretending to enforce it. Per-song cache
-  deletion (stage 3) is the one running-safe write, subject to
-  reload and stale directory listings. How running-game detection
+  deletion (stage 3) is the one candidate running-safe write
+  [INFERRED, §2.2], subject to reload and stale directory
+  listings — and the exception is conditional: stage 3's
+  proposal must verify the concurrency assumptions (a
+  simultaneous load or cache write above all) before the
+  exception is unconditional, and until it does, stage 3 plans
+  carry the same closed-game requirement as every other stage.
+  How running-game detection
   works, if at all, is investigated at stage 2 and inherited by
   later stages; the umbrella pins only that the app must not claim a
   check it does not make.
@@ -966,10 +1179,27 @@ serialization through Proposal 0034's parser, section handling,
 duplicate policy, and the favorites contract from §2.3: closed-game
 only, section order durable, intra-section order re-sorted by the
 theme, missing-song paths preserved, case-sensitive matching. The
+app's own matching is whole-line and exact, never the theme
+toggle's unanchored pattern (§2.3): a suffix-colliding pair
+(`Pack/Song` beside `OtherPack/Song`) must not let an edit hit
+the wrong line, and stage 2's proposal pins the warning shown
+when such a pair is present, since the theme's own toggle can
+still mis-match it afterwards. Serialization line endings are
+likewise pinned there, with LF the default the theme toggle can
+match; an existing CRLF favorites file is handled explicitly —
+preserved, normalized with the change named in the preview, or
+refused — never silently rewritten into a form whose lines the
+theme then cannot toggle. The
 engine Preferred parser's exact grammar must be verified there, not
 assumed from the reader.
 
-**Stage 3 — cache orphan removal.** This narrows the roadmap's
+**Stage 3 — cache orphan removal.** Its proposal first verifies
+the running-game concurrency claim for per-song cache deletion
+[INFERRED, §§2.2, 4.6] — interaction with a simultaneous load
+or cache write, and stale directory listings — and only a
+verified claim earns §4.6's unconditional running-safe
+exception; unverified, stage 3 is closed-game like the rest.
+This narrows the roadmap's
 staged cache cleanup, which scans Song and Course folders: course
 cache removal is excluded unless separately justified, and stage 1's
 report replaces the staged scan-and-log (the report is exportable;
@@ -1012,7 +1242,18 @@ repair after a partial rename is its own preview, seeded by an
 explicit old-to-new path pair (from the audit intent and outcome
 records or entered by the user) and building a fresh reference-updates-only
 plan; it does not require the old folder to exist and never re-runs
-the move.
+the move. It does require the new path to resolve: the repair
+plan's preconditions include the new exact-case virtual path
+naming a song present in the current mount model, revalidated
+at apply like every other precondition, so a stale audit pair
+or a mistyped manual pair cannot report success while pointing
+references at a path the song has already moved away from — a
+new path that does not resolve refuses the repair and names
+the unresolved path, however well the reference files' hashes
+still match. If the old path also still resolves, the preview
+names that too, since the references are then ambiguous
+between two present songs and updating them is a choice the
+confirmation must show, not an assumption.
 
 **Stage 6 — delete.** `structural`. Song/pack folders to the Recycle
 Bin through the existing sink, with the reference breakage named in
@@ -1028,7 +1269,10 @@ fresh scan.
 Named, not hidden: a real cache file's exact serialized form has not
 been inspected (N1); ghost and collision behaviour are source-derived,
 not observed in game; the engine Preferred parser grammar is
-unverified; running-game detection is undesigned; mount modelling for
+unverified; running-game detection is undesigned; per-song cache deletion
+while running is [INFERRED] and stage 3 verifies its
+concurrency assumptions before §4.6's exception is
+unconditional; mount modelling for
 ZIP packs is incomplete while #348 is open, and every stage that
 classifies or writes must state its ZIP rule rather than inherit an
 assumption; the confinement time-of-check residual against hostile
@@ -1157,13 +1401,21 @@ failing test, per house practice.
   then the unrelated save; unrelated save commits first, then the
   toggle-off — with the off state surviving either way; a toggle
   change against a record changed since the dialog opened refuses
-  and reloads; a settings save that cannot acquire the settings lock
+  and reloads; the explicit reset against a malformed
+  `gate_generation: false` record actually rewrites the file —
+  asserted by a fresh reader seeing the all-closed record, not
+  by the reset's own report — and a save whose re-read fails
+  (file present but undecodable) refuses with the file's bytes
+  unchanged, for an unrelated save, a toggle change, and the
+  reset alike; a settings save that cannot acquire the settings lock
   within its bound fails reported with gate state unchanged, and
   nested saves in one instance do not deadlock. Mutations: emitting
   the record only when it changes (dropped by an unrelated save),
   carrying a stale in-memory record into an unrelated save, writing
-  settings without the settings lock, and not incrementing
-  `gate_generation` must each fail.
+  settings without the settings lock, not incrementing
+  `gate_generation`, resetting through the equality dedup
+  unforced, and merging an empty dict after a failed re-read
+  must each fail.
 - **Gates:** each class's entry points disabled-with-reason naming
   the setting when master or class is off; stage 1 diagnostics run
   with everything off; every operation kind's class and confinement
@@ -1178,7 +1430,9 @@ failing test, per house practice.
   reaching a nested or non-regular `Cache/Songs` target, a song-root
   single-file operation reaching below a song/pack folder's direct
   children, backup pruning reaching `manifest.json` as a recycle
-  target, a created pack directory at the wrong depth, recycling a
+  target, a missing-backup-entry-only prune refused with
+  `in_place` off despite its empty operation list, a created
+  pack directory at the wrong depth, recycling a
   root itself or a nested folder, and a course-entry replace
   outside `*.crs` directly in a courses folder.
   Mutations: checking only the master, assigning any operation an
@@ -1194,7 +1448,9 @@ failing test, per house practice.
   reports "nothing changed" for a plan that mutated; a first
   operation refused with its target confirmed unchanged reports
   no-change, not partial, while an unconfirmed first-operation
-  failure reports indeterminate; the kill switch is exercised
+  failure reports indeterminate, and an unconfirmed failure
+  after confirmed mutations reports indeterminate, not partial;
+  the kill switch is exercised
   through the real interaction — a plan applying while the toggle
   dialog commits master-off under the settings lock, not the apply
   lock — and stops the next operation, including off-then-on between
@@ -1205,7 +1461,13 @@ failing test, per house practice.
   a first playlist inside it applies as one plan, as does creating a
   new pack directory and moving a song into it; reference repair
   after a partial rename builds from the old-to-new pair with the
-  old folder absent. Mutations:
+  old folder absent, and refuses when the new path does not
+  resolve in the current mount model even though every
+  reference file still matches its expected hash; exiting
+  during an apply either refuses with the plan named or stops
+  it at an operation boundary with its outcome recorded and
+  the lock released before the window is destroyed, asserted
+  with a worker held between operations. Mutations:
   applying without revalidation, continuing past a mid-apply failure,
   reading gates from a build-time snapshot, comparing switch values
   without the generation, and folder identity by
@@ -1219,23 +1481,51 @@ failing test, per house practice.
   (`in_place`); concurrent manifest updates lose no
   entry and an interrupted update leaves readable JSON; a manifest
   entry whose `.bak` is missing is reported missing, never relied
-  on, and removable by a prune plan; audit records
+  on, and removable by a prune plan; a replace whose result is
+  forced unconfirmed after the write may have occurred — the
+  replacement lands, then confirmation of it fails — retains
+  its backup and manifest entry marked `unresolved`, a prune
+  plan refuses that entry, and reconciliation by target hash
+  resolves it each way (replacement hash, backed-up hash,
+  neither with acknowledgement); in the same plan, backups for
+  later replaces that were never attempted are removed and
+  named in the outcome record, while confirmed-applied backups
+  stay; a dangling intent's backups are likewise unresolved
+  until acknowledged and reconciled, not stale-removable; audit records
   exist for applied and partial plans, an intent record is closed by
   an outcome record when the first operation then refuses — leaving
   no dangling intent at next launch — and no audit record exists for
   a declined plan or one refused before its intent; an audit-intent
   append or fsync failure refuses before the first library mutation,
-  and backups and manifest entries taken for a pre-mutation refusal
-  are cleaned up; an append after a torn final line produces a readable new
+  including the ambiguous case where the intent line landed
+  complete and readable before `fsync` raised, which is closed
+  by an outcome record and leaves no dangling intent, and
+  backups and manifest entries taken for a pre-mutation refusal
+  are cleaned up; opening the settings UI during a running
+  apply shows its unmatched intent as in-flight with the holder
+  named, not as a dangling interruption, and offers no
+  acknowledgement for it; an append after a torn final line produces a readable new
   record and a reported corrupt line; a dangling intent record is
   surfaced at the next confirmation; no `.bak` file appears in any
   song folder. Mutations: backing up after the replace, updating the
   manifest non-atomically, appending without the torn-line check,
-  writing the intent before backups are verified, and omitting the
-  outcome record on a post-intent refusal must each fail.
+  writing the intent before backups are verified, omitting the
+  outcome record on a post-intent refusal, deleting an
+  indeterminate replace's backup with the never-attempted ones,
+  and pruning an `unresolved` entry must each fail.
 - **Never-list:** no operation kind constructs a permanent delete, a
-  cache-content write, or an `index.cache` target; stage 3 plans
-  contain only per-song cache recycle targets under confinement.
+  cache-content write, or an `index.cache` target — audit-log
+  rotation included, which has no operation kind at all (§4.2);
+  stage 3 plans contain only per-song cache recycle targets
+  under confinement, and stage 3's running-game exception is
+  pinned only once its proposal's concurrency verification
+  exists, closed-game until then. The recycle outcome mapping
+  is pinned for every sink outcome: `refused` and
+  `failed`-with-target-present as confirmed non-mutation,
+  `no-confirmed-result` and `failed`-with-existence-unconfirmed
+  as indeterminate with a possible never-list violation, and
+  `permanently-deleted` as a confirmed violation, each as sole
+  operation and after a confirmed mutation.
 - **Stage 1 classification:** orphan versus ghost versus
   missing-root refusal versus ZIP-song fixtures, including the
   `A_B/C` versus `A/B_C` collision pair classified by
@@ -1258,7 +1548,12 @@ failing test, per house practice.
   refusals land before a rename's move, asserted by the folder
   still being at the old path; a stale apply lock blocks with its
   holder named and the explicit removal path unblocks; a dangling
-  intent surfaces once and stops after acknowledgement; the circuit-breaker refuses over its stage-set fraction
+  intent surfaces once and stops after acknowledgement;
+  favorites editing matches whole lines exactly on a
+  suffix-colliding pair (`Pack/Song` beside `OtherPack/Song`)
+  and handles an existing CRLF favorites file by the stage 2
+  rule, never by the theme toggle's unanchored LF-only pattern;
+  the circuit-breaker refuses over its stage-set fraction
   of classified cache files and splitting the plan does not evade it
   within one sitting; signed-`Stats.xml` and ZIP-resident targets
   refuse; a torn audit final line is tolerated and reported.
@@ -1288,7 +1583,14 @@ precedent.
   its target count and paths may be sensitive, so the stage 1
   implementation quantifies growth and states what the UI exposes
   before this is settled. Alternative: cap by size with oldest-first
-  rotation, stated in the log itself and gated as an `in_place` plan.
+  rotation — which is not an operation in §4.3's vocabulary and
+  has no row in §4.2's table, so choosing it requires an
+  amendment to this proposal defining the rotation operation,
+  its target shape, how the rotation itself is audited, and its
+  recovery semantics against §4.5's append-only contract,
+  including what happens to a dangling intent in a rotated-away
+  segment. It is not implementable under the plan model as
+  written, and no stage may invent it locally.
 - **Q3 — Where stage 1 diagnostics live in the UI.** Recommendation:
   a dedicated dialog from the main window, since its rows are
   diagnostic report rows — only orphan rows can seed a freshly built
