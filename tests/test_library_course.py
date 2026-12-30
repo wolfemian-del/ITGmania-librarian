@@ -3988,19 +3988,46 @@ class ScannerFidelityStage1Tests(unittest.TestCase):
         snapshot, course_type = data.effect_snapshot(
             document, rows)
         self.assertEqual(snapshot[("entry", 1)][0], 30.0)
+        self.assertEqual(
+            [(row["_course_entry"].path,
+              row["_course_entry"].difficulty)
+             for row in rows],
+            [("Pack/Alpha", "Hard"), ("Pack/Beta", "Medium")])
+        self.assertEqual(
+            self.classes(rows), ["unresolved", "unresolved"])
         document, rows = self.assert_round_trip(
             b"#COURSE:T;\n#FOO:#SONG:Pack/Alpha:Hard:;\n")
         self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["_course_entry"].path,
+                         "Pack/Alpha")
+        self.assertEqual(rows[0]["_course_entry"].difficulty,
+                         "Hard")
+        self.assertEqual(self.classes(rows), ["unresolved"])
         document, rows = self.assert_round_trip(
             b"#COURSE:T;\n#LIVES:3:#SONG:Pack/Alpha:Hard:;\n")
         self.assertEqual(document.details.lives, 3)
         self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["_course_entry"].path,
+                         "Pack/Alpha")
+        self.assertEqual(rows[0]["_course_entry"].difficulty,
+                         "Hard")
+        self.assertEqual(self.classes(rows), ["unresolved"])
+        _snapshot, course_type = data.effect_snapshot(
+            document, rows)
+        self.assertEqual(course_type, "Oni")
         document, rows = self.assert_round_trip(
             b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
             b"#GAINSECONDS:#MODS:TIME=1:LEN=2:MODS=x;\n"
             b"#SONG:Pack/Beta:Medium:;\n")
         snapshot, _type = data.effect_snapshot(document, rows)
         self.assertNotEqual(snapshot[("entry", 1)][1], ())
+        self.assertEqual(
+            [(row["_course_entry"].path,
+              row["_course_entry"].difficulty)
+             for row in rows],
+            [("Pack/Alpha", "Hard"), ("Pack/Beta", "Medium")])
+        self.assertEqual(
+            self.classes(rows), ["unresolved", "unresolved"])
         # Hidden gain before the first song is Survival.
         document, rows = self.open(
             b"#COURSE:T;\n#SONG:#GAINSECONDS:30;\n"
@@ -4008,6 +4035,12 @@ class ScannerFidelityStage1Tests(unittest.TestCase):
         _snapshot, course_type = data.effect_snapshot(
             document, rows)
         self.assertEqual(course_type, "Survival")
+        self.assertEqual(
+            self.classes(rows), ["invalid-entry", "resolved"])
+        self.assertEqual(rows[1]["_course_entry"].path,
+                         "Pack/Alpha")
+        self.assertEqual(rows[1]["_course_entry"].difficulty,
+                         "Hard")
 
     def test_recovery_near_misses_do_not_change(self):
         cases = [
@@ -4349,15 +4382,40 @@ class ScannerFidelityStage1Tests(unittest.TestCase):
             b"#COURSE:T;\n#SONG:#GAINSECONDS:30;\n"
             b"#SONG:Pack/Alpha:Hard:;\n"
             b"#SONG:Pack/Beta:Medium:;\n", _library())
-        for edited in (list(reversed(rows)), rows[1:],
-                       rows[:2] + rows[2:]):
+        # Reorder and delete pins assert the repaired
+        # output bytes exactly, not just that the backstop
+        # passes: the empty entry moved last is terminated
+        # where it stands, and deleting it leaves the gain
+        # anchored before Alpha.
+        copy = dict(rows[0])
+        copy["_course_entry"] = dataclasses.replace(
+            rows[0]["_course_entry"], entry_id=99,
+            following_hash=None, generated=True)
+        for edited, expected in (
+                (list(reversed(rows)),
+                 b"#COURSE:T;\n#SONG:Pack/Beta:Medium:;\n"
+                 b"#GAINSECONDS:30;\n"
+                 b"#SONG:Pack/Alpha:Hard:;\n#SONG:;"),
+                (rows[1:],
+                 b"#COURSE:T;\n#GAINSECONDS:30;\n"
+                 b"#SONG:Pack/Alpha:Hard:;\n"
+                 b"#SONG:Pack/Beta:Medium:;\n"),
+                (rows[:2],
+                 b"#COURSE:T;\n#SONG:#GAINSECONDS:30;\n"
+                 b"#SONG:Pack/Alpha:Hard:;\n"),
+                ([rows[0], copy] + rows[1:],
+                 b"#COURSE:T;\n#SONG:\n"
+                 b"#SONG:#GAINSECONDS:30;\n"
+                 b"#SONG:Pack/Alpha:Hard:;\n"
+                 b"#SONG:Pack/Beta:Medium:;\n")):
             out, refusal = self.verify(document, edited)
             self.assertIsNone(refusal)
-            self.assertEqual(
-                self.serialize(document, rows),
-                b"#COURSE:T;\n#SONG:#GAINSECONDS:30;\n"
-                b"#SONG:Pack/Alpha:Hard:;\n"
-                b"#SONG:Pack/Beta:Medium:;\n")
+            self.assertEqual(out, expected)
+        self.assertEqual(
+            self.serialize(document, rows),
+            b"#COURSE:T;\n#SONG:#GAINSECONDS:30;\n"
+            b"#SONG:Pack/Alpha:Hard:;\n"
+            b"#SONG:Pack/Beta:Medium:;\n")
         snapshot, course_type = data.effect_snapshot(
             document, rows)
         self.assertEqual(course_type, "Survival")
@@ -4373,6 +4431,233 @@ class ScannerFidelityStage1Tests(unittest.TestCase):
                 existing, data.course_song_lines(rows))
             self.assertIsNone(data.verify_course_append(
                 existing, addition, rows), existing)
+
+    def test_padded_header_edits_and_stable_boundary(self):
+        # A rewrite replaces only the trimmed span, so the
+        # padding around it stays in the parameter the game
+        # reads; the backstop expects that padding rather
+        # than refusing the rename (PR #434 panel).
+        document, rows = self.open(
+            b"#COURSE: Old ;\n#SONG:Pack/Alpha:Hard:;\n")
+        out, refusal = self.verify(document, rows, title="New")
+        self.assertIsNone(refusal)
+        self.assertEqual(
+            out, b"#COURSE: New ;\n#SONG:Pack/Alpha:Hard:;\n")
+        document, rows = self.open(
+            b"#COURSE:T;\n#DESCRIPTION: Old ;\n"
+            b"#SONG:Pack/Alpha:Hard:;\n")
+        out, refusal = self.verify(
+            document, rows,
+            details=dataclasses.replace(
+                document.details, description="New"))
+        self.assertIsNone(refusal)
+        self.assertIn(b"#DESCRIPTION: New ;", out)
+        out, refusal = self.verify(
+            document, rows,
+            details=dataclasses.replace(
+                document.details, description=""))
+        self.assertIsNone(refusal)
+        self.assertIn(b"#DESCRIPTION:  ;", out)
+        # An all-padding field takes the new value after
+        # its padding.
+        document, rows = self.open(
+            b"#COURSE:   ;\n#SONG:Pack/Alpha:Hard:;\n")
+        out, refusal = self.verify(document, rows, title="New")
+        self.assertIsNone(refusal)
+        self.assertEqual(
+            out, b"#COURSE:   New;\n#SONG:Pack/Alpha:Hard:;\n")
+        # Stability is judged by what closes the directive,
+        # not by the whole suffix after it: adding a chart
+        # after the song that recovery-closes an untouched
+        # padded title (or a difficulty written "Hard "
+        # before its third field) changes the suffix hash
+        # but not the exact parameter, and saves.
+        added = {"Course path": "Pack/New",
+                 "Difficulty": "Hard", "Pack": "Pack",
+                 "Title": "New", "Type": "", "Meter": "",
+                 "Time": ""}
+        document, rows = self.open(
+            b"#COURSE: T\n#SONG:Pack/Alpha:Hard:;\n")
+        out, refusal = self.verify(document, rows + [added])
+        self.assertIsNone(refusal)
+        self.assertEqual(
+            out,
+            b"#COURSE: T\n#SONG:Pack/Alpha:Hard:;\n"
+            b"#SONG:Pack/New:Hard:;\n")
+        document, rows = self.open(
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard :\n"
+            b"#SONG:Pack/Beta:Medium:;\n")
+        self.assertEqual(
+            rows[0]["_course_entry"].exact_difficulty, "Hard ")
+        out, refusal = self.verify(document, rows + [added])
+        self.assertIsNone(refusal)
+        self.assertTrue(out.endswith(b"#SONG:Pack/New:Hard:;\n"))
+
+    def test_selector_and_criteria_held_exact(self):
+        # A selector ending in a backslash and line break
+        # is dropped by the game as opened; adding a chart
+        # after it recovery-trims the line break and the
+        # selector would resolve. The save route refuses
+        # exactly as the append route does -- the stored
+        # node's stripped path must not mask the change.
+        added = {"Course path": "Pack/New",
+                 "Difficulty": "Hard", "Pack": "Pack",
+                 "Title": "New", "Type": "", "Meter": "",
+                 "Time": ""}
+        document, rows = self.open(
+            b"#COURSE:T;\n#SONG:Pack/Beta:Hard:;\n"
+            b"#SONG:P/s0\\\n")
+        self.assertEqual(
+            rows[1]["_course_entry"].exact_path, "P/s0\\\n")
+        _out, refusal = self.verify(document, rows + [added])
+        self.assertIsNotNone(refusal)
+        self.assertIn("Remove and re-add that chart", refusal)
+        _out, refusal = self.verify(document, rows)
+        self.assertIsNone(refusal)
+        # A lone-space selector is unresolved as opened and
+        # exact-empty (invalid-entry) once recovery trims
+        # it: adding after it, moving it first, and
+        # duplicating it all refuse; untouched it saves.
+        document, rows = self.open(
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n#SONG: ")
+        self.assertEqual(self.classes(rows)[1], "unresolved")
+        for edited in (rows + [added], list(reversed(rows))):
+            _out, refusal = self.verify(document, edited)
+            self.assertIsNotNone(refusal)
+        copy = dict(rows[1])
+        copy["_course_entry"] = dataclasses.replace(
+            rows[1]["_course_entry"], entry_id=99,
+            following_hash=None, generated=True)
+        _out, refusal = self.verify(document, rows + [copy])
+        self.assertIsNotNone(refusal)
+        _out, refusal = self.verify(document, rows)
+        self.assertIsNone(refusal)
+        existing = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+                    b"#SONG: ")
+        addition = data.course_append_bytes(
+            existing, data.course_song_lines([added]))
+        self.assertIsNotNone(data.verify_course_append(
+            existing, addition, [added]))
+        # A criteria parameter's trailing line break is
+        # load-bearing the same way: SORT=BEST,1,<LF> is
+        # dropped as opened and loadable once trimmed, so
+        # appending and adding a chart both refuse, while
+        # the untouched file saves byte-identical.
+        existing = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+                    b"#SONGSELECT:SORT=BEST,1,\n")
+        addition = data.course_append_bytes(
+            existing, data.course_song_lines([added]))
+        self.assertIsNotNone(data.verify_course_append(
+            existing, addition, [added]))
+        document, rows = self.open(existing)
+        self.assertEqual(
+            self.classes(rows), ["unresolved", "invalid-criteria"])
+        _out, refusal = self.verify(document, rows + [added])
+        self.assertIsNotNone(refusal)
+        out, refusal = self.verify(document, rows)
+        self.assertIsNone(refusal)
+        self.assertEqual(out, existing)
+
+    def test_spanning_directive_untouched_round_trip(self):
+        # A directive whose value runs past its piece --
+        # the title above the comment lines over the first
+        # song, a gain above a blank line over a criteria
+        # entry -- is not a rewrite of its shortened
+        # emitted slice: untouched, no ';' is inserted.
+        for raw in (
+                b"#COURSE:T\n// note\n"
+                b"#SONG:Pack/Alpha:Hard:;\n",
+                b"#COURSE:T;\n#GAINSECONDS:30 \n\r"
+                b"#SONGSELECT:METER=10;"):
+            with self.subTest(raw=raw):
+                document, rows = self.assert_round_trip(raw)
+                out, refusal = self.verify(document, rows)
+                self.assertIsNone(refusal)
+                self.assertEqual(out, raw)
+        # Editing or deleting around the spanning directive
+        # still repairs its boundary in the emitted piece.
+        document, rows = self.open(
+            b"#COURSE:T\n// note\n#SONG:Pack/Alpha:Hard:;\n"
+            b"plain\n#SONG:Pack/Beta:Medium:;\n")
+        out, refusal = self.verify(document, rows, title="New")
+        self.assertIsNone(refusal)
+        self.assertTrue(out.startswith(
+            b"#COURSE:New;\n// note\n"))
+        out, refusal = self.verify(document, rows[1:])
+        self.assertIsNone(refusal)
+        self.assertEqual(
+            out,
+            b"#COURSE:T;\nplain\n#SONG:Pack/Beta:Medium:;\n")
+        document, rows = self.open(
+            b"#COURSE:T;\n#GAINSECONDS:30 \n\r"
+            b"#SONGSELECT:METER=10;")
+        out, refusal = self.verify(
+            document, rows,
+            details=dataclasses.replace(
+                document.details, gain=10.0))
+        self.assertIsNone(refusal)
+        self.assertEqual(
+            out,
+            b"#COURSE:T;\n#GAINSECONDS:10; \n\r"
+            b"#SONGSELECT:METER=10;")
+
+    def test_effect_snapshot_scans_repaired_bytes(self):
+        # Editing the gain in #GAINSECONDS:#MODS:...;
+        # rewrites the chunk to #GAINSECONDS:30#MODS:...;
+        # before repair; the snapshot scans the repaired
+        # prospective bytes, so the mods the game will
+        # read are still attributed and no false timed-mods
+        # warning fires beside the deliberate gain change.
+        document, rows = self.open(
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+            b"#GAINSECONDS:#MODS:TIME=1:LEN=2:MODS=x;\n"
+            b"#SONG:Pack/Beta:Medium:;\n", _library())
+        baseline = data.effect_snapshot(document, rows)
+        self.assertNotEqual(baseline[0][("entry", 1)][1], ())
+        edited = [dict(row) for row in rows]
+        edited[1]["_entry_settings"] = dataclasses.replace(
+            edited[1]["_entry_settings"], gain=30.0)
+        snapshot = data.effect_snapshot(document, edited)
+        self.assertEqual(snapshot[0][("entry", 1)][0], 30.0)
+        self.assertEqual(
+            snapshot[0][("entry", 1)][1],
+            baseline[0][("entry", 1)][1])
+        warning = data.effect_warning(document, edited, baseline)
+        self.assertIsNotNone(warning)
+        self.assertIn("Time bonus changed", warning.message)
+        self.assertNotIn("timed mods", warning.message)
+        # The missed-warning direction: re-baselining the
+        # deliberate gain edit must not absorb the mods, so
+        # clearing them afterwards still warns.
+        adjusted = data.adjust_entry_effect_baseline(
+            baseline, baseline, snapshot)
+        cleared = [dict(row) for row in edited]
+        cleared[1]["_entry_settings"] = dataclasses.replace(
+            cleared[1]["_entry_settings"], attacks=())
+        warning = data.effect_warning(
+            document, cleared, adjusted)
+        self.assertIsNotNone(warning)
+        self.assertIn("timed mods changed", warning.message)
+
+    def test_nbsp_leading_hash_refused(self):
+        # Serialization strips a leading no-break space, so
+        # validation judges the normalized value and the
+        # fresh-write backstop states the intended details
+        # from the stored value, not the written line.
+        error = data.validate_course_title("\u00a0#1 Hits")
+        self.assertIsNotNone(error)
+        self.assertIn("start with '#'", error)
+        rows = [{"Course path": "Pack/Alpha",
+                 "Difficulty": "Hard"}]
+        details = data.CourseDetails(
+            description="\u00a0#1 Hits")
+        body = data.format_new_course(
+            "T", data.course_song_lines(rows), details=details)
+        self.assertIn("#DESCRIPTION:#1 Hits;", body)
+        refusal = data.verify_course_write(
+            body.encode(), None, rows, "T", details)
+        self.assertIsNotNone(refusal)
+        self.assertIn("Course details", refusal)
 
     def test_directive_soup_against_readbuf_transcription(self):
         # A transcription of v1.3.0 MsdFile::ReadBuf's

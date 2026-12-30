@@ -6603,6 +6603,12 @@ class ScannerFidelityBuilderTests(unittest.TestCase):
         details, error = builder._details_from_input(raw)
         self.assertIsNone(details)
         self.assertIn("Description cannot start with '#'", error)
+        # A leading no-break space is stripped on storage,
+        # so it cannot smuggle the '#' past the check.
+        raw["description"] = "\u00a0#foo"
+        details, error = builder._details_from_input(raw)
+        self.assertIsNone(details)
+        self.assertIn("Description cannot start with '#'", error)
 
     def test_restored_title_and_details_blocked_at_save(self):
         alpha = dict(_open_library()[0])
@@ -6622,6 +6628,23 @@ class ScannerFidelityBuilderTests(unittest.TestCase):
         self.assertIn(
             "start with '#'",
             mock_mb.showerror.call_args[0][1])
+        # A no-break space before the '#' is stripped on
+        # save, so the restored value blocks the same way.
+        builder._details = library_course.CourseDetails(
+            description="\u00a0#foo")
+        mock_mb = Mock()
+        with patch.object(course_builder, "messagebox", mock_mb):
+            self.assertFalse(builder.validate("Mine"))
+        self.assertIn(
+            "Description cannot start with '#'",
+            mock_mb.showerror.call_args[0][1])
+        # Append never writes the details, so the same
+        # restored value does not block append validation.
+        mock_mb = Mock()
+        mock_mb.askyesno.return_value = True
+        with patch.object(course_builder, "messagebox", mock_mb):
+            self.assertTrue(builder.validate(
+                prompt_always=True, append=True))
 
     def test_backstop_refusal_writes_nothing(self):
         with tempfile.TemporaryDirectory() as directory:

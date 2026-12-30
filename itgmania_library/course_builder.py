@@ -2818,7 +2818,8 @@ class CourseBuilder:
         # The report above already carried the current title.
         self._cancel_title_debounce()
 
-    def validate(self, title=None, prompt_always=False):
+    def validate(self, title=None, prompt_always=False,
+                 append=False):
         """Save-time validation (Proposals 0035 and 0036).
 
         Blocking: empty queue (saving an emptied course is blocked as
@@ -2828,7 +2829,10 @@ class CourseBuilder:
         mixed-type, ambiguous, and effect confirmations fire only
         when the entry sequence changed from the open/save baseline,
         unless prompt_always (append, which writes into a file whose
-        contents it does not model).
+        contents it does not model). Append validation
+        (append=True) skips the restored-details check below:
+        appending never writes the details, so a leading-'#'
+        value that would block a save must not block it.
         """
         error = None
         if not self.entries:
@@ -2839,7 +2843,7 @@ class CourseBuilder:
                           "until a chart is added.")
         elif title is not None and self._title_changed(title):
             error = validate_course_title(title)
-        if error is None and \
+        if error is None and not append and \
                 getattr(self, "_document", None) is None:
             # Restored details (Proposal 0042) bypass the
             # details dialog's changed-field validation, so
@@ -2847,6 +2851,9 @@ class CourseBuilder:
             # saved queue is blocked here, naming the field,
             # rather than written where the game reads it
             # as a new directive (Proposal 0043 stage 1).
+            # Judged on the normalized stored value:
+            # serialization strips a leading no-break space
+            # too, so "\u00a0#1 Hits" is written "#1 Hits".
             details = getattr(self, "_details", CourseDetails())
             for field, label in (
                     ("translit", "Translit"),
@@ -2854,8 +2861,8 @@ class CourseBuilder:
                     ("description", "Description"),
                     ("banner", "Banner"),
                     ("background", "Background")):
-                if str(getattr(details, field)).lstrip(
-                        " \t").startswith("#"):
+                if str(getattr(details, field)).strip(
+                        ).startswith("#"):
                     error = (
                         f"{label} cannot start with '#': the "
                         "game reads a '#' at the start of the "
@@ -2957,9 +2964,12 @@ class CourseBuilder:
                       "banner", "background"):
             text = str(raw.get(field, "")).strip()
             values[field] = text
+            # Judged on the normalized stored text, which
+            # strips a leading no-break space as readily as
+            # a space: "\u00a0#foo" would be stored and
+            # written "#foo", and lost the same way.
             if text != getattr(current, field) and \
-                    str(raw.get(field, "")).lstrip(
-                        " \t").startswith("#"):
+                    text.startswith("#"):
                 return None, (
                     f"{labels[field]} cannot start with '#': "
                     "the game reads a '#' at the start of the "
@@ -4273,7 +4283,7 @@ class CourseBuilder:
                 "course with the charts you want to append.",
                 parent=self.window)
             return
-        if not self.validate(prompt_always=True):
+        if not self.validate(prompt_always=True, append=True):
             return
         options = {}
         initialdir = self._courses_initialdir()

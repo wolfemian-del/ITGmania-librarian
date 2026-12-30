@@ -908,7 +908,11 @@ def validate_course_title(title: str) -> str | None:
     cleaned = title.strip()
     if not cleaned:
         return "Enter a title for this course."
-    if title.lstrip(" \t").startswith("#"):
+    # Judged on the cleaned title: serialization strips
+    # every Unicode space (a no-break space included), so
+    # "\u00a0#1 Hits" would be written "#1 Hits" and lost
+    # exactly as a space-padded leading '#' would.
+    if cleaned.startswith("#"):
         return ("Course titles cannot start with '#': the game "
                 "reads a '#' at the start of the title value as "
                 "a new directive, so the title would be lost.")
@@ -2239,6 +2243,13 @@ class _PieceDirective(NamedTuple):
     exact parameter recovery already preserves.
     chunk_order names the prefix chunk holding it, for
     entry-prefix records; anchored records leave it None.
+    span is clipped to the containing piece: a directive
+    whose value runs past the piece (a title above the
+    comment lines over the first song, say) is spanning,
+    its raw longer than its span, and following_hash then
+    fingerprints the text after the piece, so an untouched
+    spanning directive is never mistaken for a rewrite of
+    its shortened emitted slice.
     """
 
     name: str
@@ -2248,6 +2259,7 @@ class _PieceDirective(NamedTuple):
     following_hash: str | None
     chunk_order: float | None = None
     span: tuple = (0, 0)
+    spanning: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -3170,9 +3182,12 @@ def parse_course_document(data: bytes) -> tuple[CourseDocument, list]:
                 text[directive.start:directive.end],
                 directive.terminated,
                 _closed_by_hash(text, directive),
-                _following_hash(text[directive.end:]),
+                _following_hash(
+                    text[min(directive.end, end):]),
                 chunk_order,
-                (directive.start - base, directive.end - base))
+                (directive.start - base,
+                 min(directive.end, end) - base),
+                directive.end > end)
             for directive in directives
             if start <= directive.start < end)
 
@@ -4404,7 +4419,17 @@ def _boundary_repairs(joined: str, placed: list,
             directive = scanned[0]
             if directive.terminated:
                 continue
-            rewritten = record.raw != raw
+            # A spanning record's emitted slice is only the
+            # piece's portion of its opened raw; compare
+            # against that portion, so the shortened slice
+            # alone never reads as a rewrite (an untouched
+            # title above a comment chunk stays untouched).
+            # Its terminator, when it has one, sits in a
+            # following piece, so a terminated spanning
+            # record still reaches the context check below.
+            rewritten = raw != (
+                record.raw[:len(raw)] if record.spanning
+                else record.raw)
             following = joined[offset + end:]
             context_changed = (
                 record.following_hash is None
@@ -4478,6 +4503,27 @@ def _joined_pieces(document, rows, title, details):
     return out, placed
 
 
+def _repaired_joined(document, rows, title, details):
+    """The prospective text with boundary repairs applied.
+
+    Returns (text, placed) with each piece's offset moved
+    through the repair insertions, so a reader of the
+    repaired text (the effect snapshot) can still pair an
+    entry piece with the directive the game will read
+    there. This is the exact text serialize writes.
+    """
+    out, placed = _joined_pieces(document, rows, title, details)
+    repairs = _boundary_repairs(out, placed, document.newline)
+    for at, insertion in sorted(repairs, reverse=True):
+        out = out[:at] + insertion + out[at:]
+    placed = [
+        (piece, offset + sum(
+            len(insertion) for at, insertion in repairs
+            if at <= offset))
+        for piece, offset in placed]
+    return out, placed
+
+
 def serialize_course_document(document: CourseDocument, rows: list,
                               title: str | None,
                               details: CourseDetails | None = None) -> bytes:
@@ -4495,11 +4541,8 @@ def serialize_course_document(document: CourseDocument, rows: list,
     unchanged document triggers no repair and round-trips
     byte-identical, BOM included.
     """
-    out, placed = _joined_pieces(document, rows, title, details)
-    for at, insertion in sorted(
-            _boundary_repairs(out, placed, document.newline),
-            reverse=True):
-        out = out[:at] + insertion + out[at:]
+    out, _placed = _repaired_joined(
+        document, rows, title, details)
     data = out.encode("utf-8")
     if document.bom:
         data = b"\xef\xbb\xbf" + data
@@ -4835,6 +4878,17 @@ def effect_snapshot(document: CourseDocument, rows: list,
     Endless / Oni / Survival / Nonstop. A criteria entry's gain
     is its own GAINSECONDS=, not the sticky prefix value, which
     still applies to later songs (#397).
+
+    The scan runs over the repaired joined text -- the exact
+    prospective bytes (Proposal 0043 section 4.5) -- not over
+    the pieces in isolation: editing the gain in
+    #GAINSECONDS:#MODS:...; rewrites the chunk to
+    #GAINSECONDS:30#MODS:...; before repair, where a per-piece
+    scan swallows the mods into the gain value and warns they
+    changed, while the repaired bytes the game will read keep
+    them. Entry pieces pair with rows by their repaired
+    offset, so an entry the prospective text absorbs is
+    absent here exactly as it is absent there.
     """
     gain = 0.0
     pending_mods: list[tuple] = []
@@ -4842,35 +4896,47 @@ def effect_snapshot(document: CourseDocument, rows: list,
     lives = 0
     first_gain = None
     per_entry = {}
-    # Walk slots in emission order, pairing each entry piece with its
-    # row: pieces and rows advance together.
-    pieces = _ordered_pieces(document, rows, document.title, details)
-    row_index = 0
-    for piece in pieces:
-        if piece.kind == "text":
-            for directive in _scan_directives(piece.text):
-                fields = _directive_fields(piece.text, directive)
-                value = _field_value(piece.text, fields[0])
-                if directive.name == "GAINSECONDS":
-                    gain = engine_string_to_float(
-                        _numeric_field_value(piece.text, fields[0]))
-                elif directive.name == "MODS":
-                    # The whole directive, every TIME/LEN/END/MODS
-                    # field: recording only the first field made
-                    # directives sharing TIME look identical even
-                    # when LEN or the mods differed (PR #392 panel).
-                    pending_mods.append(tuple(
-                        _field_value(piece.text, span)
-                        for span in fields))
-                elif directive.name == "REPEAT":
-                    if "yes" in value.casefold():
-                        repeat = True
-                elif directive.name == "LIVES":
-                    lives = max(engine_string_to_int(
-                        _numeric_field_value(piece.text, fields[0])), 0)
+    text, placed = _repaired_joined(
+        document, rows, document.title, details)
+    entry_at = {}
+    row_by_node = {
+        id(node): row for row in rows
+        if (node := _row_node(row)) is not None}
+    generated_rows = [
+        row for row in rows if _row_node(row) is None]
+    for piece, offset in placed:
+        if piece.kind != "entry":
             continue
-        row = rows[row_index]
-        row_index += 1
+        if piece.node is not None:
+            row = row_by_node.get(id(piece.node))
+        elif generated_rows:
+            row = generated_rows.pop(0)
+        else:
+            row = None
+        if row is not None:
+            entry_at[offset] = (row, piece)
+    for directive in _scan_directives(text):
+        if directive.start not in entry_at:
+            fields = _directive_fields(text, directive)
+            value = _field_value(text, fields[0])
+            if directive.name == "GAINSECONDS":
+                gain = engine_string_to_float(
+                    _numeric_field_value(text, fields[0]))
+            elif directive.name == "MODS":
+                # The whole directive, every TIME/LEN/END/MODS
+                # field: recording only the first field made
+                # directives sharing TIME look identical even
+                # when LEN or the mods differed (PR #392 panel).
+                pending_mods.append(tuple(
+                    _field_value(text, span) for span in fields))
+            elif directive.name == "REPEAT":
+                if "yes" in value.casefold():
+                    repeat = True
+            elif directive.name == "LIVES":
+                lives = max(engine_string_to_int(
+                    _numeric_field_value(text, fields[0])), 0)
+            continue
+        row, piece = entry_at[directive.start]
         node = _row_node(row)
         classification = node.classification if node else "resolved"
         if classification in ("invalid-criteria",
@@ -5051,7 +5117,7 @@ def _fresh_intended_directives(rows, title, details):
     intended reading however the bytes scan."""
     intended = [_intended_directive(
         "COURSE", [title.strip()],
-        semantic={0: (title.strip(), None)})]
+        semantic={0: (title.strip(), None, True)})]
     if details is not None:
         for field in _DETAILS_FIELDS:
             line = _details_line(field, details)
@@ -5059,9 +5125,23 @@ def _fresh_intended_directives(rows, title, details):
                 continue
             directive = _scan_directives(line)[0]
             params = _directive_parameters(line, directive)
+            # A free-text value is stated from the stored
+            # details, never from the written line: the line
+            # strips a leading no-break space, so a restored
+            # "\u00a0#1 Hits" description is written
+            # #DESCRIPTION:#1 Hits; and re-reads empty --
+            # stating the intended value from that line
+            # would call the empty reading intended.
+            if field in ("translit", "scripter",
+                         "description", "banner",
+                         "background"):
+                semantic = {0: (
+                    str(getattr(details, field)).strip(),
+                    None, True)}
+            else:
+                semantic = {0: (params[0], None)}
             intended.append(_intended_directive(
-                directive.name, params,
-                semantic={0: (params[0], None)}))
+                directive.name, params, semantic=semantic))
     for row in rows:
         settings = row_entry_settings(row)
         if settings.gain is not None:
@@ -5090,15 +5170,23 @@ def _document_intended_directives(document, rows, title, details):
     One intended directive per opened record in emission
     order, plus generated directives, with parameters
     stated as opened (exact engine parameters) where
-    unrewritten and as emitted where rewritten. Entry
-    selector/difficulty and the last title/details values
-    are stated semantically from the stored node and the
-    dialog values, with the opened exact parameter as an
-    allowance only where that boundary is stable -- a
-    terminated directive, or an unchanged following
-    context -- so a repair that changes a free-text or
-    selector parameter by an escaped line break is never
-    masked (Proposal 0043 section 4.5).
+    unrewritten and as emitted where rewritten. An opened
+    entry's selector is held to its exact opened parameter
+    (Proposal 0043 section 4.5): the stored node's stripped
+    path must never mask a boundary transition that trims
+    the selector into a different reading -- a selector
+    ending in a backslash and line break, or a lone space,
+    switching on when a chart is added after it. Its
+    difficulty and the last title/details values are stated
+    semantically from the stored node and the dialog
+    values, with the opened exact parameter as an allowance
+    where the value is unchanged: a re-read parameter equal
+    to the opened exact parameter is that reading preserved,
+    whatever else in the following text changed, so
+    stability is judged by what closes the directive, not
+    by a hash of the whole suffix after it. A rewritten
+    title/details value keeps the padding around the span
+    it replaced, so its semantic check accepts that padding.
     """
     joined, placed = _joined_pieces(document, rows, title, details)
     repairs = _boundary_repairs(joined, placed, document.newline)
@@ -5141,12 +5229,13 @@ def _document_intended_directives(document, rows, title, details):
                     if scanned else []
             semantic = {}
             if node.kind == "song":
-                stable = record.terminated or not context_changed
+                if params:
+                    params[0] = node.exact_path
+                else:
+                    params = [node.exact_path]
                 semantic = {
-                    0: (node.path,
-                        node.exact_path if stable else None),
                     1: (node.difficulty,
-                        node.exact_difficulty if stable else None),
+                        node.exact_difficulty),
                 }
             intended.append(_intended_directive(
                 record.name, params, record, raw,
@@ -5167,7 +5256,10 @@ def _document_intended_directives(document, rows, title, details):
                 record.following_hash is None
                 or _following_hash(following)
                 != record.following_hash)
-            if raw != record.raw:
+            rewritten = raw != (
+                record.raw[:len(raw)] if record.spanning
+                else record.raw)
+            if rewritten:
                 scanned = _scan_directives(raw)
                 params = _directive_parameters(
                     raw, scanned[0]) if scanned else []
@@ -5219,12 +5311,9 @@ def _document_intended_directives(document, rows, title, details):
             continue
         item = intended[index]
         allowance = None
-        if value.strip() == opened.strip() and item["params"] \
-                and (item["record"] is None
-                     or item["record"].terminated
-                     or not item["context_changed"]):
+        if value.strip() == opened.strip() and item["params"]:
             allowance = item["params"][0]
-        item["semantic"][0] = (value.strip(), allowance)
+        item["semantic"][0] = (value.strip(), allowance, True)
     return intended
 
 
@@ -5310,8 +5399,21 @@ def _verify_intended(intended, text: str, confirmed=()):
             got = params[index] if index < len(params) else ""
             semantic = item["semantic"].get(index)
             if semantic is not None:
-                value, allowance = semantic
+                value, allowance = semantic[:2]
+                padded = len(semantic) > 2 and semantic[2]
                 if got == value or got == allowance:
+                    continue
+                # A title/details rewrite replaces only the
+                # trimmed span, so the padding around it
+                # stays in the parameter the game reads:
+                # " New " is the renamed title, not a
+                # different one. A value ending in a
+                # backslash gets no such pass -- the
+                # whitespace after it is escaped field
+                # content, and trimming it is exactly the
+                # boundary change that must refuse.
+                if padded and got.strip() == value and \
+                        not value.endswith("\\"):
                     continue
                 if name == "SONG" and index == 1 and \
                         _difficulty_fallback_equivalent(
@@ -5332,7 +5434,17 @@ def _verify_intended(intended, text: str, confirmed=()):
             # boundary working as the game draws it, not a
             # masked difference: the re-read parameter is
             # the intended one with that whitespace gone.
-            if got == want.rstrip(" \t\r\n") and \
+            # Never for a selector or a criteria parameter,
+            # where that whitespace is load-bearing: a lone
+            # space selector trimmed to empty changes its
+            # classification, and SORT=BEST,1,<LF> trimmed
+            # of its line break becomes a loadable criteria
+            # entry. Those parameters are held exact, and
+            # a selector ending in a backslash likewise
+            # refuses below rather than passing trimmed.
+            if name != "SONGSELECT" and \
+                    not (name == "SONG" and index == 0) and \
+                    got == want.rstrip(" \t\r\n") and \
                     not want.rstrip(" \t\r\n").endswith("\\"):
                 continue
             if name == "SONG" and index == 1 and \
