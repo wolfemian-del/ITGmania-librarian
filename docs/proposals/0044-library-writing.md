@@ -10,6 +10,78 @@
 
 ---
 
+## Revision 6 (2026-12-30, from Claude's Revision 5 lane and ChatGPT-6)
+
+Revision 6 folds Claude's engine-fidelity lane on Revision 5
+— the first lane to audit the terrain claims against the
+v1.3.0 and Simply Love sources, including executing the
+unmodified favorites handler — and ChatGPT-6's two Revision 5
+P2s, which Claude endorsed. No Greptile re-trigger was spent.
+Pruning's never-prune-most-recent rule now ranges over usable
+backups only (`applied`, `.bak` present, hash verified), so a
+stale, missing, or not-applied entry neither receives nor
+confers that protection and cannot shield itself while the
+older real backup is pruned (§§4.5, 6, 7). The theme favorite
+toggle's damage is stated at its executed strength: its
+unanchored `string.gsub` replaces every occurrence, so
+toggling `Pack/Song` with only `OtherPack/Song` favorited
+deletes that favorite and mangles the following line, and
+stage 2 must warn whenever a favorited line ends with a
+different installed song's `Pack/SongFolder` — only one of
+the pair need be in the file (§§2.3, 4.7; the Grok report's
+"first match only" line is corrected by an erratum in its
+provenance header). Favorites and playlists are written
+UTF-8 without a byte-order mark in stages 2 and 5, an
+existing BOM is removed with the preview naming it, because
+neither the theme nor the engine's Preferred reader strips
+one (§§2.3, 4.7, 6). §4.9's recycle input gains the
+availability query §4.3's preflight needs, and stage 1 pins
+the off-Windows recycle adapter's accepted evidence, since
+stage 2's playlist delete and the first backup prune recycle
+before stages 3 and 6 (§§4.5, 4.7, 4.9, 6). A `pending`
+entry whose plan's audit state cannot be established — log
+unreadable, or a corrupt line with no outcome for that plan
+— reads `unresolved`, never stale: absence means confirmed
+absence (§4.5). Favorites matching is corrected: only the
+theme toggle is case-sensitive, while the game and the app
+match case-insensitively, so stage 2 finds lines as Proposal
+0034 resolves them, removes every line naming the song with
+them shown in the preview, and writes the folder's real
+capitalization (§§2.3, 4.7). Terrain text is corrected
+without design change: CRLF is converted by the wheel
+generator before the toggle sees it, so preserving CRLF does
+not survive the next Select Music visit; favorites are
+closed-game because of the write race and stale in-game
+list, not because the theme overwrites from memory (it
+re-reads before every write); per-song cache deletion rests
+on more than [INFERRED], with stage 3's in-game concurrency
+check still owed; score identity's exact-case rule and
+retained missing-song scores are [CODE]; the engine
+Preferred grammar is no longer [UNVERIFIED]; W4's refusal
+needs the read-only copy to outrank the writable trees; and
+the `Packages/*.zip` claim is cited to its source rather
+than to neither report (§§2.2, 2.3, 4.6, 4.8). ChatGPT-6's
+P2s: a readable-but-not-durable intent's blocked plan-work
+sub-operation records `not-attempted` explicitly, and
+restorative `.bak` cleanup goes through the Proposal 0040
+recycle sink like every other deletion, with its sink
+outcomes mapped and a refused or unavailable recycle
+defined (§§4.3, 4.5, 6). Every finding was checked against
+the Revision 5 text and base code before folding; all
+reproduced. The pre-push audit then closed the seams the
+folds opened: stage 5 favorites matching is case-insensitive
+like stage 2's, not exact-case like scores; restorative
+cleanup's result vocabulary covers entry-removal failure
+after a landed recycle, a cleanup failure stopping the
+remaining cleanups as `not-attempted`, and `unconfirmed`
+naming the `.bak` fate unknown beside an entry known to
+remain; the off-Windows adapter pin includes a normal
+return with the target still present; the favorites warning
+is assessed on the post-edit file; pruning revalidates the
+protecting backup at apply; and the terrain residue (W4's
+condition in §2.3, the zip claim's source, executed-evidence
+wording) is corrected.
+
 ## Revision 5 (2026-12-30, from ChatGPT-6 and Greptile on Revision 4)
 
 Revision 5 folds ChatGPT-6's Revision 4 review (two P2s) and
@@ -336,7 +408,9 @@ setting.
 ### 2.2 The terrain: what writing can break
 
 The governing pattern in the persistence domains the scouting
-reports actually inspected [CODE, reported; nothing executed]:
+reports actually inspected [CODE, reported; the reports
+themselves executed nothing — Claude's Revision 5 lane later
+executed the favorites handler, §2.3]:
 **the inspected files are read into memory and rewritten whole at
 save points — no merge on save** (`Profile::SaveAllToDir`
 and `Profile::SaveStatsXmlToDir`, `PrefsManager::SavePrefsToDisk`;
@@ -354,20 +428,31 @@ check:
 
 - **Safe while running:** a new `.crs` (already shipped; an explicit
   Reload is still needed to load it; W3). Per-song cache-file
-  deletion while running is believed safe [INFERRED] — the game
-  reparses and rebuilds on its next load of that song, subject to
-  reload and stale directory listings — but that rests on the
-  ChatGPT-6 report's untagged practical-conclusions table and the
-  rebuild mechanism, not on a dedicated check or an executed
-  test; N9 establishes the distinct orphan-persistence
+  deletion while running rests on more than inference
+  [CODE, v1.3.0 `Song::LoadFromSongDir`, read in Claude's
+  Revision 5 lane and re-read for this revision]: a missing
+  cache file sets `use_cache = false` and the song reparses
+  from source and rewrites its cache, and a cache load that
+  fails because a stale directory listing said the file
+  existed falls back to parsing the source simfiles. What
+  remains unestablished is the runtime concurrency, not the
+  rebuild mechanism: no dedicated check or executed test
+  covers deletion racing a simultaneous load or cache write,
+  and N9 establishes the distinct orphan-persistence
   mechanism, not runtime deletion safety (§2.3). Stage 3's
-  proposal must verify the concurrency assumptions, especially
-  interaction with a simultaneous load or cache write, before
-  §4.6 treats this as an unconditional safe exception; until
-  then the closed-game rule is the default it must displace.
+  proposal must still verify those concurrency assumptions
+  in game before §4.6 treats this as an unconditional safe
+  exception; until then the closed-game rule is the default
+  it must displace.
 - **Never while running:** profiles (`Stats.xml`/`Stats.xml.gz` per W1; `Editable.ini`/`Type.ini` per the report's §5.1 persistence inventory and `Profile::SaveAllToDir` sequence), `Preferences.ini` (W2; rewritten fresh
   from registered preferences; unknown keys and comments are dropped),
-  favorites (theme-owned, §2.3), existing course files rewritten by
+  favorites (theme-owned, §2.3 — not because the theme
+  overwrites an outside edit from memory: it re-reads the
+  file from disk before every write [CODE, reported, Grok's
+  pin read], so an edit landing before that read is
+  incorporated; the risks are the narrow race against a
+  theme write and a stale in-game favorites list, which is
+  reason enough to keep the rule), existing course files rewritten by
   stage 5's reference updates — W3 establishes only the new-`.crs`
   case, and whether rewriting an existing course while the game runs
   is safe is unchecked, so stage 5's rewrites are closed-game-only
@@ -375,9 +460,13 @@ check:
   existing-course editing is unchanged and not governed by this list
   (§§3, 5) — and `Packages/*.zip` in place (the
   zip index never expires; a replacement takes effect next launch
-  only, and Reload never re-runs the zip walk) [INFERRED from the
-  reconnaissance; neither scouting report establishes it, and §4.8
-  bounds it].
+  only, and Reload never re-runs the zip walk) [CODE,
+  v1.3.0 `MountTreeOfZips` in `StepMania.cpp`, called once
+  from startup mount setup and from no Reload path, read for
+  this revision after Claude's Revision 5 lane cited the
+  architecture notes' write-side reference for it; neither
+  scouting report establishes it, and §4.8 bounds the
+  in-game observation].
 - **Never write at all:** cache file contents (believed, and a hand
   edit survives Reload while the source directory hash is unchanged
   — an edited cache is a lie the game trusts),
@@ -388,11 +477,12 @@ check:
   targeted), and tool state anywhere under `Cache/` (the top level and the
   named cache directories are emptied on version change; a custom
   subdirectory may survive, which is not a foundation to build on).
-- **Score identity is exact-case virtual path** [INFERRED from the
-  reconnaissance; stage 5 verifies against the source before
-  designing reference updates]. Renaming or moving a
+- **Score identity is exact-case virtual path** [CODE,
+  reported in Claude's Revision 5 lane: `SongID::operator<`
+  compares the raw path]. Renaming or moving a
   pack/song folder — case included — orphans scores under the old
-  path. They are retained, so restoring the path restores them, but a
+  path. They are retained [CODE, reported:
+  `LoadSongScoresFromNode`], so restoring the path restores them, but a
   rename that does not also update `Stats.xml` (closed-game only;
   plain `Stats.xml` wins over `.gz` on load regardless of timestamps,
   and signing, when enabled, is a two-link chain an external edit
@@ -424,8 +514,10 @@ check:
 - **Write-placement ceiling:** writing by OS path into a lower-ranked
   mount produces a file shadowed on read (W4: a read-only mount's
   existing course file refuses the game's own write with no
-  fall-through to a writable tree; generalizing that refusal to every
-  write target is [INFERRED]). Any write decision is wrong
+  fall-through to a writable tree — where the read-only copy
+  outranks the writable trees; a writable copy ranked above
+  it is a different configuration — and generalizing that
+  refusal to every write target is [INFERRED]). Any write decision is wrong
   without mount-model fidelity, so a plan must state which physical
   copy it writes and refuse when it cannot establish that the game
   will read that copy.
@@ -451,20 +543,63 @@ them:
   hook batching favorites; an earlier reconnaissance statement that
   Simply Love rewrites favorites "at every profile save" is corrected
   by the pinned source read and this proposal cites the corrected
-  timing. Consequences: external favorites writing is closed-game
+  timing. Nor does the theme overwrite an outside edit from
+  memory: it re-reads the file from disk before every write,
+  so the closed-game rule below rests on the write race and
+  the stale in-game list, not on whole-file rewriting from
+  memory (§2.2). Consequences: external favorites writing is closed-game
   only; section order we write is durable (with degenerate exceptions: a
   headerless file gains a synthesized default section, section names
   containing `---` are mangled on rewrite, an empty file gets no
   header), intra-section song order is not; paths naming missing songs are preserved verbatim on
-  rewrite (sorting last); add/remove matching is case-sensitive; no
-  signing, hashes, or sidecars. The theme's own toggle matching
-  is weaker than exact-line matching [CODE, reported; the quoted
-  `string.match(favoritesString, strPlainText(path) .. "\n")`
-  pattern in Grok's report]: it has no beginning-of-line anchor,
-  so `Pack/Song` can match inside an `OtherPack/Song` line, and
-  it expects a literal LF after the path, so a CRLF line does
-  not match at all. Stage 2's writer must not replicate either
-  flaw (§4.7).
+  rewrite (sorting last); no
+  signing, hashes, or sidecars. Case sensitivity splits three
+  ways, and only one of them is the theme's: the toggle's
+  add/remove matching is case-sensitive [CODE, reported,
+  Grok's pin read], while the game's own song matching is
+  not [CODE, reported in Claude's Revision 5 lane:
+  `Song::Matches` uses `CompareNoCase`] and neither is the
+  app's [CODE, base `ab94f82`: `apply_favorite_flags` in
+  `library_sources.py` casefolds] — so a favorite typed with
+  different capitals shows its star in game and app alike,
+  and an app un-favorite requiring exact capitals would
+  leave the star standing (§4.7). The theme's toggle is
+  weaker than exact-line matching in a second, destructive
+  way [RAN, reported in Claude's Revision 5 lane: the
+  unmodified `SL-FavoritesHandler.lua` executed under Lua
+  5.1 with stand-ins, not in game]: `addOrRemoveFavorite`
+  removes by an unanchored `string.gsub`, which replaces
+  every occurrence of `Pack/Song` followed by LF, not the
+  first — Grok's report says "first match only", which is
+  wrong, and an erratum in that report's provenance header
+  records the correction. With only `OtherPack/Song`
+  favorited, toggling `Pack/Song` reports "removed", deletes
+  the OtherPack favorite, and mangles the line after it
+  (`OtherPack/Song` and `Zed/Tune` become `OtherZed/Tune`);
+  removing `Pack/Song` with both favorited damages the same
+  way. Only one of the pair need be in the file. It is a
+  theme bug the app cannot prevent, only warn about (§4.7).
+  Its LF expectation is narrower than it first read: a CRLF
+  line does not match the toggle's pattern [CODE, reported],
+  but the wheel generator runs on Select Music entry first
+  and rewrites CRLF to LF, after which the toggle works
+  [RAN, reported, same execution] — so CRLF preservation by
+  an external writer does not survive the next Select Music
+  visit (§4.7). A byte-order mark breaks both files
+  [RAN, reported, theme side; CODE, v1.3.0, engine side]:
+  the theme reads a BOM-prefixed `---` header as a song,
+  synthesizes a default section above it, and writes the
+  junk line back; the engine's Preferred reader
+  (`SongManager::SetPreferredSongs` through
+  `GetFileContents`/`RageFileObj::GetLine`) never strips a
+  BOM — `utf8_remove_bom` is called only by the CSV, lyrics,
+  and INI readers — so a BOM-prefixed first song line is
+  skipped and a first `---` header unrecognized [INFERRED
+  from that read path]. The app's own readers decode
+  UTF-8-SIG [CODE, base `ab94f82`: `library_sources.py`], so
+  the app would show such a file as fine. Stages 2 and 5
+  therefore write UTF-8 without a BOM and remove an existing
+  one with the preview naming it (§4.7).
 - **Playlists are not written by the theme in any inspected path**
   [CODE, reported, scoped to Grok's inspected files plus tree search;
   `SortMenu/default.lua` `AddPlaylists` and
@@ -475,17 +610,23 @@ them:
   (theme) and hands a path to the engine's Preferred-songs loader.
   Playlist creation is therefore the lowest-risk write surface in the
   theme: external creation is the intended model. The engine's
-  Preferred parser grammar itself was not inspected in either report
-  and remains [UNVERIFIED] beyond what Proposal 0034's reader already
-  establishes.
+  Preferred parser grammar was not inspected in either report,
+  but it is not [UNVERIFIED]: Proposal 0034 records a v1.3.0
+  read of `SetPreferredSongs`, re-read in Claude's Revision 5
+  lane, and stage 2 designs against that record — including
+  its BOM behaviour above — rather than re-deriving it.
 - **Cache and write checks N1–N9, W1–W5** (ChatGPT-6, v1.3.0 source,
   nothing executed). Confirmed by source, by check, except where
-  noted: per-song cache deletion safety while running
-  [INFERRED] (the report's untagged practical-conclusions table,
-  resting on the reparse-on-next-load mechanism, with no
-  dedicated check or executed test behind the runtime claim;
-  cited separately from N9, whose entry establishes orphan
-  persistence, not deletion safety; stage 3 verifies, §2.2),
+  noted: per-song cache deletion safety while running —
+  the report's untagged practical-conclusions table asserted
+  it on the reparse-on-next-load mechanism with no dedicated
+  check behind the runtime claim, and Claude's Revision 5
+  lane then established the mechanism itself from
+  `Song::LoadFromSongDir` [CODE, §2.2], leaving only the
+  simultaneous-load/write concurrency and the in-game
+  observation open; cited separately from N9, whose entry
+  establishes orphan persistence, not deletion safety;
+  stage 3 verifies the remainder, §2.2),
   the `index.cache` wipe scope (N6, `SongCacheIndex::ReadCacheIndex`),
   hand-edited caches surviving Reload (N7), the filename collision
   (N5, `SongCacheIndex::GetCacheFilePath`), orphaned caches
@@ -500,7 +641,8 @@ them:
   fall-through (W4, `RageFileManager::OpenForWriting`). Qualified:
   ghost behaviour on Reload (N3, above) and the 30-second directory
   listing expiry (W3; visibility to a listing is not a course-list
-  refresh). Still open as empirical checks: inspecting a real cache
+  refresh). W4's refusal needs the read-only copy to
+  outrank the writable trees (§2.2). Still open as empirical checks: inspecting a real cache
   file's exact serialized form, and every in-game observation. This
   proposal treats source-confirmed claims as design inputs and the
   open empirical checks as named bounds (§4.8), not as facts.
@@ -897,7 +1039,10 @@ enabled, roots still present, targets still the files the plan
 described, destinations still absent where the plan requires
 absence, stage 3 classifications still orphaned, and every known
 refusal (signed Stats payload, ZIP-resident target, circuit-breaker
-excess, recycle backend unavailable) decided here, before any
+excess, recycle backend unavailable — for a plan that takes
+backups as well as a plan with recycle operations, since
+restorative cleanup recycles its `.bak` files through the
+same sink, §4.5) decided here, before any
 mutation, never discovered after a rename's move has landed — then
 backups taken and verified, then the audit intent record appended
 and fsynced, then the first library mutation. A failure before the
@@ -1134,10 +1279,54 @@ stopped earlier — has its `.bak` file and manifest entry removed
 under the apply lock as a backup-cleanup sub-operation, named
 with its result in the outcome record (§4.5's audit schema),
 rather than stranded under the never-prune-most-recent rule
-claiming a replacement that never happened; the file is removed
-before the entry, mirroring the prune order below, so a failure
-between the two leaves a missing-backup entry for
-reconciliation rather than an orphan backup. This covers the later,
+claiming a replacement that never happened. Restorative
+cleanup deletes by the same route as every other deletion
+in this architecture: the `.bak` file goes through the
+Proposal 0040 recycle sink (§4.6's never-list admits no
+internal-backup exception), before the entry, mirroring the
+prune order below, so a failure between the two leaves a
+missing-backup entry for reconciliation rather than an
+orphan backup. The sink's outcomes map onto the
+sub-operation result. `recycled` with the entry then
+removed is `removed`. `recycled` with the entry removal
+then failing, entry confirmed still present, is `failed`
+with the entry retained — now a missing-backup entry,
+since its `.bak` is confirmed gone — and with the removal
+unconfirmed it is `unconfirmed` as below; either way a
+later audited prune reconciles it. `refused`, `failed`
+with the `.bak` confirmed present, or backend
+unavailability is `failed` with the entry retained at its
+disposition, reported stale or missing as its state reads,
+retried by a later audited prune, never an unlink
+fallback. A cleanup that `failed` or is `unconfirmed`
+stops the remaining backup cleanups of that plan: each
+not-yet-attempted cleanup records `not-attempted` (§4.5's
+audit schema) with its entry retained and read thereafter
+under the pending-entry rules — stale or missing where its
+replace is confirmed not applied, exactly as a cleanup
+that itself failed reads — so no entry is stranded by an
+earlier cleanup's failure and none is removed after the
+accounting has already reported a problem.
+`no-confirmed-result`, `failed` with existence
+unconfirmed, or `permanently-deleted` is `unconfirmed`:
+the entry is known to remain — it is not removed on an
+unconfirmed `.bak` fate — and what is unknown is the
+`.bak` file's fate, recorded beside the entry's retained
+disposition in the outcome record, with the possible- or
+confirmed-never-list-violation flag the same outcome
+carries for an operation (§4.5's recycle mapping below);
+`unknown` there describes the file, is never written into
+the manifest as a disposition, and the entry reads
+thereafter under the pending-entry rules, stale or missing
+as a re-read establishes. Because cleanup recycles, even a replace-only plan
+depends on the Recycle Bin for its accounting: recycle
+backend availability is therefore a preflight precondition
+for any plan that takes backups, not only for plans with
+recycle operations (§§4.3, 4.9), so unavailability refuses
+before the first mutation rather than stranding cleanup
+mid-plan; a refusal or failure that nevertheless occurs at
+cleanup time is the `failed` case above, reported beside
+the outcome, never silently permanent. This covers the later,
 never-attempted replaces of a partial or indeterminate plan
 exactly as it covers a no-change plan's. A replace whose result
 is unconfirmed — the indeterminate case — keeps its backup and
@@ -1212,16 +1401,45 @@ manifest entry landing and the intent record leaves an entry
 whose plan has no intent and therefore, by §4.3's sequence,
 no library mutation: that entry is stale — reported on read
 and removable by a prune plan, never silently adopted or
-relied on. Recycle
+relied on. "No intent" there means confirmed absence, by
+§4.1's own rule: where the audit log cannot be read, or
+contains a corrupt line and no outcome record for that
+plan, the entry's audit state is unestablished — a locked,
+unreadable, or corrupted log looks exactly like a plan that
+never started, after its replace may already have landed —
+and the entry reads unresolved, never stale-removable,
+until the log can be read or the state is acknowledged and
+reconciled by target hash as above. An unreadable log must
+not be read as "no intent". Recycle
 operations need no backup copy: the Recycle Bin is the backup, which
 is why deletion is recycle-only. Backup retention (how many, how old,
 when pruned) is Q1 in §7; the umbrella pins only that pruning is
 itself a plan under the `in_place` gate, never silent, never
 automatic under any retention cap, never prunes the most recent
-backup of a file, identity by realpath, and never prunes an
-`unresolved` entry (above) — the never-prune-most-recent rule
+usable backup of a file, identity by realpath, and never prunes an
+`unresolved` entry (above). "Most recent" ranges over usable
+backups only — disposition `applied`, `.bak` present, hash
+verified against the manifest: a stale, missing, or
+not-applied entry neither receives that protection nor
+confers it, so it cannot count as the newest backup and
+thereby make the older real one prunable. The fixture that
+pins it: plan 1 replaces a file, backup A holding version 1
+as `applied`; plan 2 takes backup B holding version 2, the
+current bytes, and stops before its intent record, leaving
+B stale. B is removable by a prune plan and A is not,
+although B is newer — B protects nothing and is protected
+by nothing. An `applied` entry whose `.bak` is unreadable
+or whose bytes no longer match its manifest hash is
+likewise not usable and neither receives nor confers
+protection. A prune plan revalidates the protecting
+backup itself at apply — still present, still
+hash-verified, still the most recent usable for its
+realpath — not only the entries it removes, so a protecting
+backup lost or corrupted after preview refuses the prune
+rather than letting it remove the next-oldest usable copy
+on stale facts. The never-prune-most-recent rule
 does not substitute for reconciliation, since an unresolved
-backup may not be the most recent one for its file. A prune plan recycles the
+backup may not be the most recent usable one for its file. A prune plan recycles the
 `.bak` files first and removes their manifest entries only for
 recycles that report `recycled`, under the apply lock with the
 atomic manifest replacement above; a partial prune leaves
@@ -1267,23 +1485,39 @@ unchanged where a removal's condition was not met, as when a
 recycle did not report `recycled`), `failed` (the
 sub-operation was attempted and the entry is confirmed still
 present, with its resulting disposition named), `unconfirmed`
-(the sub-operation was attempted and neither the entry's
-presence nor its resulting disposition could be established
-— the manifest replacement and the confirming re-read both
-failed, or the state found was neither the prior nor the
-intended one — recorded with resulting disposition
-`unknown`, never guessed), and `not-attempted` (a
+(the sub-operation was attempted and its result could not
+be established — for a manifest change, neither the
+entry's presence nor its resulting disposition, the
+manifest replacement and the confirming re-read both
+having failed or the state found being neither the prior
+nor the intended one, recorded with resulting disposition
+`unknown`; for restorative cleanup, the `.bak` file's fate,
+the entry known to remain at its named disposition and
+`unknown` describing the file only, never written to the
+manifest — never guessed either way), and `not-attempted` (a
 sub-operation the intent named whose condition was not
-reached — a removal whose recycle was never attempted — or
+reached — a removal whose recycle was never attempted —
 whose attempt a fresh-gate or generation stop pre-empted
-(§4.3), with the entry's unchanged disposition named).
+(§4.3), a backup cleanup a prior cleanup's `failed` or
+`unconfirmed` result stopped (§4.5 above), or whose attempt
+the intent's own durability pre-empted: a complete readable intent established by
+read-back after an `fsync` failure authorizes restorative
+closure only, so a due plan-work sub-operation it names —
+the manifest-entry removal of a missing-backup-entry-only
+prune is the case with no library operation beside it — is
+blocked, not attempted, and records `not-attempted` with
+the entry unchanged, the plan refusing no-change beside
+its restorative results; in every case the entry's
+unchanged disposition is named).
 `not-attempted` has no other case: a sub-operation no intent
 record named has no outcome record to carry a result, so
 where no readable intent naming a cleanup can be established
 the cleanup does not happen and the refusal is reported to
 the user at the time, not recorded as a result. Every result
-but `removed` and `unconfirmed` names the entry's resulting
-disposition; `unconfirmed` names it `unknown`. A due
+but `removed` names the entry's resulting disposition or,
+for a manifest-change `unconfirmed`, `unknown`; a
+restorative-cleanup `unconfirmed` names the retained
+disposition and records the `.bak` fate as the unknown. A due
 plan-work sub-operation whose result is `unconfirmed` makes
 the plan indeterminate (§4.3), never folded into `removed`
 or `failed`; an `unconfirmed` backup-disposition or cleanup
@@ -1473,10 +1707,29 @@ operation's (§4.3), so a prune stopped after it — by a failed
 or gate-stopped entry removal, say — is partial, never
 no-change.
 Backend availability is also a
-preflight precondition (§4.3), so unavailability is normally a
-refusal before any mutation, not a mid-plan surprise. Off Windows, where the sink's evidence is
-weaker, stages 3 and 6 must state what outcome evidence they accept
-before relying on it. The sink's existing contract is one validated
+preflight precondition (§4.3) — for any plan that takes
+backups as well as any plan with recycle operations, since
+restorative cleanup recycles too (above) — so unavailability is normally a
+refusal before any mutation, not a mid-plan surprise. Off Windows the evidence is
+weaker and the adapter is pinned at stage 1, not left to
+stages 3 and 6: the first recycles this architecture
+performs are stage 2's playlist delete and the first backup
+prune (restorative cleanup earlier still), and the base
+app's off-Windows backend, the top-level `send2trash`
+function [CODE, base `ab94f82`: `delete_course` in
+`library_course_management.py`], returns no outcome
+vocabulary of its own — a normal return counts as recycled
+there today, without checking the target actually went.
+Stage 1's infrastructure proposal states what
+outcome evidence the off-Windows adapter accepts for each
+vocabulary row above (normal return with the target
+confirmed gone, normal return with the target still
+present — never `recycled` on the return alone — exception
+with target present, exception with existence
+unconfirmed, target gone without evidence) before any
+stage relies on it; stages 3
+and 6 then inherit that adapter rather than re-deciding it
+for bulk and folder recycles. The sink's existing contract is one validated
 regular file; bulk cache recycle and folder delete generalize it
 only as their stage proposals design and pin.
 
@@ -1487,7 +1740,9 @@ proposal amending this section:
 
 - Permanent deletion of anything. Deletion is recycle-only, through
   the Proposal 0040 sink, disabled-with-reason when recycling cannot
-  be evidenced.
+  be evidenced. Restorative backup cleanup is not an
+  exception: its `.bak` files recycle through the same sink
+  (§4.5).
 - Deleting or editing `index.cache`, editing any cache file's
   contents, or regenerating a cache file.
 - Writing tool state under `Cache/`.
@@ -1500,7 +1755,8 @@ proposal amending this section:
   impossible, the confirmation states the closed-game requirement
   plainly instead of pretending to enforce it. Per-song cache
   deletion (stage 3) is the one candidate running-safe write
-  [INFERRED, §2.2], subject to reload and stale directory
+  [rebuild mechanism CODE, §2.2; runtime concurrency
+  unestablished], subject to reload and stale directory
   listings — and the exception is conditional: stage 3's
   proposal must verify the concurrency assumptions (a
   simultaneous load or cache write above all) before the
@@ -1539,6 +1795,10 @@ The infrastructure lands with stage 1's implementation PR — toggle
 record and UI, write-layer module, plan types, backup store, audit
 log — even though diagnostics themselves are ungated, so §6's
 infrastructure pins have an owning PR and stage 2 is the first apply.
+Stage 1's proposal also pins the off-Windows recycle
+adapter's accepted outcome evidence (§4.5), because stage
+2's playlist delete, the first backup prune, and restorative
+cleanup all recycle before stages 3 and 6.
 
 **Stage 2 — playlist and favorites editing.** `profile_text` for
 creating and editing, including a brand-new file and creating
@@ -1547,31 +1807,53 @@ playlist file is `in_place` (§4.2's table is normative). Machine playlists
 (`Other/Playlists/` in the theme) are out of scope. Stage 2 needs a
 new order/section-preserving favorites parser — today's reader strips
 lines into a set — and must decide what Proposal 0034's playlist
-parser drops (blank lines, BOM, line-ending distinctions) rather than
-inherit the loss silently. It must also verify the configured
+parser drops (blank lines, line-ending distinctions) rather than
+inherit the loss silently; a byte-order mark is not its to
+preserve (§2.3). It must also verify the configured
 `Stats.xml` really identifies a player profile before writing beside
 it. Its own proposal decides
 serialization through Proposal 0034's parser, section handling,
 duplicate policy, and the favorites contract from §2.3: closed-game
 only, section order durable, intra-section order re-sorted by the
-theme, missing-song paths preserved, case-sensitive matching. The
-app's own matching is whole-line and exact, never the theme
+theme, missing-song paths preserved. Matching follows the
+game and the app, not the theme toggle: only the toggle is
+case-sensitive (§2.3), so stage 2 finds a song's lines the
+way Proposal 0034 resolves them, removes every line naming
+that song — duplicates and differently-capitalized spellings
+alike — with each shown in the preview, and writes the
+folder's real capitalization, so an un-favorite cannot leave
+a star the game and app still show. The
+app's own matching is whole-line, never the theme
 toggle's unanchored pattern (§2.3): a suffix-colliding pair
 (`Pack/Song` beside `OtherPack/Song`) must not let an edit hit
-the wrong line, and stage 2's proposal pins the warning shown
-when such a pair is present, since the theme's own toggle can
-still mis-match it afterwards. Serialization line endings are
-likewise pinned there, with LF the default the theme toggle can
-match; an existing CRLF favorites file is handled explicitly —
-preserved, normalized with the change named in the preview, or
-refused — never silently rewritten into a form whose lines the
-theme then cannot toggle. The
-engine Preferred parser's exact grammar must be verified there, not
-assumed from the reader.
+the wrong line. The warning stage 2 pins is wider than the
+pair and is assessed on the post-edit file: whenever a
+line the edit leaves favorited ends with a different
+installed song's `Pack/SongFolder`, the preview warns that
+the theme's own toggle can afterwards delete that favorite
+and mangle the following line — only one of the pair need
+be in the file, an edit removing that very line warns
+about nothing, and the app cannot prevent it, only warn
+(§2.3). Serialization is UTF-8 without a byte-order mark,
+for playlists as for favorites, and an existing BOM is
+removed with the preview naming the removal, since neither
+the theme nor the engine strips one and the app's reader
+would otherwise show the file as fine (§2.3); stage 5's
+reference rewrites of these files follow the same rule.
+Line endings are likewise pinned there, with LF the default;
+an existing CRLF favorites file is normalized to LF with
+the change named in the preview — preserving CRLF is not
+offered, since the wheel generator converts it on the next
+Select Music visit regardless (§2.3), and a preserved form
+would only misdescribe what the theme will do. The
+engine Preferred parser's grammar is taken from Proposal
+0034's v1.3.0 record (§2.3), not re-derived or assumed from
+the reader.
 
 **Stage 3 — cache orphan removal.** Its proposal first verifies
 the running-game concurrency claim for per-song cache deletion
-[INFERRED, §§2.2, 4.6] — interaction with a simultaneous load
+[rebuild mechanism CODE, concurrency unestablished, §§2.2,
+4.6] — interaction with a simultaneous load
 or cache write, and stale directory listings — and only a
 verified claim earns §4.6's unconditional running-safe
 exception; unverified, stage 3 is closed-game like the rest.
@@ -1594,8 +1876,13 @@ with the priority-file and FastLoad-invisibility consequences stated
 in the plan ("this change will not be visible until Reload").
 
 **Stage 5 — rename/move.** `structural`. Reference-impact preview is
-the feature: scores and favorites under the old exact-case path,
-playlist explicit entries under the playlist matcher's own rules
+the feature: scores under the old exact-case path (score
+identity alone is exact-case, §2.2), favorites lines naming
+the old path under the case-insensitive matching stage 2
+uses (§4.7 stage 2 — every differently-capitalized line
+found, shown, and rewritten to the new real capitalization,
+never only the exact-case spelling), playlist explicit
+entries under the playlist matcher's own rules
 (casefolded, normalized — Proposal 0034's reader, not the score
 identity rule), course entries, and `Pack/*` wildcard membership
 changes when a song moves between packs, which are previewed as
@@ -1612,7 +1899,10 @@ in the same plan, each gated by its own class per §4.2. Reference updating stat
 machine profile included or not, which courses folders) in the
 preview, handles `Stats.xml`/`Stats.xml.gz` pairing and `LastGood/`
 explicitly, and signed profiles refuse per §4.6 unless designed.
-ZIP-resident songs refuse stages 4-6 outright: no shadow copy is
+Reference rewrites of favorites and playlist files write
+UTF-8 without a byte-order mark and remove an existing one
+with the preview naming it, as stage 2 does (§§2.3, 4.7
+stage 2). ZIP-resident songs refuse stages 4-6 outright: no shadow copy is
 written and the zip itself is never a delete target. Reference
 repair after a partial rename is its own preview, seeded by an
 explicit old-to-new path pair (from the audit intent and outcome
@@ -1644,10 +1934,11 @@ fresh scan.
 
 Named, not hidden: a real cache file's exact serialized form has not
 been inspected (N1); ghost and collision behaviour are source-derived,
-not observed in game; the engine Preferred parser grammar is
-unverified; running-game detection is undesigned; per-song cache deletion
-while running is [INFERRED] and stage 3 verifies its
-concurrency assumptions before §4.6's exception is
+not observed in game; running-game detection is undesigned; per-song cache deletion
+while running has its rebuild mechanism established [CODE,
+§2.2] and its simultaneous-load/write concurrency
+unestablished, and stage 3 verifies that remainder in game
+before §4.6's exception is
 unconditional; mount modelling for
 ZIP packs is incomplete while #348 is open, and every stage that
 classifies or writes must state its ZIP rule rather than inherit an
@@ -1657,7 +1948,8 @@ instances with different config directories, the whole-file
 settings race on keys other than the toggle record (§4.1; the
 record itself is serialized under the settings lock), the settings
 lock's platform implementation and bounded-wait value (stage 1 pins
-them), the `Packages/*.zip` running-game claim (§2.2, [INFERRED]),
+them), the `Packages/*.zip` running-game claim's in-game
+observation (§2.2, [CODE, reported]),
 folder-digest construction details (entry
 ordering, link and unreadable entries, hashing cost on a large
 pack), nested links inside a recycled folder, playlist filename
@@ -1702,11 +1994,20 @@ inputs, and no others without an amendment to this section —
    state input 8 establishes so the confirmation can state
    the closed-game requirement honestly (§4.6); the write
    layer below it is Tk-free and never builds a dialog.
-4. **Recycle sink** — a callable performing one validated
-   recycle through the Proposal 0040 sink and returning its
-   outcome vocabulary (§4.5), raising backend unavailability
-   as that sink does; the write layer never deletes by any
-   other route.
+4. **Recycle sink and its availability query** — a callable
+   performing one validated recycle through the Proposal
+   0040 sink and returning its outcome vocabulary (§4.5),
+   raising backend unavailability as that sink does, paired
+   with a query reporting why recycling is unavailable, or
+   that it can run, without performing one. The query is
+   what §4.3's preflight decides backend unavailability on
+   before the first mutation — a sink that can only raise
+   when called cannot meet that contract — and the base app
+   already has the seam [CODE, base `ab94f82`:
+   `trash_unavailable_reason` in
+   `library_course_management.py`, beside `delete_course`].
+   The write layer never deletes by any other route,
+   restorative backup cleanup included (§4.5).
 5. **Mount-model provider** — a callable returning the
    current mount-model facts a plan's preconditions name
    (song roots and their presence, profile directory, courses
@@ -1951,7 +2252,12 @@ failing test, per house practice.
   including the ambiguous case where the intent line landed
   complete and readable before `fsync` raised, which is closed
   by an outcome record naming the cleanup results and leaves no
-  dangling intent, and
+  dangling intent — and, for a missing-backup-entry-only
+  prune under that same readable-but-not-durable intent, its
+  due entry removal blocked and recorded `not-attempted`
+  with the entry unchanged and the outcome no-change, never
+  performed on a non-durable intent and never left without
+  a valid result — and
   backups and manifest entries taken for a pre-mutation refusal
   are cleaned up under that record; a short write leaving a
   torn intent line authorizes no cleanup until the fragment
@@ -1980,7 +2286,39 @@ failing test, per house practice.
   prunable and never pending-and-ordinary, until hash
   reconciliation settles it `applied`; a still-`pending`
   entry whose closed outcome confirms its replace not applied
-  is read stale and prune-removable; a settings-UI hash
+  is read stale and prune-removable; a still-`pending` entry
+  whose audit state cannot be established — the log
+  unreadable, and separately a corrupt line with no outcome
+  for its plan — is read unresolved and a prune plan refuses
+  it, never stale-removable on an unread log; the pruning
+  protection ranges over usable backups only, pinned by the
+  two-backup fixture (§4.5): an `applied` backup A holding
+  version 1 and a newer stale backup B holding the current
+  bytes, where a prune plan may remove B and must refuse A,
+  and likewise a missing-backup, a not-applied, and an
+  `applied`-but-hash-mismatched or unreadable entry neither
+  receive nor confer most-recent protection; a prune whose
+  protecting most-recent usable backup is removed or
+  corrupted between preview and apply refuses at
+  revalidation with nothing recycled;
+  restorative cleanup recycles its `.bak` through the sink —
+  asserted against a fake sink for every mapping: `refused`,
+  `failed` with the `.bak` present, and backend-unavailable
+  to `failed` with the entry retained and no unlink
+  fallback; `no-confirmed-result` and existence-unconfirmed
+  `failed` to `unconfirmed` with the possible-violation
+  flag, the entry retained and `unknown` describing the
+  file, never written to the manifest;
+  `permanently-deleted` likewise with the confirmed flag; a
+  landed recycle whose entry removal then fails to `failed`
+  leaving a missing-backup entry, and whose removal is
+  unconfirmed to `unconfirmed`; and a first cleanup
+  `failed`, and separately `unconfirmed`, stopping the
+  remaining cleanups as `not-attempted` with their entries
+  retained and read stale or missing — and a plan taking backups
+  refuses at preflight when the availability query reports
+  recycling unavailable, before any backup is taken; a
+  settings-UI hash
   reconciliation is an intent/outcome pair: intent naming the
   proposed disposition before the manifest replacement,
   outcome naming the confirmed result after, a forced
@@ -1996,9 +2334,17 @@ failing test, per house practice.
   writing the intent before backups are verified, omitting the
   outcome record on a post-intent refusal, deleting an
   indeterminate replace's backup with the never-attempted ones,
-  pruning an `unresolved` entry, proceeding with cleanup on a
+  pruning an `unresolved` entry, counting a stale, missing,
+  not-applied, or hash-mismatched entry as the most recent
+  backup, pruning without revalidating the protecting
+  backup, reading a
+  `pending` entry stale where its audit log is unreadable,
+  cleaning up a `.bak` by unlinking instead of through the
+  sink, proceeding with cleanup on a
   torn intent line, recording a sub-operation `not-attempted`
-  where no intent named it, folding an `unconfirmed` result
+  where no intent named it, performing a due plan-work
+  sub-operation under a readable-but-not-durable intent,
+  folding an `unconfirmed` result
   into `failed` or `removed`, leaving a closed plan's
   `pending` entry read as ordinary or stale-removable where
   its replace applied, and asserting a reconciled disposition
@@ -2055,16 +2401,28 @@ failing test, per house practice.
 - **Write-layer boundary (stage 1 infrastructure):** the
   confirm-and-apply service is constructed with exactly
   §4.9's enumerated inputs — config directory, fresh-gate
-  reader, confirmation seam, recycle sink, mount-model
+  reader, confirmation seam, recycle sink and its
+  availability query, mount-model
   provider, clock, identifier generator, and the optional
   running-game detector — exercised with fakes for each: gate
   state comes only from the reader, confirmation only through
-  the seam, recycling only through the sink, revalidation
+  the seam, recycling only through the sink, recycle
+  preflight decided by the availability query alone (a plan
+  taking backups, with no recycle operation, refuses before
+  any backup where the query reports unavailable),
+  revalidation
   facts only from the provider, and with the detector absent
   the confirmation states the closed-game requirement rather
-  than claiming a check. Mutations: reading a settings
+  than claiming a check; the off-Windows adapter's outcome
+  evidence is pinned at stage 1 for each vocabulary row —
+  normal return with target confirmed gone, normal return
+  with target still present (never `recycled` on the return
+  alone), exception with target present, exception
+  with existence unconfirmed, target gone without evidence —
+  before stage 2's first delete relies on it. Mutations: reading a settings
   snapshot instead of the fresh-gate reader, deleting by a
-  route other than the sink, and revalidating against
+  route other than the sink, deciding recycle availability
+  by attempting a recycle, and revalidating against
   build-time mount facts must each fail.
 - **Never-list:** no operation kind constructs a permanent delete, a
   cache-content write, or an `index.cache` target — audit-log
@@ -2096,16 +2454,27 @@ failing test, per house practice.
   refuse or report as violation, never success; a recycle reporting
   `failed` or raising backend unavailability mid-bulk reports what
   was recycled and what remains; stage 5 preview finds casefolded
-  playlist entries and names `Pack/*` membership changes; a stage 6
+  playlist entries, case-variant favorites lines naming the
+  old path, and names `Pack/*` membership changes; a stage 6
   plan contains no cache-file operations; signed/ZIP/backend
   refusals land before a rename's move, asserted by the folder
   still being at the old path; a stale apply lock blocks with its
   holder named and the explicit removal path unblocks; a dangling
   intent surfaces once and stops after acknowledgement;
-  favorites editing matches whole lines exactly on a
+  favorites editing matches whole lines on a
   suffix-colliding pair (`Pack/Song` beside `OtherPack/Song`)
-  and handles an existing CRLF favorites file by the stage 2
-  rule, never by the theme toggle's unanchored LF-only pattern;
+  without touching the wrong line, warns where a line the
+  edit leaves favorited ends with a different installed
+  song's `Pack/SongFolder` even where only that line is in
+  the file — and does not warn where the edit removes that
+  line — removes every line naming a song across duplicates
+  and capitalizations with each shown in the preview and
+  writes the folder's real capitalization, writes UTF-8
+  without a BOM for favorites and playlists alike and
+  removes an existing BOM with the preview naming it
+  (stage 5 reference rewrites likewise), and normalizes an
+  existing CRLF favorites file to LF with the change named,
+  never by the theme toggle's unanchored pattern;
   the circuit-breaker refuses over its stage-set fraction
   of classified cache files and splitting the plan does not evade it
   within one sitting; signed-`Stats.xml` and ZIP-resident targets
@@ -2128,7 +2497,8 @@ precedent.
 - **Q1 — Backup retention.** Recommendation: keep every backup until
   the user prunes through a plan (§4.5), with the settings UI showing
   total backup size; no automatic expiry in the umbrella. Alternative:
-  a count or age cap with the same never-prune-most-recent rule.
+  a count or age cap with the same never-prune-most-recent-usable
+  rule (§4.5).
 - **Q2 — Audit log retention and visibility.** Recommendation: keep
   indefinitely, viewable from settings, exportable as a file; no
   in-app editing or deletion short of deleting the config directory.
@@ -2167,5 +2537,7 @@ Scouting claims are cited to the Grok and ChatGPT-6 book reports of
 and `docs/research/theme5-cache-write-open-checks-chatgpt-6.md`, and
 remain subject to audit; engine claims are from the
 ITGmania v1.3.0 source (`8a3bf8884a`) and Simply Love v5.9.0
-(`dd06138`) as those reports read them. Nothing here was run in the
-game.*
+(`dd06138`) as those reports read them, corrected where
+Claude's Revision 5 lane re-read the sources and executed
+the favorites handler under Lua 5.1 with stand-ins (§2.3).
+Nothing here was run in the game.*

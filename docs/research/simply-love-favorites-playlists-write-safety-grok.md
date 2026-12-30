@@ -1,4 +1,6 @@
 > **Provenance:** scouting book report by Grok, 2026-12-30, delivered as a file by Ian; body below is verbatim as delivered, only this header added. Commissioned for Proposal 0044 (`docs/proposals/0044-library-writing.md` §2.3), which records which claims it relies on and their audit status.
+>
+> **Erratum (2026-12-30, Claude's Revision 5 lane on PR #435):** the duplicate-lines row below says add/remove uses "`gsub` of first match pattern". That is wrong: `addOrRemoveFavorite`'s unanchored `string.gsub` replaces every occurrence, so toggling `Pack/Song` with only `OtherPack/Song` favorited deletes that favorite and mangles the following line — verified by executing the unmodified handler under Lua 5.1 with stand-ins. Proposal 0044 §2.3 states the corrected behaviour; the body below is left verbatim as delivered.
 
 # Simply Love favorites / playlists write-safety
 
