@@ -6,6 +6,39 @@ from collections import namedtuple
 from itgmania_library import library_course as data
 
 
+def _partition_text(document, nodes):
+    """The partition pieces concatenated in file order.
+
+    Anchored segments and prefix chunks carry their source
+    offset; entry raw/suffix pieces fill the gaps between
+    them in entry order. Asserting this equals the input
+    pins the exact byte sequence, where a length sum
+    alone would pass a partition that duplicated one
+    piece and dropped another of the same length
+    (PR #437 panel).
+    """
+    known = [(segment.order, segment.text)
+             for segment in document.anchored]
+    for node in nodes:
+        known.extend(node.prefix)
+    known.sort(key=lambda piece: piece[0])
+    pieces = []
+    cursor = 0
+    entries = iter(nodes)
+    for offset, text in known:
+        while cursor < offset:
+            node = next(entries)
+            pieces.append(node.raw)
+            pieces.append(node.suffix)
+            cursor += len(node.raw) + len(node.suffix)
+        pieces.append(text)
+        cursor += len(text)
+    for node in entries:
+        pieces.append(node.raw)
+        pieces.append(node.suffix)
+    return "".join(pieces)
+
+
 class CourseModelTests(unittest.TestCase):
     def test_course_song_line_formats_path_and_difficulty(self):
         self.assertEqual(
@@ -572,14 +605,9 @@ class CourseDocumentRoundTripTests(unittest.TestCase):
                b"#GAINSECONDS:60;\n#SONG:Pack/Alpha:Hard:; // a\n"
                b"#LIVES:4;\n#SONG:Pack/Beta:Medium:;\n#UNKNOWN:z;\n")
         document, nodes = data.parse_course_document(raw)
-        pieces = [segment.text for segment in document.anchored]
-        for node in nodes:
-            pieces.extend(chunk for _order, chunk in node.prefix)
-            pieces.append(node.raw)
-            pieces.append(node.suffix)
         self.assertEqual(
-            sum(len(piece) for piece in pieces),
-            len(raw.decode("utf-8")))
+            _partition_text(document, nodes),
+            raw.decode("utf-8"))
 
     def test_non_utf8_and_missing_course_are_refused(self):
         with self.assertRaises(UnicodeDecodeError):
@@ -3930,16 +3958,13 @@ class ScannerFidelityStage1Tests(unittest.TestCase):
         document, rows = self.open(raw)
         self.assertEqual(self.serialize(document, rows), raw)
         # Partition reassembly: anchored segments, prefix
-        # chunks, raw, and suffix account for every byte.
-        pieces = [segment.text for segment in document.anchored]
-        for row in rows:
-            node = row["_course_entry"]
-            pieces.extend(chunk for _order, chunk in node.prefix)
-            pieces.append(node.raw)
-            pieces.append(node.suffix)
+        # chunks, raw, and suffix concatenate to the exact
+        # input byte sequence, in file order.
         self.assertEqual(
-            sum(len(piece) for piece in pieces),
-            len(raw.decode("utf-8")))
+            _partition_text(
+                document,
+                [row["_course_entry"] for row in rows]),
+            raw.decode("utf-8").removeprefix("\ufeff"))
         return document, rows
 
     def test_five_shapes_read_as_the_game_reads(self):
@@ -4912,7 +4937,14 @@ class ScannerFidelityStage1Tests(unittest.TestCase):
             agreement.append(f"#{name};\n#SONG:Pack/Beta:Hard:;\n")
             agreement.append(f"#{name}:a:b:c;\n")
         # Colon-less shapes (stage 2): recovery, bare EOF,
-        # and comment-to-EOF agree, for unknown names too.
+        # and comment-to-EOF agree, for unknown names too,
+        # where the name starts at a clean boundary -- the
+        # game is not already inside an unknown value.
+        # Inside one, the name is part of that value and
+        # neither reader sees it (PR #437 panel), pinned
+        # below on the recognised names, since the
+        # transcription also keeps the unknown directive
+        # itself where the scanner drops it.
         for name in ("SONG", "SONGSELECT", "COURSE", "LIVES",
                      "GAINSECONDS", "MODS", "FOO"):
             agreement.append(
@@ -4927,10 +4959,36 @@ class ScannerFidelityStage1Tests(unittest.TestCase):
         for text in agreement:
             with self.subTest(text=text):
                 self.assertEqual(scanned(text), engine(text))
+        # A colon-less name inside an earlier unrecognised
+        # '#...' field is part of that unknown value in
+        # both readers; a line break or ':' before it
+        # recovery-closes the unknown value and both
+        # recognise it.
+        recognised = {"SONG", "SONGSELECT", "COURSE",
+                      "LIVES"}
+        for text in (
+                "#NOTE old #COURSE\n"
+                "#SONG:Pack/Beta:Hard:;\n",
+                "#NOTE no #LIVES\n"
+                "#SONG:Pack/Beta:Hard:;\n",
+                "#NOTE x #SONGSELECT",
+                "#NOTE old\n#COURSE\n"
+                "#SONG:Pack/Beta:Hard:;\n",
+                "#NOTE old: #COURSE\n"
+                "#SONG:Pack/Beta:Hard:;\n"):
+            with self.subTest(text=text):
+                self.assertEqual(
+                    scanned(text),
+                    [value for value in engine(text)
+                     if value[0] in recognised])
         # Asserted divergences: the outside-value bound
-        # family, including colon-less near-misses whose
-        # untrimmed name parameter the game reads as an
-        # unknown directive swallowing what follows.
+        # family. The four colon-less near-misses differ
+        # only in that the transcription keeps the unknown
+        # directive the untrimmed name parameter reads as,
+        # where the scanner drops it -- the trailing-space
+        # and trailing-break shapes swallow nothing, as
+        # nothing follows them; the other two swallow the
+        # song in the game and load it here.
         divergences = [
             "#SONGSELECT foo\n#SONG:Pack/Beta:Hard:;\n",
             "#SONGSELECT ",
@@ -4980,15 +5038,11 @@ class ScannerFidelityStage2Tests(unittest.TestCase):
     def assert_round_trip(self, raw, library=()):
         document, rows = self.open(raw, library)
         self.assertEqual(self.serialize(document, rows), raw)
-        pieces = [segment.text for segment in document.anchored]
-        for row in rows:
-            node = row["_course_entry"]
-            pieces.extend(chunk for _order, chunk in node.prefix)
-            pieces.append(node.raw)
-            pieces.append(node.suffix)
         self.assertEqual(
-            sum(len(piece) for piece in pieces),
-            len(raw.decode("utf-8")))
+            _partition_text(
+                document,
+                [row["_course_entry"] for row in rows]),
+            raw.decode("utf-8").removeprefix("\ufeff"))
         return document, rows
 
     def test_colon_less_fixture_table(self):
@@ -5309,7 +5363,7 @@ class ScannerFidelityStage2Tests(unittest.TestCase):
         edited = rows[:1]
         warning = data.effect_warning(document, edited, baseline)
         self.assertIsNotNone(warning)
-        self.assertIn("#COURSE value", warning.message)
+        self.assertIn("course title (#COURSE)", warning.message)
         _out, refusal = self.verify(document, edited)
         self.assertIsNotNone(refusal)
         _out, refusal = self.verify(
@@ -5356,15 +5410,25 @@ class ScannerFidelityStage2Tests(unittest.TestCase):
             confirmed=candidate.confirmed))
         self.assertIsNotNone(data.verify_course_append(
             existing, candidate.addition, added))
-        # Trailing bare #DESCRIPTION / #REPEAT activate on
-        # the same terms.
-        for tail, phrase in (
-                (b"#DESCRIPTION\n", "clear the description"),
-                (b"#REPEAT\n", "#REPEAT directive")):
+        # A trailing bare #DESCRIPTION clearing a real
+        # description activates on the same terms; a bare
+        # #REPEAT (no yes), a bare #DESCRIPTION with
+        # nothing to clear, a bare #METER the game
+        # ignores, and a bare #MODS with no attacks change
+        # nothing and prompt for nothing (PR #437 panel).
+        candidate = data.course_append_candidate(
+            b"#COURSE:T;\n#DESCRIPTION:Keep;\n"
+            b"#SONG:Pack/Alpha:Hard:;\n#DESCRIPTION\n",
+            added)
+        self.assertIn(
+            "clear the description", candidate.confirmation)
+        for tail in (b"#DESCRIPTION\n", b"#REPEAT\n",
+                     b"#METER\n", b"#MODS\n",
+                     b"#GAINSECONDS\n"):
             candidate = data.course_append_candidate(
                 b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n" + tail,
                 added)
-            self.assertIn(phrase, candidate.confirmation)
+            self.assertIsNone(candidate.confirmation)
         # The trailing colon-form risk refusal keeps
         # precedence over activation confirmation.
         with self.assertRaisesRegex(ValueError, "ends with"):
@@ -5389,8 +5453,8 @@ class ScannerFidelityStage2Tests(unittest.TestCase):
         # Eligible through recognised colon-less directives:
         # the append asks about the trailing activation,
         # and confirming writes the confirmed candidate.
-        existing = (b"#COURSE\n#SONG:Pack/Alpha:Hard:;\n"
-                    b"#LIVES\n")
+        existing = (b"#COURSE\n#LIVES:4;\n"
+                    b"#SONG:Pack/Alpha:Hard:;\n#LIVES\n")
         candidate = data.course_append_candidate(existing, added)
         self.assertIn("reset lives to 0", candidate.confirmation)
         self.assertEqual(
@@ -5408,3 +5472,160 @@ class ScannerFidelityStage2Tests(unittest.TestCase):
         self.assertTrue(
             candidate.candidate.startswith(
                 b"#COURSE:T;\n#SONGSELECT;\n"))
+
+    def test_append_trailing_risk_skips_dropped_entries(self):
+        # PR #437 panel: a colon-form #MODS or
+        # #GAINSECONDS before a dropped entry (bare #SONG,
+        # #SONG:;, #SONGSELECT:;) is still trailing -- the
+        # game drops that entry, so the appended chart
+        # would inherit the timed mods or time bonus
+        # silently if the dropped entry counted as last.
+        added = [{"Course path": "Pack/Gamma",
+                  "Difficulty": "Hard"}]
+        for mid in (b"#MODS:TIME=0:LEN=10:MODS=reverse;\n",
+                    b"#GAINSECONDS:30;\n"):
+            for tail in (b"#SONG", b"#SONG;\n", b"#SONG:;\n",
+                         b"#SONGSELECT:;\n"):
+                existing = (b"#COURSE:T;\n"
+                            b"#SONG:Pack/Alpha:Hard:;\n"
+                            + mid + tail)
+                with self.subTest(mid=mid, tail=tail):
+                    with self.assertRaisesRegex(
+                            ValueError, "ends with"):
+                        data.course_append_candidate(
+                            existing, added)
+        # A loadable criteria entry after the colon form
+        # consumes it: no trailing risk.
+        candidate = data.course_append_candidate(
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+            b"#MODS:TIME=0:LEN=10:MODS=reverse;\n"
+            b"#SONGSELECT", added)
+        self.assertIsNone(candidate.confirmation)
+
+    def test_colon_less_inside_unknown_value_not_recognised(self):
+        # PR #437 panel: '#NOTE old #COURSE' is one unknown
+        # value to the game; the app must not read a title,
+        # lives, or criteria entry out of it, and editing
+        # the real title must not write into it.
+        document, rows = self.assert_round_trip(
+            b"#COURSE:Real;\n#NOTE old #COURSE\n"
+            b"#SONG:Pack/Alpha:Hard:;\n")
+        self.assertEqual(document.title, "Real")
+        out = self.serialize(document, rows, title="New")
+        self.assertIn(b"#COURSE:New;", out)
+        self.assertIn(b"#NOTE old #COURSE\n", out)
+        self.assertNotIn(b"#COURSE:New", out.split(
+            b"#NOTE old ", 1)[1])
+        document, _rows = self.assert_round_trip(
+            b"#COURSE:T;\n#LIVES:4;\n#NOTE no #LIVES\n"
+            b"#SONG:Pack/Alpha:Hard:;\n")
+        self.assertEqual(document.details.lives, 4)
+        _document, rows = self.assert_round_trip(
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+            b"#NOTE x #SONGSELECT")
+        self.assertEqual(len(rows), 1)
+        # A line break or ':' before the name
+        # recovery-closes the unknown value, and the
+        # colon-less name is recognised, as in the game.
+        for raw in (b"#COURSE:Real;\n#NOTE old\n#COURSE\n"
+                    b"#SONG:Pack/Alpha:Hard:;\n",
+                    b"#COURSE:Real;\n#NOTE old: #COURSE\n"
+                    b"#SONG:Pack/Alpha:Hard:;\n"):
+            document, _rows = self.assert_round_trip(raw)
+            self.assertEqual(document.title, "")
+
+    def test_delete_bare_entry_keeps_comments_under_it(self):
+        # PR #437 panel: blank and comment lines under a
+        # bare entry are text between entries and travel
+        # with the following entry, as after the
+        # terminated shape; deleting the bare entry keeps
+        # them, and a reorder moves them with the
+        # following song, not with the bare entry.
+        document, rows = self.assert_round_trip(
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+            b"#SONGSELECT\n// keep me\n\n"
+            b"#SONG:Pack/Beta:Medium:;\n", _library())
+        kept = [rows[0], rows[2]]
+        self.assertEqual(
+            self.serialize(document, kept),
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+            b"// keep me\n\n#SONG:Pack/Beta:Medium:;\n")
+        moved = [rows[2], rows[1], rows[0]]
+        out = self.serialize(document, moved)
+        self.assertLess(
+            out.index(b"// keep me"),
+            out.index(b"#SONG:Pack/Beta"))
+        self.assertLess(
+            out.index(b"#SONG:Pack/Beta"),
+            out.index(b"#SONGSELECT"))
+        _out, refusal = self.verify(document, moved)
+        self.assertIsNone(refusal)
+
+    def test_confirmation_messages_name_real_change(self):
+        # PR #437 panel: the open-comment difficulty trim
+        # names the song, the chart consequence, and the
+        # ';'-before-the-comment remedy; a numeric
+        # criteria trim that changes nothing prompts for
+        # nothing; an activated bare #COURSE a later
+        # #COURSE:Final; overrides does not claim to
+        # clear the title.
+        added = [{"Course path": "Pack/Gamma",
+                  "Difficulty": "Hard"}]
+        candidate = data.course_append_candidate(
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard //note",
+            added)
+        self.assertIn(
+            "difficulty for 'Pack/Alpha'",
+            candidate.confirmation)
+        self.assertIn(
+            "falling back to a meter range",
+            candidate.confirmation)
+        self.assertIn(
+            "adding ';' before the comment",
+            candidate.confirmation)
+        candidate = data.course_append_candidate(
+            b"#COURSE:T;\n#SONGSELECT:METER=9 //note",
+            added)
+        self.assertIsNone(candidate.confirmation)
+        intended = [
+            data._intended_directive("COURSE", ["Src"]),
+            data._intended_directive(
+                "SONG", ["Pack/Alpha", "Hard", ""]),
+            data._intended_directive("COURSE", ["Final"]),
+        ]
+        differences = data._reading_differences(
+            intended,
+            "#COURSE:Src;\n#SONG:Pack/Alpha:Hard:;\n"
+            "#COURSE\n#COURSE:Final;\n")
+        self.assertEqual(differences, [])
+
+    def test_incomplete_confirmed_list_still_refuses(self):
+        # The confirmed list authorises exactly the
+        # differences it names: a prospective list that
+        # omits a difference the backstop sees -- here the
+        # write carries an entry the warning never saw,
+        # as a queue mutated during confirmation would
+        # produce -- refuses on the unlisted difference.
+        document, rows = self.open(
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+            b"#SONG:Pack/Beta:Medium:; #SONGSELECT\n",
+            _library())
+        baseline = data.effect_snapshot(document, rows)
+        edited = list(reversed(rows))
+        warning = data.effect_warning(
+            document, edited, baseline)
+        self.assertTrue(warning.confirmed)
+        added = {"Course path": "Pack/Gamma",
+                 "Difficulty": "Hard", "Pack": "Pack",
+                 "Title": "Gamma", "Type": "", "Meter": "",
+                 "Time": ""}
+        out = self.serialize(document, edited + [added])
+        refusal = data.verify_course_write(
+            out, document, edited, document.title,
+            document.details, confirmed=warning.confirmed)
+        self.assertIsNotNone(refusal)
+        # And dropping the one listed difference from the
+        # confirmed list refuses the same write.
+        out, refusal = self.verify(
+            document, edited, confirmed=())
+        self.assertIsNotNone(refusal)

@@ -2183,9 +2183,33 @@ def parse_course_text(text: str) -> dict:
     }
 
 
+def _entry_loadable(text: str, directive) -> bool:
+    """Whether the game loads this entry directive.
+
+    An empty-selector #SONG (invalid-entry) and a
+    #SONGSELECT ParseCourseSongSelect drops
+    (invalid-criteria) consume no pending mods and no
+    sticky gain, so they cannot be the entry a trailing
+    #MODS or #GAINSECONDS was written for (PR #437
+    panel). Classification is library-independent, as
+    the effect snapshot reads an activated entry.
+    """
+    if directive.name == "SONGSELECT":
+        raw = text[directive.start:directive.end]
+        return criteria_classification(
+            raw,
+            closed_by_hash=_closed_by_hash(
+                text, directive)) == "criteria"
+    params = _directive_parameters(
+        text, directive,
+        closed_by_hash=_closed_by_hash(text, directive))
+    return bool(params) and params[0] != "" and not \
+        params[0].lstrip(" \t").startswith("#")
+
+
 def course_trailing_risk(text: str) -> str | None:
     """Return 'MODS' or 'GAINSECONDS' if that directive
-    follows the last #SONG or #SONGSELECT, else None.
+    follows the last entry the game can load, else None.
 
     Only the colon forms are a trailing risk (Proposal
     0043 stage 2): a colon-less directive after the last
@@ -2193,14 +2217,25 @@ def course_trailing_risk(text: str) -> str | None:
     a #GAINSECONDS resetting the bonus to 0, a #MODS with
     no attacks -- or inert text the append confirmation
     names when the appended entries would activate it.
+    The last entry is the last loadable one: a bare
+    #SONG, #SONG:;, or #SONGSELECT:; after a colon-form
+    #MODS or #GAINSECONDS is dropped by the game, so the
+    appended chart would inherit the timed mods or time
+    bonus silently if it counted as the last entry
+    (PR #437 panel). With no loadable entry at all, the
+    last entry of any kind is the boundary, so a colon
+    form after a dropped entry is still a risk while one
+    before it keeps its first-entry meaning.
     """
     directives = _scan_directives(text)
     entries = [d for d in directives
                if d.name in ("SONG", "SONGSELECT")]
     if not entries:
         return None
+    loadable = [d for d in entries if _entry_loadable(text, d)]
+    boundary = loadable[-1] if loadable else entries[-1]
     for directive in directives:
-        if directive.start <= entries[-1].start:
+        if directive.start <= boundary.start:
             continue
         if directive.name in ("MODS", "GAINSECONDS") and \
                 text[directive.value_start - 1] == ":":
@@ -2235,13 +2270,17 @@ def course_append_bytes(existing: bytes, song_lines: list[str]) -> bytes:
         directive.name in ("SONG", "SONGSELECT")
         for directive in _scan_directives(text))
     if not parsed["has_course"] or not has_entries:
-        raise ValueError("The selected file must contain #COURSE and at least one #SONG or #SONGSELECT entry.")
+        raise ValueError(
+            "The selected file must contain #COURSE and "
+            "at least one #SONG or #SONGSELECT entry.")
     risk = parsed["trailing_risk"]
     if risk:
         raise ValueError(
-            f"This course ends with #{risk}, which may affect the chart entries being appended. "
-            "The existing course was left unchanged. Remove or resolve that directive in the course file, then try again."
-        )
+            f"This course ends with #{risk}, which may "
+            "affect the chart entries being appended. "
+            "The existing course was left unchanged. "
+            "Remove or resolve that directive in the "
+            "course file, then try again.")
     if not song_lines:
         raise ValueError("Add at least one chart before appending to a course.")
 
@@ -2564,6 +2603,35 @@ def _colon_less_end(text: str, name_end: int) -> int | None:
     return None
 
 
+def _colon_less_line_end(text: str, directive) -> int:
+    """Where a colon-less entry's own line ends.
+
+    The directive span runs to the recovery '#' exclusive,
+    across blank lines and comment lines, but those lines
+    are text between entries: they travel with the
+    following entry (Proposal 0036), so deleting the
+    bare entry must not delete the comments under it, as
+    deleting the terminated shape does not (PR #437
+    panel). The entry node therefore owns only its name
+    line -- trailing spaces/tabs, a same-line comment,
+    and the line break -- and the rest partitions as the
+    following entry's prefix or the trailer, exactly as
+    it does after a ';'.
+    """
+    cursor = directive.value_start
+    length = len(text)
+    while cursor < length and text[cursor] in " \t":
+        cursor += 1
+    if text[cursor:cursor + 2] == "//":
+        newline = text.find("\n", cursor)
+        return length if newline == -1 else newline + 1
+    if cursor < length and text[cursor] in "\r\n":
+        if text[cursor:cursor + 2] == "\r\n":
+            return cursor + 2
+        return cursor + 1
+    return cursor
+
+
 def _scan_directives(text: str) -> list[_Directive]:
     """Scan directives offset-preservingly (Proposal 0036).
 
@@ -2589,7 +2657,16 @@ def _scan_directives(text: str) -> list[_Directive]:
     recovery '#' exclusive (or end of file), value_start
     immediately after the name, so a rewrite inserts
     ':value' there, the only position where the game
-    re-reads the name exactly. The two line rules differ,
+    re-reads the name exactly. A colon-less name is not
+    recognised while an earlier unrecognised '#...' on
+    the same field is still open -- '#NOTE old #COURSE'
+    is one unknown value to the game, which never sees
+    the #COURSE, so it is not a title here either
+    (PR #437 panel); the open field's blank state is
+    tracked with the same transitions as a recognised
+    value, so a line break or a ':' before the name
+    recovery-closes the unknown value and the name is
+    recognised, as the game recognises it. The two line rules differ,
     as in the game: that recovery treats both '\r' and '\n' as a
     line start, but a comment ends only at '\n', so a CR-only
     file's comment swallows the rest of the file here exactly as
@@ -2598,9 +2675,22 @@ def _scan_directives(text: str) -> list[_Directive]:
     directives = []
     index = 0
     length = len(text)
+    # An unrecognised '#...' the game is still inside:
+    # None, or its current field's blank state, tracked
+    # with a recognised value's transitions. A colon-less
+    # name met while it is open and non-blank is part of
+    # that unknown value, not a directive (PR #437
+    # panel). A recognised ':' or ';' form inside it is
+    # still recognised here -- that half of the
+    # outside-value bound family stands -- and consuming
+    # it closes the unknown value, as its ';' or recovery
+    # point closes the game's.
+    open_blank = None
     while index < length:
         char = text[index]
         if char == "\\" and index + 1 < length:
+            if open_blank is not None:
+                open_blank = text[index + 1] in "\r\n"
             index += 2
             continue
         if char == "/" and text[index + 1:index + 2] == "/":
@@ -2608,6 +2698,13 @@ def _scan_directives(text: str) -> list[_Directive]:
                 index += 1
             continue
         if char != "#":
+            if open_blank is not None:
+                if char == ";":
+                    open_blank = None
+                elif char == ":" or char in "\r\n":
+                    open_blank = True
+                elif char not in " \t":
+                    open_blank = False
             index += 1
             continue
         name_end = index + 1
@@ -2615,21 +2712,29 @@ def _scan_directives(text: str) -> list[_Directive]:
                 text[name_end].isalnum() or text[name_end] == "_"):
             name_end += 1
         if name_end == index + 1:
+            if open_blank is None or open_blank:
+                open_blank = False
             index += 1
             continue
         name = text[index + 1:name_end].upper()
         if name_end >= length or text[name_end] not in ":;":
+            if open_blank is not None and not open_blank:
+                index += 1
+                continue
             end = _colon_less_end(text, name_end)
             if end is None:
+                open_blank = False
                 index += 1
                 continue
             directives.append(_Directive(
                 name, index, end, name_end, name_end, False))
+            open_blank = None
             index = end
             continue
         if text[name_end] == ";":
             directives.append(_Directive(
                 name, index, name_end + 1, name_end, name_end, True))
+            open_blank = None
             index = name_end + 1
             continue
         value_start = name_end + 1
@@ -2680,6 +2785,7 @@ def _scan_directives(text: str) -> list[_Directive]:
         end = cursor + 1 if terminated else cursor
         directives.append(_Directive(
             name, index, end, value_start, cursor, terminated))
+        open_blank = None
         index = end
     return directives
 
@@ -3462,12 +3568,22 @@ def parse_course_document(data: bytes) -> tuple[CourseDocument, list]:
                 records_in(0, prefix_start)))
         split_region(prefix_start, first_entry_start, 0,
                      prefix_chunks[0])
+        raw_ends = []
         suffix_ends = []
         for directive in entry_directives:
             if directive.terminated:
+                raw_ends.append(directive.end)
                 suffix_ends.append(_suffix_end(
                     text, directive.end, directive_starts))
+            elif text[directive.value_start - 1] != ":":
+                # Colon-less: the node owns its name line
+                # only; blank and comment lines under it
+                # partition with the following entry.
+                raw_end = _colon_less_line_end(text, directive)
+                raw_ends.append(raw_end)
+                suffix_ends.append(raw_end)
             else:
+                raw_ends.append(directive.end)
                 suffix_ends.append(directive.end)
         for index in range(len(entry_directives) - 1):
             split_region(suffix_ends[index],
@@ -3520,13 +3636,13 @@ def parse_course_document(data: bytes) -> tuple[CourseDocument, list]:
             node = CourseEntry(
                 entry_id=index,
                 prefix=chunks,
-                raw=text[directive.start:directive.end],
-                suffix=text[directive.end:suffix_end],
+                raw=text[directive.start:raw_ends[index]],
+                suffix=text[raw_ends[index]:suffix_end],
                 kind="songselect",
                 criteria=":".join(
                     _field_value(text, span) for span in fields),
                 classification=criteria_classification(
-                    text[directive.start:directive.end],
+                    text[directive.start:raw_ends[index]],
                     closed_by_hash=_closed_by_hash(text, directive)),
                 unterminated=not directive.terminated,
                 closed_by_hash=_closed_by_hash(text, directive),
@@ -3547,8 +3663,8 @@ def parse_course_document(data: bytes) -> tuple[CourseDocument, list]:
             node = CourseEntry(
                 entry_id=index,
                 prefix=chunks,
-                raw=text[directive.start:directive.end],
-                suffix=text[directive.end:suffix_end],
+                raw=text[directive.start:raw_ends[index]],
+                suffix=text[raw_ends[index]:suffix_end],
                 kind="song",
                 path=_field_value(text, fields[0]) if fields else "",
                 difficulty=(_field_value(text, fields[1])
@@ -5760,36 +5876,284 @@ class _ReadingDifference(NamedTuple):
     refusal: str
 
 
-def _extra_directive_description(name: str) -> str:
-    """Name an activated directive for a confirmation."""
-    if name == "SONGSELECT":
-        return "an extra criteria entry would appear"
+def _reread_entry_loadable(name: str, params) -> bool:
+    """Whether a re-read entry directive loads in the game."""
     if name == "SONG":
-        return "an extra song entry would appear"
-    if name == "LIVES":
-        return ("a trailing #LIVES directive would become "
-                "active and reset lives to 0")
+        return bool(params) and params[0] != "" and not \
+            params[0].lstrip(" \t").startswith("#")
+    if name == "SONGSELECT":
+        if not params:
+            return True
+        if params == [""]:
+            return False
+        raw = "#SONGSELECT:" + ":".join(params) + ";"
+        return criteria_classification(raw) == "criteria"
+    return False
+
+
+_FREE_TEXT_LABELS = {
+    "COURSE": "course title",
+    "COURSETRANSLIT": "translit",
+    "SCRIPTER": "scripter",
+    "DESCRIPTION": "description",
+    "BANNER": "banner path",
+    "BACKGROUND": "background path",
+}
+
+
+def _meter_value(params):
+    """A #METER directive's custom meter, or None.
+
+    None where the game ignores the directive: no
+    parameters at all (a bare #METER, which the details
+    reader likewise skips), a non-Regular two-field
+    shape, or more fields than the strict recognition
+    allows.
+    """
+    if len(params) == 1:
+        return max(engine_string_to_int(params[0]), 0)
+    if len(params) == 2 and \
+            params[0].strip().casefold() == "regular":
+        return max(engine_string_to_int(params[1]), 0)
+    return None
+
+
+def _extra_directive_description(name: str, params,
+                                 reread, index: int):
+    """Name an activated directive, or None if it is inert.
+
+    A confirmation must name a change the game will
+    actually make (PR #437 panel): a bare #METER the
+    game ignores, a bare #MODS with no attacks, a bare
+    #REPEAT with no yes, an empty-selector #SONG the
+    game drops, an unknown directive, and a last-wins
+    directive a later copy overrides -- a bare #COURSE
+    before a later #COURSE:Final; does not clear the
+    title -- all change nothing and prompt for nothing.
+    The same holds where the activated value equals the
+    value already in force.
+    """
+    if name == "SONGSELECT":
+        if _reread_entry_loadable(name, params):
+            return "an extra criteria entry would appear"
+        return None
+    if name == "SONG":
+        if _reread_entry_loadable(name, params):
+            return "an extra song entry would appear"
+        return None
+    if name == "MODS":
+        if not any(param.strip(" \t\r\n") for param in params):
+            return None
+        if not any(_reread_entry_loadable(other, other_params)
+                   for other, other_params in reread[index + 1:]):
+            return None
+        return ("a #MODS directive would become active and "
+                "apply timed mods to the next loaded entry")
     if name == "GAINSECONDS":
-        return ("a trailing #GAINSECONDS directive would "
-                "become active and reset the time bonus to 0")
-    if name == "COURSE":
-        return ("a trailing #COURSE directive would become "
-                "active and clear the course title")
-    if name == "DESCRIPTION":
-        return ("a trailing #DESCRIPTION directive would "
-                "become active and clear the description")
+        value = engine_string_to_float(params[0]) \
+            if params else 0.0
+        prior = 0.0
+        for other, other_params in reread[:index]:
+            if other == "GAINSECONDS":
+                prior = engine_string_to_float(
+                    other_params[0]) if other_params else 0.0
+        if value == prior:
+            return None
+        for other, other_params in reread[index + 1:]:
+            if other == "GAINSECONDS":
+                return None
+            if other == "SONG" and _reread_entry_loadable(
+                    other, other_params):
+                break
+        else:
+            return None
+        if value == 0:
+            return ("a trailing #GAINSECONDS directive would "
+                    "become active and reset the time bonus "
+                    "to 0")
+        return ("a #GAINSECONDS directive would become "
+                f"active and change the time bonus to "
+                f"{value:g} for the following songs")
+    if name == "LIVES":
+        if any(other == "LIVES"
+               for other, _params in reread[index + 1:]):
+            return None
+        value = max(engine_string_to_int(params[0]), 0) \
+            if params else 0
+        prior = 0
+        for other, other_params in reread[:index]:
+            if other == "LIVES":
+                prior = max(
+                    engine_string_to_int(other_params[0]), 0) \
+                    if other_params else 0
+        if value == prior:
+            return None
+        if value == 0:
+            return ("a trailing #LIVES directive would become "
+                    "active and reset lives to 0")
+        return ("a #LIVES directive would become active and "
+                f"change lives to {value}")
+    if name in _FREE_TEXT_LABELS:
+        if any(other == name
+               for other, _params in reread[index + 1:]):
+            return None
+        value = params[0].strip() if params else ""
+        prior = ""
+        for other, other_params in reread[:index]:
+            if other == name:
+                prior = other_params[0].strip() \
+                    if other_params else ""
+        if value == prior:
+            return None
+        label = _FREE_TEXT_LABELS[name]
+        if not value:
+            return (f"a trailing #{name} directive would "
+                    f"become active and clear the {label}")
+        return (f"a #{name} directive would become active "
+                f"and change the {label} to {value!r}")
+    if name == "METER":
+        value = _meter_value(params)
+        if value is None:
+            return None
+        prior = None
+        for position, (other, other_params) in enumerate(reread):
+            if other != "METER":
+                continue
+            other_value = _meter_value(other_params)
+            if other_value is None:
+                continue
+            if position > index:
+                return None
+            if position < index:
+                prior = other_value
+        if value == prior:
+            return None
+        return ("a #METER directive would become active and "
+                f"set the custom meter to {value}")
     if name == "REPEAT":
-        return ("a trailing #REPEAT directive would "
-                "become active")
-    return f"a #{name} directive would become active"
+        value = bool(params) and \
+            "yes" in params[0].casefold()
+        if not value:
+            return None
+        if any(other == "REPEAT" and other_params and
+               "yes" in other_params[0].casefold()
+               for position, (other, other_params)
+               in enumerate(reread) if position != index):
+            return None
+        return ("a #REPEAT directive would become active "
+                "and make the course repeat")
+    return None
 
 
-def _missing_directive_description(name: str) -> str:
+def _missing_directive_description(name: str, params,
+                                   intended, index: int):
+    """Name a lost directive, or None if losing it is inert.
+
+    The mirror of the extra rule: a directive the game
+    ignores, or a last-wins copy a later intended copy
+    overrides, changes nothing by being lost.
+    """
     if name == "SONGSELECT":
-        return "a criteria entry would be lost"
+        if _reread_entry_loadable(name, params):
+            return "a criteria entry would be lost"
+        return None
     if name == "SONG":
-        return "a song entry would be lost"
+        if _reread_entry_loadable(name, params):
+            return "a song entry would be lost"
+        return None
+    if name == "MODS" and not any(
+            param.strip(" \t\r\n") for param in params):
+        return None
+    if name == "METER" and _meter_value(params) is None:
+        return None
+    if name == "REPEAT" and not (
+            params and "yes" in params[0].casefold()):
+        return None
+    if name in _FREE_TEXT_LABELS or name in ("LIVES", "METER"):
+        if any(item["name"] == name
+               for item in intended[index + 1:]):
+            return None
+    if name not in _FREE_TEXT_LABELS and name not in (
+            "LIVES", "METER", "REPEAT", "GAINSECONDS",
+            "MODS"):
+        return None
     return f"the #{name} directive would be lost"
+
+
+def _value_difference_description(name: str, index: int,
+                                  want: str, got: str,
+                                  item):
+    """Name a parameter change, or None if it changes nothing.
+
+    The message names the song or field and the played
+    consequence (PR #437 panel), not just the directive:
+    a difficulty trimmed from 'Hard ' to 'Hard' selects
+    the Hard chart where the game fell back to a meter
+    range, while a numeric criteria field trimmed of
+    trailing whitespace ('METER=9 ' to 'METER=9') and a
+    difficulty neither spelling of which the game
+    recognises change nothing and prompt for nothing.
+    Where the trim is an open comment's, the remedy the
+    confirmation previously dropped is named.
+    """
+    if name == "SONGSELECT":
+        field = want.split("=", 1)[0].strip().upper() \
+            if "=" in want else ""
+        if field in ("METER", "BPMRANGE", "DURATION",
+                     "GAINSECONDS") and \
+                want.rstrip(" \t\r\n") == got.rstrip(" \t\r\n"):
+            return None
+    if name == "GAINSECONDS" and \
+            engine_string_to_float(want) == \
+            engine_string_to_float(got):
+        return None
+    if name in ("LIVES", "METER") and \
+            engine_string_to_int(want) == \
+            engine_string_to_int(got):
+        return None
+    if name == "REPEAT" and \
+            ("yes" in want.casefold()) == \
+            ("yes" in got.casefold()):
+        return None
+    advice = ""
+    if "//" in item.get("raw", "") and \
+            want.rstrip(" \t\r\n") == got:
+        advice = ("; adding ';' before the comment in the "
+                  "course file would keep the original "
+                  "reading")
+    if name == "SONG" and index == 1:
+        def recognised(value):
+            return value.casefold() in _DIFFICULTY_ALIASES \
+                or _METER_RANGE.match(value) is not None \
+                or _METER_SINGLE.match(value) is not None
+        if not recognised(want) and not recognised(got):
+            return None
+        selector = item["params"][0] if item["params"] else ""
+        message = (
+            f"the difficulty for {selector!r} (#SONG) "
+            f"would read as {got!r} instead of {want!r}")
+        if recognised(got) and not recognised(want):
+            message += (
+                ", so the game would select that chart "
+                "instead of falling back to a meter range "
+                "as it does now")
+        elif recognised(want) and not recognised(got):
+            message += (
+                ", so the game would fall back to a meter "
+                "range instead of selecting that chart")
+        else:
+            message += ", so a different chart may be played"
+        return message + advice
+    if name == "SONG" and index == 0:
+        return (f"the song selector (#SONG) would read as "
+                f"{got!r} instead of {want!r}, so a "
+                "different song may be played" + advice)
+    label = _FREE_TEXT_LABELS.get(name)
+    if label is not None:
+        return (f"the {label} (#{name}) would read as "
+                f"{got!r} instead of {want!r}" + advice)
+    return (f"the #{name} value would read as {got!r} "
+            f"instead of {want!r}" + advice)
 
 
 def _reading_differences(intended, text: str,
@@ -5860,14 +6224,15 @@ def _reading_differences(intended, text: str,
                         _difficulty_fallback_equivalent(
                             value, got):
                     continue
+                description = _value_difference_description(
+                    name, index, value, got, item)
+                if description is None:
+                    continue
                 differences.append(_ReadingDifference(
                     ("value", intended_index, name, index,
                      value, got),
-                    f"the #{name} value would read as "
-                    f"{got!r} instead of {value!r}",
-                    refuse(name, index,
-                           f"the #{name} value would read as "
-                           f"{got!r} instead of {value!r}.")))
+                    description,
+                    refuse(name, index, description + ".")))
                 continue
             if got == want:
                 continue
@@ -5894,14 +6259,43 @@ def _reading_differences(intended, text: str,
             if name == "SONG" and index == 1 and \
                     _difficulty_fallback_equivalent(want, got):
                 continue
+            description = _value_difference_description(
+                name, index, want, got, item)
+            if description is None:
+                continue
             differences.append(_ReadingDifference(
                 ("value", intended_index, name, index,
                  want, got),
-                f"the #{name} value would read as "
-                f"{got!r} instead of {want!r}",
-                refuse(name, index,
-                       f"the #{name} value would read as "
-                       f"{got!r} instead of {want!r}.")))
+                description,
+                refuse(name, index, description + ".")))
+
+    def add_missing(index):
+        item = intended[index]
+        description = _missing_directive_description(
+            item["name"], item["params"], intended, index)
+        if description is None:
+            return
+        differences.append(_ReadingDifference(
+            ("missing", index, item["name"],
+             tuple(item["params"])),
+            description,
+            refuse(item["name"], 0,
+                   f"the #{item['name']} directive "
+                   "would be lost or read as "
+                   "something else.")))
+
+    def add_extra(index):
+        name, params = reread[index]
+        description = _extra_directive_description(
+            name, params, reread, index)
+        if description is None:
+            return
+        differences.append(_ReadingDifference(
+            ("extra", index, name, tuple(params)),
+            description,
+            refuse(name, 0,
+                   f"an extra #{name} directive "
+                   "would appear.")))
 
     # Align on name and parameters together, so an extra
     # empty #SONG activated before the appended song is
@@ -5930,40 +6324,12 @@ def _reading_differences(intended, text: str,
             if item["name"] == name:
                 compare_params(i1 + offset, item, name, params)
             else:
-                differences.append(_ReadingDifference(
-                    ("missing", i1 + offset, item["name"],
-                     tuple(item["params"])),
-                    _missing_directive_description(
-                        item["name"]),
-                    refuse(item["name"], 0,
-                           f"the #{item['name']} directive "
-                           "would be lost or read as "
-                           "something else.")))
-                differences.append(_ReadingDifference(
-                    ("extra", j1 + offset, name,
-                     tuple(params)),
-                    _extra_directive_description(name),
-                    refuse(name, 0,
-                           f"an extra #{name} directive "
-                           "would appear.")))
+                add_missing(i1 + offset)
+                add_extra(j1 + offset)
         for index in range(i1 + paired, i2):
-            item = intended[index]
-            differences.append(_ReadingDifference(
-                ("missing", index, item["name"],
-                 tuple(item["params"])),
-                _missing_directive_description(item["name"]),
-                refuse(item["name"], 0,
-                       f"the #{item['name']} directive "
-                       "would be lost or read as "
-                       "something else.")))
+            add_missing(index)
         for index in range(j1 + paired, j2):
-            name, params = reread[index]
-            differences.append(_ReadingDifference(
-                ("extra", index, name, tuple(params)),
-                _extra_directive_description(name),
-                refuse(name, 0,
-                       f"an extra #{name} directive "
-                       "would appear.")))
+            add_extra(index)
     return differences
 
 
