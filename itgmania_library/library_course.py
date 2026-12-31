@@ -908,6 +908,14 @@ def validate_course_title(title: str) -> str | None:
     cleaned = title.strip()
     if not cleaned:
         return "Enter a title for this course."
+    # Judged on the cleaned title: serialization strips
+    # every Unicode space (a no-break space included), so
+    # "\u00a0#1 Hits" would be written "#1 Hits" and lost
+    # exactly as a space-padded leading '#' would.
+    if cleaned.startswith("#"):
+        return ("Course titles cannot start with '#': the game "
+                "reads a '#' at the start of the title value as "
+                "a new directive, so the title would be lost.")
     if _contains_unsafe_course_text(cleaned):
         return ("Course titles cannot contain semicolons, colons, "
                 "newlines, '//' comment markers, or end with a "
@@ -2171,7 +2179,22 @@ def course_trailing_risk(text: str) -> str | None:
 
 
 def course_append_bytes(existing: bytes, song_lines: list[str]) -> bytes:
-    """Validate an existing CRS and return only the bytes safe to append."""
+    """Validate an existing CRS and return only the bytes safe to append.
+
+    The existing bytes are never rewritten. Where the file
+    ends inside an unterminated directive, the addition
+    begins with a lone ';' line: placed after any trailing
+    line break the directive already carries, it terminates
+    that directive with its exact opened parameter intact,
+    where the appended '#' alone would recovery-trim the
+    parameter and can switch a dropped entry on (Proposal
+    0043 stage 1, Revision 2). A lone trailing backslash
+    needs no ';' -- the joining line break is escaped and
+    recovery preserves the parameter -- and a directive
+    ending inside an open comment cannot be terminated by
+    appended bytes at all, so the backstop refuses it with
+    that remedy named.
+    """
     text = existing.decode("utf-8-sig")
     parsed = parse_course_text(text)
     scan_text = _strip_course_comments(text)
@@ -2188,7 +2211,19 @@ def course_append_bytes(existing: bytes, song_lines: list[str]) -> bytes:
         raise ValueError("Add at least one chart before appending to a course.")
 
     newline = b"\r\n" if b"\r\n" in existing else b"\n"
-    prefix = newline if existing and not existing.endswith((b"\n", b"\r")) else b""
+    directives = _scan_directives(text)
+    last = directives[-1] if directives else None
+    repair = (
+        last is not None and not last.terminated
+        and last.end == len(text)
+        and not _lone_backslash(text, last)
+        and _open_comment_start(text, last) is None)
+    if repair:
+        prefix = b";" + newline
+    elif existing and not existing.endswith((b"\n", b"\r")):
+        prefix = newline
+    else:
+        prefix = b""
     return prefix + newline.join(line.encode("utf-8") for line in song_lines) + newline
 
 
@@ -2225,6 +2260,35 @@ _DIFFICULTY_ALIASES = {
 }
 
 
+class _PieceDirective(NamedTuple):
+    """One directive's serializer repair state (Proposal 0043).
+
+    raw is the directive text as opened; closed_by_hash and
+    following_hash record its boundary at open, so the
+    serializer can tell a rewritten value or a changed
+    following context from an untouched directive whose
+    exact parameter recovery already preserves.
+    chunk_order names the prefix chunk holding it, for
+    entry-prefix records; anchored records leave it None.
+    span is clipped to the containing piece: a directive
+    whose value runs past the piece (a title above the
+    comment lines over the first song, say) is spanning,
+    its raw longer than its span, and following_hash then
+    fingerprints the text after the piece, so an untouched
+    spanning directive is never mistaken for a rewrite of
+    its shortened emitted slice.
+    """
+
+    name: str
+    raw: str
+    terminated: bool
+    closed_by_hash: bool
+    following_hash: str | None
+    chunk_order: float | None = None
+    span: tuple = (0, 0)
+    spanning: bool = False
+
+
 @dataclasses.dataclass(frozen=True)
 class AnchoredSegment:
     """Document-owned raw text, emitted at its original entry slot.
@@ -2239,6 +2303,7 @@ class AnchoredSegment:
     slot: int | None
     order: float
     text: str
+    directives: tuple = ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2343,6 +2408,14 @@ class CourseEntry:
     preserved_attacks: tuple = ()
     preserved_notes: tuple = ()
     criteria_prefix: CriteriaPrefix | None = None
+    # Proposal 0043 stage 1: prefix directives' repair
+    # state, and the selector/difficulty parameters exactly
+    # as the game's reader returns them at open (comment-
+    # stripped, recovery-trimmed only), for the save-time
+    # re-read backstop's untouched-shape allowance.
+    prefix_directives: tuple = ()
+    exact_path: str = ""
+    exact_difficulty: str = ""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2409,10 +2482,12 @@ def _scan_directives(text: str) -> list[_Directive]:
     and ':' or ';' must follow the name immediately — the engine
     compares the name untrimmed, so '#SONG :...' is not a song to the
     game and is plain text here. Comments and backslash escapes are
-    respected inside and outside values. A '#' that is the first
-    non-blank character of a line while a value is open ends that
-    value (the engine's MsdFile::ReadBuf recovery), so a missing ';'
-    does not swallow the next directive. The two line rules differ,
+    respected inside and outside values. A '#' met while the
+    current field is still blank -- right after a ':', after a
+    line break, or after an escaped line break -- ends that
+    value (the engine's MsdFile::ReadBuf recovery, Proposal
+    0043 stage 1), so a missing ';' does not swallow the next
+    directive, mid-line or otherwise. The two line rules differ,
     as in the game: that recovery treats both '\r' and '\n' as a
     line start, but a comment ends only at '\n', so a CR-only
     file's comment swallows the rest of the file here exactly as
@@ -2451,34 +2526,46 @@ def _scan_directives(text: str) -> list[_Directive]:
         cursor = value_start
         terminated = False
         in_comment = False
-        # Only blanks seen since the last line break ('\r' or '\n').
-        at_line_start = False
+        # Proposal 0043 stage 1: the engine's field-blank
+        # recovery. field_blank means the current field's
+        # processed text since the last ':' or line break
+        # holds only spaces/tabs (comments contribute only
+        # their terminating newline; an escaped character
+        # contributes both its characters). A '#' met while
+        # it holds ends the value unterminated, exactly as
+        # MsdFile::ReadBuf starts a new value there.
+        field_blank = True
         while cursor < length:
             char = text[cursor]
             if in_comment:
                 if char == "\n":
                     in_comment = False
-                    at_line_start = True
+                    field_blank = True
                 cursor += 1
                 continue
             if char == "\\" and cursor + 1 < length:
-                at_line_start = False
+                # An escaped line break leaves the processed
+                # parameter ending in that break, so the next
+                # line's '#' recovers; any other escaped
+                # character is non-blank field content.
+                field_blank = text[cursor + 1] in "\r\n"
                 cursor += 2
                 continue
             if char == "/" and text[cursor + 1:cursor + 2] == "/":
                 in_comment = True
-                at_line_start = False
                 cursor += 2
                 continue
             if char == ";":
                 terminated = True
                 break
-            if char == "#" and at_line_start:
+            if char == "#" and field_blank:
                 break
-            if char in "\r\n":
-                at_line_start = True
+            if char == ":":
+                field_blank = True
+            elif char in "\r\n":
+                field_blank = True
             elif char not in " \t":
-                at_line_start = False
+                field_blank = False
             cursor += 1
         end = cursor + 1 if terminated else cursor
         directives.append(_Directive(
@@ -2531,6 +2618,78 @@ def _closed_by_hash(text: str, directive: _Directive) -> bool:
     return (not directive.terminated
             and directive.end < len(text)
             and text[directive.end] == "#")
+
+
+def _open_comment_start(text: str, directive: _Directive):
+    """Offset of a comment still open at a directive's end.
+
+    None when the value ends outside a comment. A repair
+    ';' appended inside such a comment would be comment
+    text, not a terminator, so exact preservation places
+    it before the comment instead -- and appended bytes,
+    which cannot reach before it, cannot repair the shape
+    at all (Proposal 0043 stage 1, Revision 2).
+    """
+    cursor = directive.value_start
+    comment_start = None
+    while cursor < directive.value_end:
+        char = text[cursor]
+        if comment_start is not None:
+            if char == "\n":
+                comment_start = None
+            cursor += 1
+            continue
+        if char == "\\" and cursor + 1 < directive.value_end:
+            cursor += 2
+            continue
+        if char == "/" and text[cursor + 1:cursor + 2] == "/":
+            comment_start = cursor
+            cursor += 2
+            continue
+        cursor += 1
+    return comment_start
+
+
+def _directive_parameters(text: str, directive: _Directive,
+                          closed_by_hash: bool = False) -> list:
+    """A directive's parameters exactly as the game reads them.
+
+    Comments are stripped (their terminating newline stays,
+    as it enters the engine's parameter) and nothing else is
+    trimmed, except that a value closed by a following '#'
+    has trailing space/tab/CR/LF trimmed from its last
+    parameter -- the missing-';' recovery trim (Proposal
+    0043 stage 1). A colon-less terminated directive
+    ('#SONG;') has no parameters at all.
+    """
+    if text[directive.value_start - 1] != ":":
+        return []
+    fields = _directive_fields(text, directive)
+    parameters = [
+        _strip_course_comments(text[start:end])
+        for start, end in fields]
+    if closed_by_hash and parameters:
+        parameters[-1] = parameters[-1].rstrip(" \t\r\n")
+    return parameters
+
+
+def _exact_empty_selector(node) -> bool:
+    """Whether a #SONG node's selector parameter is exactly empty.
+
+    Judged on the engine parameter, not the field reader's
+    trimmed interpretation (Proposal 0043 stage 1): a
+    recovery-emptied or comment-to-EOF selector is empty,
+    while a terminated whitespace-only, no-break-space, or
+    escaped-space selector is a non-empty selector that
+    merely fails lookup.
+    """
+    directives = _scan_directives(node.raw)
+    if not directives:
+        return False
+    parameters = _directive_parameters(
+        node.raw, directives[0],
+        closed_by_hash=node.closed_by_hash)
+    return not parameters or parameters[0] == ""
 
 
 def _field_value(text: str, span: tuple) -> str:
@@ -3065,6 +3224,30 @@ def parse_course_document(data: bytes) -> tuple[CourseDocument, list]:
                 or (directive.name == "GAINSECONDS"
                     and directive.start < first_entry_start))
 
+    def records_in(start, end, chunk_order=None, base=None):
+        """Repair state for the directives inside [start, end).
+
+        span is relative to base, the containing segment or
+        chunk's start, so the serializer can map it through
+        that piece's rewrites to the emitted text.
+        """
+        if base is None:
+            base = start
+        return tuple(
+            _PieceDirective(
+                directive.name,
+                text[directive.start:directive.end],
+                directive.terminated,
+                _closed_by_hash(text, directive),
+                _following_hash(
+                    text[min(directive.end, end):]),
+                chunk_order,
+                (directive.start - base,
+                 min(directive.end, end) - base),
+                directive.end > end)
+            for directive in directives
+            if start <= directive.start < end)
+
     # The header boundary: everything before the first entry is
     # anchored except from the first #MODS onward, or except the
     # comment lines directly above the first song when there is no
@@ -3117,18 +3300,22 @@ def parse_course_document(data: bytes) -> tuple[CourseDocument, list]:
                 chunks.append((cursor, text[cursor:directive.start]))
             seg_end = _suffix_end(text, directive.end, directive_starts)
             anchored.append(AnchoredSegment(
-                slot, directive.start, text[directive.start:seg_end]))
+                slot, directive.start, text[directive.start:seg_end],
+                records_in(directive.start, seg_end,
+                           base=directive.start)))
             cursor = seg_end
         if end > cursor:
             chunks.append((cursor, text[cursor:end]))
 
     if not entry_directives:
         if text:
-            anchored.append(AnchoredSegment(0, 0, text))
+            anchored.append(AnchoredSegment(
+                0, 0, text, records_in(0, len(text))))
     else:
         if prefix_start > 0:
             anchored.append(AnchoredSegment(
-                0, 0, text[:prefix_start]))
+                0, 0, text[:prefix_start],
+                records_in(0, prefix_start)))
         split_region(prefix_start, first_entry_start, 0,
                      prefix_chunks[0])
         suffix_ends = []
@@ -3145,7 +3332,8 @@ def parse_course_document(data: bytes) -> tuple[CourseDocument, list]:
         trailer_start = suffix_ends[-1]
         if trailer_start < len(text):
             anchored.append(AnchoredSegment(
-                None, trailer_start, text[trailer_start:]))
+                None, trailer_start, text[trailer_start:],
+                records_in(trailer_start, len(text))))
 
     # The title is the last #COURSE directive's first field, as the
     # game reads it; record which anchored segment holds its span.
@@ -3175,6 +3363,15 @@ def parse_course_document(data: bytes) -> tuple[CourseDocument, list]:
              text, directives, chunks,
              "songselect" if directive.name == "SONGSELECT"
              else "song")
+        prefix_directives = tuple(
+            record
+            for order, chunk in chunks
+            for record in records_in(
+                order, order + len(chunk), chunk_order=order,
+                base=order))
+        parameters = _directive_parameters(
+            text, directive,
+            closed_by_hash=_closed_by_hash(text, directive))
         if directive.name == "SONGSELECT":
             node = CourseEntry(
                 entry_id=index,
@@ -3191,6 +3388,7 @@ def parse_course_document(data: bytes) -> tuple[CourseDocument, list]:
                 closed_by_hash=_closed_by_hash(text, directive),
                 following_hash=_following_hash(text[suffix_end:]),
                 criteria_prefix=criteria_prefix,
+                prefix_directives=prefix_directives,
             )
         else:
             tokens = ()
@@ -3224,6 +3422,10 @@ def parse_course_document(data: bytes) -> tuple[CourseDocument, list]:
                 attack_directives=attack_directives,
                 preserved_attacks=preserved_attacks,
                 preserved_notes=preserved_notes,
+                prefix_directives=prefix_directives,
+                exact_path=parameters[0] if parameters else "",
+                exact_difficulty=(parameters[1]
+                                  if len(parameters) > 1 else ""),
             )
         entries.append(node)
 
@@ -3245,6 +3447,9 @@ class _Piece(NamedTuple):
     join_before: bool = False
     source_start: float | None = None
     entry_raw: str | None = None
+    # The piece's directives as opened (Proposal 0043
+    # stage 1 repair state); generated pieces carry none.
+    directives: tuple = ()
 
 
 def _details_rewrites(document, title_value, details):
@@ -3358,7 +3563,7 @@ def _apply_rewrites(text, spans):
     return text
 
 
-def _piece_text(text, source_start, segment_order, rewrites,
+def _piece_text_mapped(text, source_start, segment_order, rewrites,
                 deletions, extra_spans=(), before=(), after=(),
                 at_eof=False):
     """One emitted piece with its rewrites and deletions applied.
@@ -3461,7 +3666,49 @@ def _piece_text(text, source_start, segment_order, rewrites,
     spans.extend(merged)
     if spans:
         text = _apply_rewrites(text, spans)
-    return text
+    return text, spans, merged
+
+
+def _piece_text(text, source_start, segment_order, rewrites,
+                deletions, extra_spans=(), before=(), after=(),
+                at_eof=False):
+    """_piece_text_mapped's text alone; see its docstring."""
+    return _piece_text_mapped(
+        text, source_start, segment_order, rewrites, deletions,
+        extra_spans, before, after, at_eof)[0]
+
+
+def _map_piece_records(records, spans, deletions):
+    """Opened directive records mapped to emitted piece text.
+
+    A record a deletion covers is gone and drops out; the
+    rest keep their opened raw text and boundary state,
+    with span moved through the piece's rewrites so the
+    repair pass and backstop can find the directive as
+    emitted even where a rewrite merged it with what
+    follows in the joined output (Proposal 0043 stage 1).
+    """
+    def map_offset(offset, is_end):
+        shift = 0
+        for start, end, replacement in sorted(spans):
+            if offset >= end:
+                shift += len(replacement) - (end - start)
+            elif start < offset < end:
+                return start + shift + (
+                    len(replacement) if is_end else 0)
+            else:
+                break
+        return offset + shift
+
+    mapped = []
+    for record in records:
+        start, end = record.span
+        if any(d_start <= start and end <= d_end
+               for d_start, d_end, _repl in deletions):
+            continue
+        mapped.append(record._replace(span=(
+            map_offset(start, False), map_offset(end, True))))
+    return tuple(mapped)
 
 
 def _last_significant(text, start, end):
@@ -3977,14 +4224,19 @@ def _ordered_pieces(document: CourseDocument, rows: list,
             if segment.slot == slot or (
                     slot == len(rows) and segment.slot > slot):
                 items.append((segment.order, segment.text,
-                              segment.order, segment.order, ()))
+                              segment.order, segment.order, (),
+                              segment.directives))
         if slot == 0:
             for order, text in insertions:
-                items.append((order, text, None, None, ()))
+                items.append((order, text, None, None, (), ()))
         if node is not None:
             for order, chunk in node.prefix:
                 items.append((order, chunk, order, None,
-                              chunk_spans.get(order, ())))
+                              chunk_spans.get(order, ()),
+                              tuple(
+                                  record for record in
+                                  node.prefix_directives
+                                  if record.chunk_order == order)))
         items.sort(key=lambda item: item[0])
         if slot < len(rows):
             if node is not None:
@@ -4006,7 +4258,8 @@ def _ordered_pieces(document: CourseDocument, rows: list,
             at_eof = True
         slot_pieces = []
         for index, (order, text, source_start,
-                    segment_order, extra) in enumerate(items):
+                    segment_order, extra,
+                    records) in enumerate(items):
             if source_start is None:
                 slot_pieces.append(_Piece(
                     "text", text, join_before=True))
@@ -4014,19 +4267,21 @@ def _ordered_pieces(document: CourseDocument, rows: list,
             before = prev_emitted + tuple(
                 (item_text, item_start)
                 for _order, item_text, item_start,
-                _segment, _extra in items[:index])
+                _segment, _extra, _records in items[:index])
             after = tuple(
                 (item_text, item_start)
                 for _order, item_text, item_start,
-                _segment, _extra in items[index + 1:]) \
+                _segment, _extra, _records in items[index + 1:]) \
                 + tuple(following)
+            emitted, spans, deletions = _piece_text_mapped(
+                text, source_start, segment_order, rewrites,
+                prefix_deletions, extra, before=before,
+                after=after, at_eof=at_eof)
             slot_pieces.append(_Piece(
-                "text",
-                _piece_text(text, source_start, segment_order,
-                            rewrites, prefix_deletions, extra,
-                            before=before, after=after,
-                            at_eof=at_eof),
-                source_start=source_start))
+                "text", emitted,
+                source_start=source_start,
+                directives=_map_piece_records(
+                    records, spans, deletions)))
         if node is not None and node.generated and slot_pieces:
             first = slot_pieces[0]
             if first.text and not first.text.startswith(("\n", "\r")):
@@ -4041,7 +4296,15 @@ def _ordered_pieces(document: CourseDocument, rows: list,
                         and not node.raw.startswith(("\n", "\r")))
                 pieces.append(_Piece(
                     "entry", entry_text, node, join,
-                    entry_raw=entry_raw))
+                    entry_raw=entry_raw,
+                    directives=(_PieceDirective(
+                        "SONGSELECT" if node.kind == "songselect"
+                        else "SONG",
+                        node.raw,
+                        not node.unterminated,
+                        node.closed_by_hash,
+                        node.following_hash,
+                        span=(0, len(entry_raw))),)))
             else:
                 pieces.append(_Piece(
                     "entry", entry_text, None, True))
@@ -4052,14 +4315,16 @@ def _ordered_pieces(document: CourseDocument, rows: list,
             prev_emitted = tuple(
                 (item_text, item_start)
                 for _order, item_text, item_start,
-                _segment, _extra in items)
+                _segment, _extra, _records in items)
     for segment in trailer:
-        text = _piece_text(
+        text, spans, deletions = _piece_text_mapped(
             segment.text, segment.order, segment.order,
             rewrites, meter_deletions,
             before=prev_emitted, at_eof=True)
         pieces.append(_Piece(
-            "text", text, source_start=segment.order))
+            "text", text, source_start=segment.order,
+            directives=_map_piece_records(
+                segment.directives, spans, deletions)))
         prev_emitted = ((segment.text, segment.order),)
     return pieces
 
@@ -4079,37 +4344,281 @@ def _ends_in_open_comment(text: str) -> bool:
     return False
 
 
-def _repair_unterminated(raw: str) -> str:
-    """Insert ';' after raw's last non-whitespace, non-comment char.
+def _field_blank_at(text: str, directive: _Directive) -> bool:
+    """The scanner's field-blank state at a directive's end.
 
-    Appending it to the raw text as-is would put it after the line
-    break (changing the difficulty to "Hard\\n") or inside a trailing
-    comment (leaving the entry unterminated) — Proposal 0036.
+    Replays the value with _scan_directives' transitions
+    (Proposal 0043 stage 1), so the repair pass and the
+    backstop judge a following '#' exactly as the scanner
+    would meet it in the joined output.
     """
-    last_significant = -1
-    cursor = 0
+    field_blank = True
     in_comment = False
-    while cursor < len(raw):
-        char = raw[cursor]
+    cursor = directive.value_start
+    while cursor < directive.value_end:
+        char = text[cursor]
         if in_comment:
             if char == "\n":
                 in_comment = False
+                field_blank = True
             cursor += 1
             continue
-        if char == "\\" and cursor + 1 < len(raw):
-            last_significant = cursor + 1
+        if char == "\\" and cursor + 1 < directive.value_end:
+            field_blank = text[cursor + 1] in "\r\n"
             cursor += 2
             continue
-        if char == "/" and raw[cursor + 1:cursor + 2] == "/":
+        if char == "/" and text[cursor + 1:cursor + 2] == "/":
             in_comment = True
             cursor += 2
             continue
-        if char not in " \t\r\n":
-            last_significant = cursor
+        if char == ":":
+            field_blank = True
+        elif char in "\r\n":
+            field_blank = True
+        elif char not in " \t":
+            field_blank = False
         cursor += 1
-    if last_significant < 0:
-        return raw + ";"
-    return raw[:last_significant + 1] + ";" + raw[last_significant + 1:]
+    return field_blank
+
+
+def _recovery_closes(field_blank: bool, following: str) -> bool:
+    """Whether following text recovery-closes a directive.
+
+    True only when the first significant following content
+    is a '#' met while the field is blank, after nothing
+    but spaces, tabs, line breaks, and comments -- the
+    boundary the game itself would draw there. Plain text,
+    a ';', or an escaped '#' first means the directive
+    would absorb the following text instead.
+    """
+    cursor = 0
+    length = len(following)
+    while cursor < length:
+        char = following[cursor]
+        if char == "/" and following[cursor + 1:cursor + 2] == "/":
+            while cursor < length and following[cursor] != "\n":
+                cursor += 1
+            continue
+        if char == "#":
+            return field_blank
+        if char in "\r\n":
+            field_blank = True
+        elif char not in " \t":
+            return False
+        cursor += 1
+    return False
+
+
+def _repair_placement(text, directive) -> int:
+    """Where a repair ';' goes, as a piece-text offset.
+
+    Immediately after the last parameter's last significant
+    character (Proposal 0043 section 4.5) -- not after the
+    first field, which would destroy a multi-field #MODS,
+    and not after trailing whitespace or a trailing
+    comment, which would leave them inside the parameter.
+    An escaped whitespace character is significant with its
+    backslash, so the ';' lands after it, never where the
+    backslash would escape the ';' itself.
+    """
+    fields = _directive_fields(text, directive)
+    start, end = fields[-1] if fields else (
+        directive.value_start, directive.value_end)
+    return _last_significant(text, start, end)
+
+
+def _lone_backslash(text, directive) -> bool:
+    """Whether a directive ends in one unescaped backslash.
+
+    Such a value cannot be ';'-terminated as it stands:
+    the backslash would escape the terminator (Proposal
+    0043 section 4.5's end-of-file shape, live on main
+    before this stage). A backslash that is only comment
+    text does not count: the value ends before the
+    comment, and the terminator belongs there.
+    """
+    if directive.end == 0 or text[directive.end - 1] != "\\":
+        return False
+    if _open_comment_start(text, directive) is not None:
+        return False
+    backslashes = 0
+    cursor = directive.end - 1
+    while cursor >= 0 and text[cursor] == "\\":
+        backslashes += 1
+        cursor -= 1
+    return backslashes % 2 == 1
+
+
+def _boundary_repairs(joined: str, placed: list,
+                      newline: str) -> list:
+    """Repair insertions for the joined output.
+
+    placed is [(piece, offset)] in emission order. Returns
+    [(offset, text)] insertions into joined, decided per
+    intended directive (Proposal 0043 section 4.5): no
+    insertion where the prospective following text still
+    recovery-closes an unrewritten directive that was
+    closed by a following '#' at open, so its exact
+    parameter is preserved by recovery trimming; a ';' at
+    the exact end of an unrewritten directive that stood
+    unterminated at end of file at open once following
+    text appears -- after the trailing line break it
+    already carries, before an open trailing comment --
+    so the parameter the game read at end of file, line
+    break included, is the parameter it reads after the
+    edit, where recovery trimming alone would shorten it
+    and can switch a dropped entry on (Revision 2,
+    departing from section 4.5's placement wording at the
+    owner's direction); a ';' after the last parameter's
+    last significant character where a rewrite or a
+    changed following context would otherwise let the
+    directive absorb what follows; and for a lone trailing
+    backslash, a line break first -- with the ';' after it
+    only where the following text would not recovery-close
+    the directive, and nothing at all where it remains
+    last. An untouched directive in an unchanged context
+    is never repaired, so an unchanged document stays
+    byte-identical.
+    """
+    insertions = []
+    for piece, offset in placed:
+        for record in piece.directives:
+            start, end = record.span
+            raw = piece.text[start:end]
+            scanned = _scan_directives(raw)
+            if not scanned:
+                continue
+            directive = scanned[0]
+            if directive.terminated:
+                continue
+            # A spanning record's emitted slice is only the
+            # piece's portion of its opened raw; compare
+            # against that portion, so the shortened slice
+            # alone never reads as a rewrite (an untouched
+            # title above a comment chunk stays untouched).
+            # Its terminator, when it has one, sits in a
+            # following piece, so a terminated spanning
+            # record still reaches the context check below.
+            rewritten = raw != (
+                record.raw[:len(raw)] if record.spanning
+                else record.raw)
+            following = joined[offset + end:]
+            context_changed = (
+                record.following_hash is None
+                or _following_hash(following)
+                != record.following_hash)
+            if not rewritten and not context_changed:
+                continue
+            if not rewritten and not record.closed_by_hash \
+                    and not following:
+                # Still last, as at open: a duplicate copy
+                # whose following_hash is None reaches here
+                # with a changed context, but terminating it
+                # before its trailing line break would trim
+                # the exact parameter it duplicates.
+                continue
+            if not rewritten and not record.closed_by_hash \
+                    and not record.spanning and following \
+                    and not _lone_backslash(raw, directive):
+                # End-of-file origin: terminate at the exact
+                # end of the opened text (before an open
+                # trailing comment, where a ';' would be
+                # comment text), preserving the parameter
+                # whole -- trailing line break, spaces, and
+                # all -- instead of letting recovery trim
+                # it into a different reading.
+                comment_start = _open_comment_start(
+                    raw, directive)
+                placement = (
+                    end if comment_start is None
+                    else start + comment_start)
+                insertions.append((offset + placement, ";"))
+                continue
+            if _lone_backslash(raw, directive):
+                if not following.strip(" \t\r\n"):
+                    continue
+                if following[:1] in ("\r", "\n"):
+                    # A joining line break already follows;
+                    # the backslash escapes it, so recovery
+                    # at a following '#' preserves the exact
+                    # parameter with no terminator.
+                    if _recovery_closes(True, following):
+                        continue
+                    break_end = 1
+                    if following[:2] == "\r\n":
+                        break_end = 2
+                    insertions.append(
+                        (offset + end + break_end, ";"))
+                    continue
+                insertion = newline
+                if not _recovery_closes(True, following):
+                    insertion += ";"
+                insertions.append((offset + end, insertion))
+                continue
+            placement = _repair_placement(raw, directive)
+            fields = _directive_fields(raw, directive)
+            significant = bool(fields) and placement > fields[-1][0]
+            if _recovery_closes(
+                    _field_blank_at(raw, directive), following) \
+                    and not (rewritten and significant):
+                # Recovery preserves the exact parameter of
+                # an unrewritten directive, and of a rewrite
+                # that leaves the field blank; a rewritten
+                # non-blank value is terminated outright, so
+                # its reading no longer depends on what
+                # follows it.
+                continue
+            insertions.append((
+                offset + start + placement, ";"))
+    return insertions
+
+
+def _joined_pieces(document, rows, title, details):
+    """The prospective joined text and its placed pieces.
+
+    The joining rule is stated about the output: if the
+    text emitted so far ends inside an open // comment and
+    anything follows, the document newline is inserted
+    first, so a last-line comment cannot swallow the next
+    song on a reorder. Generated text additionally gets a
+    joining newline whenever the previous segment does not
+    end with one.
+    """
+    pieces = _ordered_pieces(document, rows, title, details)
+    out = ""
+    placed = []
+    for piece in pieces:
+        if not piece.text:
+            continue
+        if out and _ends_in_open_comment(out):
+            out += document.newline
+        elif (piece.join_before and out
+                and not out.endswith(("\n", "\r"))):
+            out += document.newline
+        placed.append((piece, len(out)))
+        out += piece.text
+    return out, placed
+
+
+def _repaired_joined(document, rows, title, details):
+    """The prospective text with boundary repairs applied.
+
+    Returns (text, placed) with each piece's offset moved
+    through the repair insertions, so a reader of the
+    repaired text (the effect snapshot) can still pair an
+    entry piece with the directive the game will read
+    there. This is the exact text serialize writes.
+    """
+    out, placed = _joined_pieces(document, rows, title, details)
+    repairs = _boundary_repairs(out, placed, document.newline)
+    for at, insertion in sorted(repairs, reverse=True):
+        out = out[:at] + insertion + out[at:]
+    placed = [
+        (piece, offset + sum(
+            len(insertion) for at, insertion in repairs
+            if at <= offset))
+        for piece, offset in placed]
+    return out, placed
 
 
 def serialize_course_document(document: CourseDocument, rows: list,
@@ -4118,39 +4627,22 @@ def serialize_course_document(document: CourseDocument, rows: list,
     """Serialize the shell with the current queue rows and title.
 
     Anchored segments emit at their slots, entry nodes emit
-    prefix/raw/suffix from the rows, node-less rows emit a generated
-    #SONG line. The joining rule is stated about the output: if the
-    text emitted so far ends inside an open // comment and anything
-    follows, the document newline is inserted first, so a last-line
-    comment cannot swallow the next song on a reorder. Generated text
-    additionally gets a joining newline whenever the previous segment
-    does not end with one. An unterminated entry whose following
-    emitted text differs from what followed it at open gets its ';'
-    repaired in. An unchanged document triggers none of these and
-    round-trips byte-identical, BOM included.
+    prefix/raw/suffix from the rows, node-less rows emit a
+    generated #SONG line. Boundary repairs (Proposal 0043
+    stage 1) insert the missing ';' -- or, after a lone
+    trailing backslash, a line break -- where a rewrite, a
+    delete, or a reorder would otherwise let an
+    unterminated directive absorb the text after it; a
+    directive that stood unterminated at end of file is
+    terminated after the trailing line break it already
+    carries, so its exact parameter stands, and where the
+    following text still recovery-closes a hash-closed
+    directive, nothing is inserted. An unchanged document
+    triggers no repair and round-trips byte-identical,
+    BOM included.
     """
-    pieces = _ordered_pieces(document, rows, title, details)
-    out = ""
-    for index, piece in enumerate(pieces):
-        if not piece.text:
-            continue
-        if out and _ends_in_open_comment(out):
-            out += document.newline
-        elif (piece.join_before and out
-                and not out.endswith(("\n", "\r"))):
-            out += document.newline
-        text = piece.text
-        node = piece.node
-        if piece.kind == "entry" and node is not None \
-                and node.unterminated:
-            following = "".join(
-                later.text for later in pieces[index + 1:])
-            if node.following_hash is None or \
-                    (piece.entry_raw or node.raw) != node.raw or \
-                    _following_hash(following) != node.following_hash:
-                text = _repair_unterminated(
-                    piece.entry_raw or node.raw) + node.suffix
-        out += text
+    out, _placed = _repaired_joined(
+        document, rows, title, details)
     data = out.encode("utf-8")
     if document.bom:
         data = b"\xef\xbb\xbf" + data
@@ -4207,10 +4699,13 @@ def resolve_course_entries(entries: list, library_rows: list = (),
     table. A #SONGSELECT node is "criteria" when the game loads
     it and "invalid-criteria" when ParseCourseSongSelect drops
     it for a text-decidable reason (Proposal 0039 stage 1).
-    A selector whose first non-space/tab character is #
-    is "invalid-entry": the game's reader drops it before
-    any song lookup (issue #424), so it never resolves,
-    however well the library matches. Classification is
+    A selector whose first non-space/tab character is #,
+    or whose parameter is exactly empty in the engine's
+    parameter model, is "invalid-entry": the game's reader
+    drops it before any song lookup (issue #424; Proposal
+    0043 stage 1), so it never resolves, however well the
+    library matches. A terminated whitespace-only selector
+    is not empty and stays unresolved. Classification is
     otherwise by the first field: *, any selector
     ending in * with two or more non-empty '/'-pieces
     (Pack/*, Pack/foo*, Pack/foo/bar*, the shape written
@@ -4244,7 +4739,8 @@ def resolve_course_entries(entries: list, library_rows: list = (),
         # loads as a fixed song and must resolve here too.
         raw_field = (node.raw.split(":", 2)[1]
                      if node.raw.count(":") >= 1 else selector)
-        if raw_field.lstrip(" \t").startswith("#"):
+        if _exact_empty_selector(node) or \
+                raw_field.lstrip(" \t").startswith("#"):
             row = {"Pack": "", "Title": selector, "Type": "",
                    "Difficulty": node.difficulty,
                    "Meter": "", "Time": ""}
@@ -4482,6 +4978,17 @@ def effect_snapshot(document: CourseDocument, rows: list,
     Endless / Oni / Survival / Nonstop. A criteria entry's gain
     is its own GAINSECONDS=, not the sticky prefix value, which
     still applies to later songs (#397).
+
+    The scan runs over the repaired joined text -- the exact
+    prospective bytes (Proposal 0043 section 4.5) -- not over
+    the pieces in isolation: editing the gain in
+    #GAINSECONDS:#MODS:...; rewrites the chunk to
+    #GAINSECONDS:30#MODS:...; before repair, where a per-piece
+    scan swallows the mods into the gain value and warns they
+    changed, while the repaired bytes the game will read keep
+    them. Entry pieces pair with rows by their repaired
+    offset, so an entry the prospective text absorbs is
+    absent here exactly as it is absent there.
     """
     gain = 0.0
     pending_mods: list[tuple] = []
@@ -4489,35 +4996,47 @@ def effect_snapshot(document: CourseDocument, rows: list,
     lives = 0
     first_gain = None
     per_entry = {}
-    # Walk slots in emission order, pairing each entry piece with its
-    # row: pieces and rows advance together.
-    pieces = _ordered_pieces(document, rows, document.title, details)
-    row_index = 0
-    for piece in pieces:
-        if piece.kind == "text":
-            for directive in _scan_directives(piece.text):
-                fields = _directive_fields(piece.text, directive)
-                value = _field_value(piece.text, fields[0])
-                if directive.name == "GAINSECONDS":
-                    gain = engine_string_to_float(
-                        _numeric_field_value(piece.text, fields[0]))
-                elif directive.name == "MODS":
-                    # The whole directive, every TIME/LEN/END/MODS
-                    # field: recording only the first field made
-                    # directives sharing TIME look identical even
-                    # when LEN or the mods differed (PR #392 panel).
-                    pending_mods.append(tuple(
-                        _field_value(piece.text, span)
-                        for span in fields))
-                elif directive.name == "REPEAT":
-                    if "yes" in value.casefold():
-                        repeat = True
-                elif directive.name == "LIVES":
-                    lives = max(engine_string_to_int(
-                        _numeric_field_value(piece.text, fields[0])), 0)
+    text, placed = _repaired_joined(
+        document, rows, document.title, details)
+    entry_at = {}
+    row_by_node = {
+        id(node): row for row in rows
+        if (node := _row_node(row)) is not None}
+    generated_rows = [
+        row for row in rows if _row_node(row) is None]
+    for piece, offset in placed:
+        if piece.kind != "entry":
             continue
-        row = rows[row_index]
-        row_index += 1
+        if piece.node is not None:
+            row = row_by_node.get(id(piece.node))
+        elif generated_rows:
+            row = generated_rows.pop(0)
+        else:
+            row = None
+        if row is not None:
+            entry_at[offset] = (row, piece)
+    for directive in _scan_directives(text):
+        if directive.start not in entry_at:
+            fields = _directive_fields(text, directive)
+            value = _field_value(text, fields[0])
+            if directive.name == "GAINSECONDS":
+                gain = engine_string_to_float(
+                    _numeric_field_value(text, fields[0]))
+            elif directive.name == "MODS":
+                # The whole directive, every TIME/LEN/END/MODS
+                # field: recording only the first field made
+                # directives sharing TIME look identical even
+                # when LEN or the mods differed (PR #392 panel).
+                pending_mods.append(tuple(
+                    _field_value(text, span) for span in fields))
+            elif directive.name == "REPEAT":
+                if "yes" in value.casefold():
+                    repeat = True
+            elif directive.name == "LIVES":
+                lives = max(engine_string_to_int(
+                    _numeric_field_value(text, fields[0])), 0)
+            continue
+        row, piece = entry_at[directive.start]
         node = _row_node(row)
         classification = node.classification if node else "resolved"
         if classification in ("invalid-criteria",
@@ -4654,6 +5173,470 @@ def effect_warning(document: CourseDocument, rows: list,
     return QueueIssue("effect", "confirm", message)
 
 
+def _backstop_remedy(name: str, index: int,
+                     append: bool = False) -> str:
+    """The remedy a backstop refusal names (Proposal 0043).
+
+    Only remedies that exist for that parameter on that
+    write route: editing the field for a title or details
+    value, removing and re-adding the chart (or keeping an
+    entry after it, or moving the chart just added above
+    it) for a selector, which has no editable field in the
+    queue, and keeping or restoring an entry after it for
+    any other parameter. Append can do none of those to
+    the target file -- appending is itself the entry after
+    it -- so its remedy is terminating the directive in
+    the course file first, before any trailing comment,
+    where appended bytes cannot reach (Revision 2).
+    """
+    if append:
+        return ("Add the missing ';' after that directive "
+                "in the course file (before any trailing "
+                "comment on its line), then append again.")
+    if name == "COURSE":
+        return "Edit the course title, then save again."
+    if name in ("COURSETRANSLIT", "SCRIPTER", "DESCRIPTION",
+                "BANNER", "BACKGROUND", "LIVES", "REPEAT",
+                "METER"):
+        return ("Edit that field in Course details, then "
+                "save again.")
+    if name == "SONG" and index == 0:
+        return ("Remove and re-add that chart, keep another "
+                "entry after it, or move the chart you added "
+                "above it, then save again.")
+    return ("Keep or restore an entry after it, or move "
+            "the chart you added above it, then save again.")
+
+
+def _intended_directive(name, params, record=None, raw="",
+                        context_changed=False, semantic=None):
+    return {
+        "name": name,
+        "params": list(params),
+        "record": record,
+        "raw": raw,
+        "context_changed": context_changed,
+        "semantic": semantic or {},
+    }
+
+
+def _fresh_intended_directives(rows, title, details):
+    """The intended reading of a fresh course, stated
+    semantically from the title, details, and rows -- so a
+    leading-'#' title or description, whose written text
+    the game reads as a new directive, differs from the
+    intended reading however the bytes scan."""
+    intended = [_intended_directive(
+        "COURSE", [title.strip()],
+        semantic={0: (title.strip(), None, True)})]
+    if details is not None:
+        for field in _DETAILS_FIELDS:
+            line = _details_line(field, details)
+            if line is None:
+                continue
+            directive = _scan_directives(line)[0]
+            params = _directive_parameters(line, directive)
+            # A free-text value is stated from the stored
+            # details, never from the written line: the line
+            # strips a leading no-break space, so a restored
+            # "\u00a0#1 Hits" description is written
+            # #DESCRIPTION:#1 Hits; and re-reads empty --
+            # stating the intended value from that line
+            # would call the empty reading intended.
+            if field in ("translit", "scripter",
+                         "description", "banner",
+                         "background"):
+                semantic = {0: (
+                    str(getattr(details, field)).strip(),
+                    None, True)}
+            else:
+                semantic = {0: (params[0], None)}
+            intended.append(_intended_directive(
+                directive.name, params, semantic=semantic))
+    for row in rows:
+        settings = row_entry_settings(row)
+        if settings.gain is not None:
+            intended.append(_intended_directive(
+                "GAINSECONDS",
+                [format_course_gain(settings.gain)]))
+        if settings.attacks:
+            line = canonical_mods_line(settings.attacks)
+            directive = _scan_directives(line)[0]
+            intended.append(_intended_directive(
+                "MODS", _directive_parameters(line, directive)))
+        intended.append(_intended_directive(
+            "SONG",
+            [str(row.get("Course path", "")),
+             str(row.get("Difficulty", "")),
+             _third_field_text(settings)],
+            semantic={
+                0: (str(row.get("Course path", "")), None),
+                1: (str(row.get("Difficulty", "")), None)}))
+    return intended
+
+
+def _document_intended_directives(document, rows, title, details):
+    """The intended reading of an opened course's save.
+
+    One intended directive per opened record in emission
+    order, plus generated directives, with parameters
+    stated as opened (exact engine parameters) where
+    unrewritten and as emitted where rewritten. An opened
+    entry's selector is held to its exact opened parameter
+    (Proposal 0043 section 4.5): the stored node's stripped
+    path must never mask a boundary transition that trims
+    the selector into a different reading -- a selector
+    ending in a backslash and line break, or a lone space,
+    switching on when a chart is added after it. Its
+    difficulty and the last title/details values are stated
+    semantically from the stored node and the dialog
+    values, with the opened exact parameter as an allowance
+    where the value is unchanged: a re-read parameter equal
+    to the opened exact parameter is that reading preserved,
+    whatever else in the following text changed, so
+    stability is judged by what closes the directive, not
+    by a hash of the whole suffix after it. A rewritten
+    title/details value keeps the padding around the span
+    it replaced, so its semantic check accepts that padding.
+    """
+    joined, placed = _joined_pieces(document, rows, title, details)
+    repairs = _boundary_repairs(joined, placed, document.newline)
+    intended = []
+    entry_index = 0
+    for piece, offset in placed:
+        if piece.kind == "entry":
+            row = rows[entry_index] if entry_index < len(rows) \
+                else {}
+            entry_index += 1
+            node = piece.node
+            if node is None:
+                settings = row_entry_settings(row)
+                intended.append(_intended_directive(
+                    "SONG",
+                    [str(row.get("Course path", "")),
+                     str(row.get("Difficulty", "")),
+                     _third_field_text(settings)],
+                    semantic={
+                        0: (str(row.get("Course path", "")), None),
+                        1: (str(row.get("Difficulty", "")), None)}))
+                continue
+            record = piece.directives[0]
+            start, end = record.span
+            raw = piece.text[start:end]
+            following = joined[offset + len(piece.text):]
+            context_changed = (
+                record.following_hash is None
+                or _following_hash(following)
+                != record.following_hash)
+            if raw != record.raw:
+                scanned = _scan_directives(raw)
+                params = _directive_parameters(
+                    raw, scanned[0]) if scanned else []
+            else:
+                scanned = _scan_directives(record.raw)
+                params = _directive_parameters(
+                    record.raw, scanned[0],
+                    closed_by_hash=record.closed_by_hash) \
+                    if scanned else []
+            semantic = {}
+            if node.kind == "song":
+                if params:
+                    params[0] = node.exact_path
+                else:
+                    params = [node.exact_path]
+                semantic = {
+                    1: (node.difficulty,
+                        node.exact_difficulty),
+                }
+            intended.append(_intended_directive(
+                record.name, params, record, raw,
+                context_changed, semantic))
+            continue
+        if not piece.directives:
+            for directive in _scan_directives(piece.text):
+                intended.append(_intended_directive(
+                    directive.name,
+                    _directive_parameters(piece.text, directive),
+                    raw=piece.text[directive.start:directive.end]))
+            continue
+        for record in piece.directives:
+            start, end = record.span
+            raw = piece.text[start:end]
+            following = joined[offset + end:]
+            context_changed = (
+                record.following_hash is None
+                or _following_hash(following)
+                != record.following_hash)
+            rewritten = raw != (
+                record.raw[:len(raw)] if record.spanning
+                else record.raw)
+            if rewritten:
+                scanned = _scan_directives(raw)
+                params = _directive_parameters(
+                    raw, scanned[0]) if scanned else []
+                # A repair ';' inside the directive truncates
+                # its last parameter at the placement point.
+                for at, insertion in repairs:
+                    if insertion == ";" and \
+                            offset + start <= at < offset + end:
+                        fields = _directive_fields(
+                            raw, scanned[0]) if scanned else []
+                        if fields and params:
+                            field_start, _field_end = fields[-1]
+                            params[-1] = _strip_course_comments(
+                                raw[field_start:
+                                    at - offset - start])
+            else:
+                scanned = _scan_directives(record.raw)
+                params = _directive_parameters(
+                    record.raw, scanned[0],
+                    closed_by_hash=record.closed_by_hash) \
+                    if scanned else []
+            intended.append(_intended_directive(
+                record.name, params, record, raw,
+                context_changed))
+    # Semantic title/details: the last occurrence of each
+    # tag carries the dialog value; earlier copies keep
+    # their opened exact parameters.
+    title_value = document.title if title is None \
+        else title.strip()
+    details_value = document.details if details is None \
+        else details
+    last_by_name = {}
+    for index, item in enumerate(intended):
+        last_by_name[item["name"]] = index
+    for name, value, opened in (
+            ("COURSE", title_value, document.title),
+            ("COURSETRANSLIT", details_value.translit,
+             document.details.translit),
+            ("SCRIPTER", details_value.scripter,
+             document.details.scripter),
+            ("DESCRIPTION", details_value.description,
+             document.details.description),
+            ("BANNER", details_value.banner,
+             document.details.banner),
+            ("BACKGROUND", details_value.background,
+             document.details.background)):
+        index = last_by_name.get(name)
+        if index is None:
+            continue
+        item = intended[index]
+        allowance = None
+        if value.strip() == opened.strip() and item["params"]:
+            allowance = item["params"][0]
+        item["semantic"][0] = (value.strip(), allowance, True)
+    return intended
+
+
+def _difficulty_fallback_equivalent(intended: str,
+                                    reread: str) -> bool:
+    """The one trailing-whitespace equivalence granted.
+
+    A difficulty parameter ending in a single backslash,
+    repaired to that parameter plus the escaped whitespace
+    (line break, CR, or space/tab): neither spelling
+    matches a difficulty word or a meter range, so the
+    game falls back to a meter range either way and the
+    interpretation is demonstrably unchanged (Proposal
+    0043 section 4.5). No other parameter gets this.
+    """
+    # Symmetric: an append can also trim the escaped
+    # whitespace the opened reading carried, and both
+    # spellings fall back the same way.
+    shorter, longer = sorted((intended, reread), key=len)
+    if not shorter.endswith("\\") or shorter.endswith("\\\\"):
+        return False
+    if not longer.startswith(shorter):
+        return False
+    extra = longer[len(shorter):]
+    if not extra or extra.strip(" \t\r\n"):
+        return False
+    word = shorter.rstrip(" \t\r\n").casefold()
+    return word not in _DIFFICULTY_ALIASES and \
+        not _METER_RANGE.match(word) and \
+        not _METER_SINGLE.match(word)
+
+
+def _verify_intended(intended, text: str, confirmed=(),
+                     append: bool = False):
+    """Compare an intended reading against bytes' reading.
+
+    Returns None when they agree, or a refusal explanation
+    naming a remedy that exists for the parameter that
+    differs. A difference on the exact confirmed list
+    (stage 2's warning/append confirmations) passes; any
+    other unsurfaced difference refuses. The refusal
+    names the write route it blocks: append remedies
+    differ from save remedies (Revision 2).
+    """
+    verb = "Appending" if append else "Saving"
+    reread = []
+    for directive in _scan_directives(text):
+        reread.append((
+            directive.name,
+            _directive_parameters(
+                text, directive,
+                closed_by_hash=_closed_by_hash(text, directive))))
+    intended_names = [item["name"] for item in intended]
+    reread_names = [name for name, _params in reread]
+    if intended_names != reread_names:
+        for index, name in enumerate(intended_names):
+            if index >= len(reread_names) or \
+                    reread_names[index] != name:
+                if (name, -1, "", "") in confirmed:
+                    return None
+                # An extra directive appearing where the
+                # intended one should be was created by the
+                # previous value swallowing its boundary
+                # (a leading-'#' description, say): the
+                # remedy belongs to that previous field.
+                culprit = name
+                if index > 0 and name in reread_names[index + 1:]:
+                    culprit = intended_names[index - 1]
+                return (
+                    f"{verb} would change how the game reads "
+                    f"this course: the #{name} directive "
+                    "would be lost or read as something else. "
+                    "Nothing was written. "
+                    + _backstop_remedy(culprit, 0, append))
+        return (
+            f"{verb} would change how the game reads this "
+            "course: an extra directive would appear. "
+            "Nothing was written. "
+            + _backstop_remedy(reread_names[-1], 0, append))
+    for item, (name, params) in zip(intended, reread):
+        wanted = list(item["params"])
+        if name == "SONG":
+            wanted += [""] * (2 - len(wanted))
+            params = params + [""] * (2 - len(params))
+        for index in range(max(len(wanted), len(params))):
+            want = wanted[index] if index < len(wanted) else ""
+            got = params[index] if index < len(params) else ""
+            semantic = item["semantic"].get(index)
+            if semantic is not None:
+                value, allowance = semantic[:2]
+                padded = len(semantic) > 2 and semantic[2]
+                if got == value or got == allowance:
+                    continue
+                # A title/details rewrite replaces only the
+                # trimmed span, so the padding around it
+                # stays in the parameter the game reads:
+                # " New " is the renamed title, not a
+                # different one. A value ending in a
+                # backslash gets no such pass -- the
+                # whitespace after it is escaped field
+                # content, and trimming it is exactly the
+                # boundary change that must refuse.
+                if padded and got.strip() == value and \
+                        not value.endswith("\\"):
+                    continue
+                if name == "SONG" and index == 1 and \
+                        _difficulty_fallback_equivalent(
+                            value, got):
+                    continue
+                if (name, index, value, got) in confirmed:
+                    continue
+                return (
+                    f"{verb} would change how the game reads "
+                    f"this course: the #{name} value would "
+                    f"read as {got!r} instead of {value!r}. "
+                    "Nothing was written. "
+                    + _backstop_remedy(name, index, append))
+            if got == want:
+                continue
+            # Recovery trimming trailing whitespace the
+            # opened reading carried at end of file is the
+            # boundary working as the game draws it, not a
+            # masked difference: the re-read parameter is
+            # the intended one with that whitespace gone.
+            # Never for a selector, a difficulty, or a
+            # criteria parameter, where that whitespace is
+            # load-bearing: a lone space selector trimmed
+            # to empty changes its classification,
+            # SORT=BEST,1,<LF> trimmed of its line break
+            # becomes a loadable criteria entry, and the
+            # game does not trim a difficulty before lookup,
+            # so "Hard " falls back to a meter range where
+            # "Hard" selects the Hard chart -- the shape an
+            # append after an open comment would otherwise
+            # trim silently (Revision 3). Those parameters
+            # are held exact, and a selector ending in a
+            # backslash likewise refuses below rather than
+            # passing trimmed.
+            if name != "SONGSELECT" and \
+                    not (name == "SONG" and index in (0, 1)) and \
+                    got == want.rstrip(" \t\r\n") and \
+                    not want.rstrip(" \t\r\n").endswith("\\"):
+                continue
+            if name == "SONG" and index == 1 and \
+                    _difficulty_fallback_equivalent(want, got):
+                continue
+            if (name, index, want, got) in confirmed:
+                continue
+            return (
+                f"{verb} would change how the game reads "
+                f"this course: the #{name} value would "
+                f"read as {got!r} instead of {want!r}. "
+                "Nothing was written. "
+                + _backstop_remedy(name, index, append))
+    return None
+
+
+def verify_course_write(data: bytes, document, rows: list,
+                        title: str,
+                        details: CourseDetails | None = None,
+                        confirmed=()) -> str | None:
+    """The re-read backstop for a save (Proposal 0043).
+
+    Pure verifier called by the builder's write paths on
+    the exact prospective bytes, never by
+    serialize_course_document itself, which dirty checks
+    also call. It re-reads the bytes about to be written
+    and compares the reading -- directive sequence and
+    exact engine parameters, library-independent -- against
+    the intended reading stated from the stored nodes, the
+    generated rows, and the title/details dialog values,
+    refusing with an explanation on any unsurfaced
+    difference. Legitimate boundary repairs and deliberate
+    title/details changes pass.
+    """
+    text = data.decode("utf-8-sig")
+    if document is None:
+        intended = _fresh_intended_directives(rows, title, details)
+    else:
+        intended = _document_intended_directives(
+            document, rows, title, details)
+    return _verify_intended(intended, text, confirmed)
+
+
+def verify_course_append(existing: bytes, addition: bytes,
+                         rows: list,
+                         confirmed=()) -> str | None:
+    """The re-read backstop for an append (Proposal 0043).
+
+    The intended reading is the existing file's directives
+    exactly as opened plus the generated lines for the
+    queued rows; the candidate bytes are the existing file
+    plus the exact addition about to be appended, so a
+    trailing directive the appended text would swallow or
+    change refuses with nothing written.
+    """
+    existing_text = existing.decode("utf-8-sig")
+    intended = []
+    for directive in _scan_directives(existing_text):
+        intended.append(_intended_directive(
+            directive.name,
+            _directive_parameters(
+                existing_text, directive,
+                closed_by_hash=_closed_by_hash(
+                    existing_text, directive)),
+            raw=existing_text[directive.start:directive.end]))
+    intended.extend(_fresh_intended_directives(rows, "", None)[1:])
+    text = existing_text + addition.decode("utf-8-sig")
+    return _verify_intended(
+        intended, text, confirmed, append=True)
+
+
 def write_course_bytes_atomically(data: bytes, path: str) -> None:
     """Write course bytes atomically (Proposal 0036).
 
@@ -4761,5 +5744,7 @@ __all__ = [
     "validate_course_fields",
     "validate_course_title",
     "validate_queue",
+    "verify_course_append",
+    "verify_course_write",
     "write_course_bytes_atomically",
 ]

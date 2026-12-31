@@ -68,6 +68,8 @@ from itgmania_library.library_course import (
     timed_attack_from_input,
     validate_course_fields,
     validate_course_title,
+    verify_course_append,
+    verify_course_write,
     validate_queue,
     write_course_bytes_atomically,
 )
@@ -2724,18 +2726,22 @@ class CourseBuilder:
                 # The copy is independent, under a fresh entry_id,
                 # even when byte-identical (Proposal 0036).
                 # A criteria copy is classified as its repaired
-                # serialization reads: the serializer always
-                # repairs a duplicate's missing ';', so an
-                # unterminated copy validates with the trim
-                # whatever the original's closure, and cannot
-                # move on reload (Proposal 0039 stage 1).
+                # serialization reads, and cannot move on
+                # reload (Proposal 0039 stage 1). A copy of a
+                # hash-closed original recovery-trims like the
+                # original, so it validates with the trim; a
+                # copy of an end-of-file original is repaired
+                # after its trailing line break, preserving
+                # the exact parameter, so it keeps the
+                # original's classification and closure
+                # (Proposal 0043 stage 1, Revision 2).
                 extra = {}
-                if node.kind == "songselect":
+                if node.kind == "songselect" \
+                        and node.closed_by_hash:
                     extra = {
                         "classification": criteria_classification(
-                            node.raw,
-                            closed_by_hash=node.unterminated),
-                        "closed_by_hash": node.unterminated,
+                            node.raw, closed_by_hash=True),
+                        "closed_by_hash": True,
                     }
                 copied["_course_entry"] = dataclasses.replace(
                     node, entry_id=self._fresh_identity(),
@@ -2816,7 +2822,8 @@ class CourseBuilder:
         # The report above already carried the current title.
         self._cancel_title_debounce()
 
-    def validate(self, title=None, prompt_always=False):
+    def validate(self, title=None, prompt_always=False,
+                 append=False):
         """Save-time validation (Proposals 0035 and 0036).
 
         Blocking: empty queue (saving an emptied course is blocked as
@@ -2826,7 +2833,10 @@ class CourseBuilder:
         mixed-type, ambiguous, and effect confirmations fire only
         when the entry sequence changed from the open/save baseline,
         unless prompt_always (append, which writes into a file whose
-        contents it does not model).
+        contents it does not model). Append validation
+        (append=True) skips the restored-details check below:
+        appending never writes the details, so a leading-'#'
+        value that would block a save must not block it.
         """
         error = None
         if not self.entries:
@@ -2837,6 +2847,33 @@ class CourseBuilder:
                           "until a chart is added.")
         elif title is not None and self._title_changed(title):
             error = validate_course_title(title)
+        if error is None and not append and \
+                getattr(self, "_document", None) is None:
+            # Restored details (Proposal 0042) bypass the
+            # details dialog's changed-field validation, so
+            # a leading-'#' free-text value restored from a
+            # saved queue is blocked here, naming the field,
+            # rather than written where the game reads it
+            # as a new directive (Proposal 0043 stage 1).
+            # Judged on the normalized stored value:
+            # serialization strips a leading no-break space
+            # too, so "\u00a0#1 Hits" is written "#1 Hits".
+            details = getattr(self, "_details", CourseDetails())
+            for field, label in (
+                    ("translit", "Translit"),
+                    ("scripter", "Scripter"),
+                    ("description", "Description"),
+                    ("banner", "Banner"),
+                    ("background", "Background")):
+                if str(getattr(details, field)).strip(
+                        ).startswith("#"):
+                    error = (
+                        f"{label} cannot start with '#': the "
+                        "game reads a '#' at the start of the "
+                        "value as a new directive, so it would "
+                        "be lost. Edit it in Course details, "
+                        "then save again.")
+                    break
         if error is None:
             concrete = [row for row in self.entries
                         if row.get("_course_entry") is None]
@@ -2931,6 +2968,17 @@ class CourseBuilder:
                       "banner", "background"):
             text = str(raw.get(field, "")).strip()
             values[field] = text
+            # Judged on the normalized stored text, which
+            # strips a leading no-break space as readily as
+            # a space: "\u00a0#foo" would be stored and
+            # written "#foo", and lost the same way.
+            if text != getattr(current, field) and \
+                    text.startswith("#"):
+                return None, (
+                    f"{labels[field]} cannot start with '#': "
+                    "the game reads a '#' at the start of the "
+                    "value as a new directive, so it would be "
+                    "lost.")
             if text != getattr(current, field) and (
                     any(char in text for char in (";", ":", "\r", "\n"))
                     or "//" in text or text.endswith("\\")):
@@ -4025,6 +4073,12 @@ class CourseBuilder:
 
     def _save_current(self):
         title = self.title_var.get().strip()
+        # Prospective output (Proposal 0043 stage 1): the
+        # exact repaired bytes are built first, every
+        # confirmation is computed against them, and those
+        # same bytes -- never a reserialization -- are what
+        # the backstop verifies and the write replaces.
+        data = self._serialized_bytes(title)
         if not self.validate(title):
             return
         path = self._current_path
@@ -4053,7 +4107,15 @@ class CourseBuilder:
                         "since it was opened. Overwrite those changes?",
                         parent=self.window):
                     return
-        data = self._serialized_bytes(title)
+        refusal = verify_course_write(
+            data, getattr(self, "_document", None),
+            self.entries, title,
+            getattr(self, "_details", None))
+        if refusal is not None:
+            messagebox.showerror(
+                "Could not save course", refusal,
+                parent=self.window)
+            return
         try:
             write_course_bytes_atomically(data, path)
         except OSError as exc:
@@ -4083,6 +4145,10 @@ class CourseBuilder:
         check. Rows are not given nodes by the save.
         """
         title = self.title_var.get().strip()
+        # Prospective output, as in _save_current: build the
+        # exact bytes first, confirm against them, write
+        # those same bytes (Proposal 0043 stage 1).
+        data = self._serialized_bytes(title)
         if not self.validate(title):
             return
         if getattr(self, "_current_path", None):
@@ -4132,7 +4198,15 @@ class CourseBuilder:
                         "Save there anyway?",
                         parent=self.window):
                 return
-        data = self._serialized_bytes(title)
+        refusal = verify_course_write(
+            data, getattr(self, "_document", None),
+            self.entries, title,
+            getattr(self, "_details", None))
+        if refusal is not None:
+            messagebox.showerror(
+                "Could not save course", refusal,
+                parent=self.window)
+            return
         try:
             write_course_bytes_atomically(data, path)
         except OSError as exc:
@@ -4213,7 +4287,7 @@ class CourseBuilder:
                 "course with the charts you want to append.",
                 parent=self.window)
             return
-        if not self.validate(prompt_always=True):
+        if not self.validate(prompt_always=True, append=True):
             return
         options = {}
         initialdir = self._courses_initialdir()
@@ -4270,6 +4344,13 @@ class CourseBuilder:
             messagebox.showwarning(title, str(exc), parent=self.window)
             return
 
+        refusal = verify_course_append(
+            existing, addition, self.entries)
+        if refusal is not None:
+            messagebox.showwarning(
+                "Cannot append safely", refusal,
+                parent=self.window)
+            return
         try:
             with open(path, "ab") as handle:
                 handle.write(addition)
