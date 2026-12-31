@@ -33,7 +33,7 @@ from itgmania_library.library_course import (
     adjust_effect_baseline,
     adjust_entry_effect_baseline,
     chart_identity,
-    course_append_bytes,
+    course_append_candidate,
     course_library_index,
     course_queue_record,
     course_song_lines,
@@ -239,6 +239,10 @@ class CourseBuilder:
         self._effect_baseline_rows = None
         self._effect_baseline_details = None
         self._effect_baseline_applies = []
+        # Exact prospective-vs-intended differences the user
+        # confirmed at validate, handed to the backstop
+        # (Proposal 0043 stage 2); reset on every validate.
+        self._confirmed_differences = ()
         self._next_identity = 0
         # Course details state (Proposal 0037): one value beside
         # the title, seeded at open, default for a fresh course.
@@ -2515,7 +2519,8 @@ class CourseBuilder:
                 and getattr(self, "_effect_baseline", None) is not None:
             warning = effect_warning(
                 self._document, self.entries, self._effect_baseline,
-                getattr(self, "_details", None))
+                getattr(self, "_details", None),
+                title=self._title_text())
             if warning is not None:
                 # First among confirms, so the four-line cap cannot
                 # hide it behind "and N more" (Proposal 0036).
@@ -2830,14 +2835,21 @@ class CourseBuilder:
         a stated decision), an unsafe edited title, unsafe concrete
         entries. Opened entries and an unedited title are exempt —
         their text already sits in a file the game reads. The
-        mixed-type, ambiguous, and effect confirmations fire only
-        when the entry sequence changed from the open/save baseline,
-        unless prompt_always (append, which writes into a file whose
-        contents it does not model). Append validation
+        mixed-type, ambiguous, and baseline effect confirmations
+        fire only when the entry sequence changed from the
+        open/save baseline, unless prompt_always (append, which
+        writes into a file whose contents it does not model);
+        the prospective-vs-intended comparison (Proposal 0043
+        stage 2) runs on a title- or details-only save too, so
+        a difference such a save surfaces is confirmable here
+        rather than refused unconfirmably at the backstop, and
+        confirming it stores the exact difference list the
+        backstop checks. Append validation
         (append=True) skips the restored-details check below:
         appending never writes the details, so a leading-'#'
         value that would block a save must not block it.
         """
+        self._confirmed_differences = ()
         error = None
         if not self.entries:
             error = "Add at least one chart to the course."
@@ -2885,7 +2897,28 @@ class CourseBuilder:
             messagebox.showerror("Course problem", error, parent=self.window)
             return False
 
-        if not prompt_always and not self._entries_changed():
+        entries_changed = self._entries_changed()
+        warning = None
+        if getattr(self, "_document", None) is not None \
+                and getattr(self, "_effect_baseline", None) \
+                is not None:
+            warning = effect_warning(
+                self._document, self.entries,
+                self._effect_baseline,
+                getattr(self, "_details", None),
+                title=title if title is not None
+                else self._title_text(),
+                include_baseline=bool(
+                    prompt_always or entries_changed))
+        if not prompt_always and not entries_changed:
+            if warning is not None:
+                if not messagebox.askyesno(
+                        "Course effect changed",
+                        warning.message
+                        + "\n\nSave the course anyway?",
+                        parent=self.window):
+                    return False
+                self._confirmed_differences = warning.confirmed
             return True
 
         types = mixed_chart_types(self.entries)
@@ -2926,16 +2959,14 @@ class CourseBuilder:
             if not messagebox.askyesno("Ambiguous chart entries", description, parent=self.window):
                 return False
 
-        if getattr(self, "_document", None) is not None \
-                and getattr(self, "_effect_baseline", None) is not None:
-            warning = effect_warning(
-                self._document, self.entries, self._effect_baseline,
-                getattr(self, "_details", None))
-            if warning is not None and not messagebox.askyesno(
+        if warning is not None:
+            if not messagebox.askyesno(
                     "Course effect changed",
-                    warning.message + "\n\nSave the course anyway?",
+                    warning.message
+                    + "\n\nSave the course anyway?",
                     parent=self.window):
                 return False
+            self._confirmed_differences = warning.confirmed
         return True
 
     def _title_changed(self, title):
@@ -4110,7 +4141,9 @@ class CourseBuilder:
         refusal = verify_course_write(
             data, getattr(self, "_document", None),
             self.entries, title,
-            getattr(self, "_details", None))
+            getattr(self, "_details", None),
+            confirmed=getattr(
+                self, "_confirmed_differences", ()))
         if refusal is not None:
             messagebox.showerror(
                 "Could not save course", refusal,
@@ -4201,7 +4234,9 @@ class CourseBuilder:
         refusal = verify_course_write(
             data, getattr(self, "_document", None),
             self.entries, title,
-            getattr(self, "_details", None))
+            getattr(self, "_details", None),
+            confirmed=getattr(
+                self, "_confirmed_differences", ()))
         if refusal is not None:
             messagebox.showerror(
                 "Could not save course", refusal,
@@ -4314,7 +4349,9 @@ class CourseBuilder:
             getattr(self, "_details", CourseDetails())
             != CourseDetails()
             or document_has_anchored_gain(
-                getattr(self, "_document", None)))
+                getattr(self, "_document", None),
+                self.entries, self._title_text(),
+                getattr(self, "_details", None)))
         if details_lost:
             if not messagebox.askyesno(
                     "Details will not be appended",
@@ -4334,7 +4371,15 @@ class CourseBuilder:
             messagebox.showerror("Could not read course", str(exc), parent=self.window)
             return
         try:
-            addition = course_append_bytes(existing, course_song_lines(self.entries))
+            # Prospective output (Proposal 0043 stage 2):
+            # the candidate object carries the exact
+            # addition bytes and any activation the append
+            # would cause; confirmation is asked against
+            # it, and that same addition -- never rebuilt
+            # or reserialized -- is what is verified and
+            # written. Declining discards it.
+            candidate = course_append_candidate(
+                existing, self.entries)
         except UnicodeError as exc:
             messagebox.showerror("Could not read course", f"The course could not be read as UTF-8.\n\n{exc}",
                                  parent=self.window)
@@ -4343,9 +4388,17 @@ class CourseBuilder:
             title = "Cannot append safely" if "ends with #" in str(exc) else "Not a readable course"
             messagebox.showwarning(title, str(exc), parent=self.window)
             return
-
+        if candidate.confirmation is not None and \
+                not messagebox.askyesno(
+                    "Course reading would change",
+                    candidate.confirmation
+                    + "\n\nAppend the charts anyway?",
+                    parent=self.window):
+            return
+        addition = candidate.addition
         refusal = verify_course_append(
-            existing, addition, self.entries)
+            existing, addition, list(candidate.rows),
+            confirmed=candidate.confirmed)
         if refusal is not None:
             messagebox.showwarning(
                 "Cannot append safely", refusal,
