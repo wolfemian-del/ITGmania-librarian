@@ -4664,6 +4664,31 @@ class ScannerFidelityStage1Tests(unittest.TestCase):
             "in the course file", refusal)
         self.assertNotIn("save again", refusal)
         self.assertNotIn("keep another entry", refusal)
+        # The same shape with a difficulty before the
+        # comment (Revision 3): the game does not trim
+        # "Hard " before lookup, so it falls back to a
+        # meter range where "Hard" selects the Hard
+        # chart. Save terminates before the comment and
+        # keeps the exact parameter; append cannot reach
+        # there and must refuse rather than let recovery
+        # trim the difficulty into a different chart.
+        raw = b"#COURSE:T;\n#SONG:P/a:Hard // warmup"
+        document, rows = self.open(raw)
+        out, refusal = self.verify(document, rows + [added])
+        self.assertIsNone(refusal)
+        self.assertIn(
+            b"#SONG:P/a:Hard ;// warmup\n#SONG:Pack/New", out)
+        addition = data.course_append_bytes(
+            raw, data.course_song_lines([added]))
+        refusal = data.verify_course_append(
+            raw, addition, [added])
+        self.assertIsNotNone(refusal)
+        self.assertIn("Appending would change", refusal)
+        self.assertIn("'Hard' instead of 'Hard '", refusal)
+        self.assertIn(
+            "Add the missing ';' after that directive "
+            "in the course file", refusal)
+        self.assertNotIn("save again", refusal)
 
     def test_spanning_directive_untouched_round_trip(self):
         # A directive whose value runs past its piece --

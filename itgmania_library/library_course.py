@@ -5545,16 +5545,22 @@ def _verify_intended(intended, text: str, confirmed=(),
             # boundary working as the game draws it, not a
             # masked difference: the re-read parameter is
             # the intended one with that whitespace gone.
-            # Never for a selector or a criteria parameter,
-            # where that whitespace is load-bearing: a lone
-            # space selector trimmed to empty changes its
-            # classification, and SORT=BEST,1,<LF> trimmed
-            # of its line break becomes a loadable criteria
-            # entry. Those parameters are held exact, and
-            # a selector ending in a backslash likewise
-            # refuses below rather than passing trimmed.
+            # Never for a selector, a difficulty, or a
+            # criteria parameter, where that whitespace is
+            # load-bearing: a lone space selector trimmed
+            # to empty changes its classification,
+            # SORT=BEST,1,<LF> trimmed of its line break
+            # becomes a loadable criteria entry, and the
+            # game does not trim a difficulty before lookup,
+            # so "Hard " falls back to a meter range where
+            # "Hard" selects the Hard chart -- the shape an
+            # append after an open comment would otherwise
+            # trim silently (Revision 3). Those parameters
+            # are held exact, and a selector ending in a
+            # backslash likewise refuses below rather than
+            # passing trimmed.
             if name != "SONGSELECT" and \
-                    not (name == "SONG" and index == 0) and \
+                    not (name == "SONG" and index in (0, 1)) and \
                     got == want.rstrip(" \t\r\n") and \
                     not want.rstrip(" \t\r\n").endswith("\\"):
                 continue
