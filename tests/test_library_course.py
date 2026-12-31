@@ -4689,6 +4689,25 @@ class ScannerFidelityStage1Tests(unittest.TestCase):
             "Add the missing ';' after that directive "
             "in the course file", refusal)
         self.assertNotIn("save again", refusal)
+        # The comment itself ending in a backslash does
+        # not make the value end in one: save still
+        # terminates before the comment and keeps
+        # "Hard " exact, rather than taking the
+        # lone-backslash branch and trimming it.
+        raw = (b"#COURSE:T;\n"
+               b"#SONG:P/a:Hard // see C:\\songs\\")
+        document, rows = self.open(raw)
+        out, refusal = self.verify(document, rows + [added])
+        self.assertIsNone(refusal)
+        self.assertIn(
+            b"#SONG:P/a:Hard ;// see C:\\songs\\\n"
+            b"#SONG:Pack/New", out)
+        addition = data.course_append_bytes(
+            raw, data.course_song_lines([added]))
+        refusal = data.verify_course_append(
+            raw, addition, [added])
+        self.assertIsNotNone(refusal)
+        self.assertIn("'Hard' instead of 'Hard '", refusal)
 
     def test_spanning_directive_untouched_round_trip(self):
         # A directive whose value runs past its piece --

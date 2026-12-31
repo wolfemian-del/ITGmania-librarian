@@ -4433,9 +4433,13 @@ def _lone_backslash(text, directive) -> bool:
     Such a value cannot be ';'-terminated as it stands:
     the backslash would escape the terminator (Proposal
     0043 section 4.5's end-of-file shape, live on main
-    before this stage).
+    before this stage). A backslash that is only comment
+    text does not count: the value ends before the
+    comment, and the terminator belongs there.
     """
     if directive.end == 0 or text[directive.end - 1] != "\\":
+        return False
+    if _open_comment_start(text, directive) is not None:
         return False
     backslashes = 0
     cursor = directive.end - 1
