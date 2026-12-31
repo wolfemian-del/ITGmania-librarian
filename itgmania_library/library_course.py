@@ -2179,7 +2179,22 @@ def course_trailing_risk(text: str) -> str | None:
 
 
 def course_append_bytes(existing: bytes, song_lines: list[str]) -> bytes:
-    """Validate an existing CRS and return only the bytes safe to append."""
+    """Validate an existing CRS and return only the bytes safe to append.
+
+    The existing bytes are never rewritten. Where the file
+    ends inside an unterminated directive, the addition
+    begins with a lone ';' line: placed after any trailing
+    line break the directive already carries, it terminates
+    that directive with its exact opened parameter intact,
+    where the appended '#' alone would recovery-trim the
+    parameter and can switch a dropped entry on (Proposal
+    0043 stage 1, Revision 2). A lone trailing backslash
+    needs no ';' -- the joining line break is escaped and
+    recovery preserves the parameter -- and a directive
+    ending inside an open comment cannot be terminated by
+    appended bytes at all, so the backstop refuses it with
+    that remedy named.
+    """
     text = existing.decode("utf-8-sig")
     parsed = parse_course_text(text)
     scan_text = _strip_course_comments(text)
@@ -2196,7 +2211,19 @@ def course_append_bytes(existing: bytes, song_lines: list[str]) -> bytes:
         raise ValueError("Add at least one chart before appending to a course.")
 
     newline = b"\r\n" if b"\r\n" in existing else b"\n"
-    prefix = newline if existing and not existing.endswith((b"\n", b"\r")) else b""
+    directives = _scan_directives(text)
+    last = directives[-1] if directives else None
+    repair = (
+        last is not None and not last.terminated
+        and last.end == len(text)
+        and not _lone_backslash(text, last)
+        and _open_comment_start(text, last) is None)
+    if repair:
+        prefix = b";" + newline
+    elif existing and not existing.endswith((b"\n", b"\r")):
+        prefix = newline
+    else:
+        prefix = b""
     return prefix + newline.join(line.encode("utf-8") for line in song_lines) + newline
 
 
@@ -2591,6 +2618,36 @@ def _closed_by_hash(text: str, directive: _Directive) -> bool:
     return (not directive.terminated
             and directive.end < len(text)
             and text[directive.end] == "#")
+
+
+def _open_comment_start(text: str, directive: _Directive):
+    """Offset of a comment still open at a directive's end.
+
+    None when the value ends outside a comment. A repair
+    ';' appended inside such a comment would be comment
+    text, not a terminator, so exact preservation places
+    it before the comment instead -- and appended bytes,
+    which cannot reach before it, cannot repair the shape
+    at all (Proposal 0043 stage 1, Revision 2).
+    """
+    cursor = directive.value_start
+    comment_start = None
+    while cursor < directive.value_end:
+        char = text[cursor]
+        if comment_start is not None:
+            if char == "\n":
+                comment_start = None
+            cursor += 1
+            continue
+        if char == "\\" and cursor + 1 < directive.value_end:
+            cursor += 2
+            continue
+        if char == "/" and text[cursor + 1:cursor + 2] == "/":
+            comment_start = cursor
+            cursor += 2
+            continue
+        cursor += 1
+    return comment_start
 
 
 def _directive_parameters(text: str, directive: _Directive,
@@ -4396,17 +4453,28 @@ def _boundary_repairs(joined: str, placed: list,
     [(offset, text)] insertions into joined, decided per
     intended directive (Proposal 0043 section 4.5): no
     insertion where the prospective following text still
-    recovery-closes an unrewritten directive, so its exact
-    parameter is preserved by recovery trimming; a ';'
-    after the last parameter's last significant character
-    where a rewrite or a changed following context would
-    otherwise let the directive absorb what follows; and
-    for a lone trailing backslash, a line break first --
-    with the ';' after it only where the following text
-    would not recovery-close the directive, and nothing at
-    all where it remains last. An untouched directive in
-    an unchanged context is never repaired, so an
-    unchanged document stays byte-identical.
+    recovery-closes an unrewritten directive that was
+    closed by a following '#' at open, so its exact
+    parameter is preserved by recovery trimming; a ';' at
+    the exact end of an unrewritten directive that stood
+    unterminated at end of file at open once following
+    text appears -- after the trailing line break it
+    already carries, before an open trailing comment --
+    so the parameter the game read at end of file, line
+    break included, is the parameter it reads after the
+    edit, where recovery trimming alone would shorten it
+    and can switch a dropped entry on (Revision 2,
+    departing from section 4.5's placement wording at the
+    owner's direction); a ';' after the last parameter's
+    last significant character where a rewrite or a
+    changed following context would otherwise let the
+    directive absorb what follows; and for a lone trailing
+    backslash, a line break first -- with the ';' after it
+    only where the following text would not recovery-close
+    the directive, and nothing at all where it remains
+    last. An untouched directive in an unchanged context
+    is never repaired, so an unchanged document stays
+    byte-identical.
     """
     insertions = []
     for piece, offset in placed:
@@ -4436,6 +4504,31 @@ def _boundary_repairs(joined: str, placed: list,
                 or _following_hash(following)
                 != record.following_hash)
             if not rewritten and not context_changed:
+                continue
+            if not rewritten and not record.closed_by_hash \
+                    and not following:
+                # Still last, as at open: a duplicate copy
+                # whose following_hash is None reaches here
+                # with a changed context, but terminating it
+                # before its trailing line break would trim
+                # the exact parameter it duplicates.
+                continue
+            if not rewritten and not record.closed_by_hash \
+                    and not record.spanning and following \
+                    and not _lone_backslash(raw, directive):
+                # End-of-file origin: terminate at the exact
+                # end of the opened text (before an open
+                # trailing comment, where a ';' would be
+                # comment text), preserving the parameter
+                # whole -- trailing line break, spaces, and
+                # all -- instead of letting recovery trim
+                # it into a different reading.
+                comment_start = _open_comment_start(
+                    raw, directive)
+                placement = (
+                    end if comment_start is None
+                    else start + comment_start)
+                insertions.append((offset + placement, ";"))
                 continue
             if _lone_backslash(raw, directive):
                 if not following.strip(" \t\r\n"):
@@ -4535,11 +4628,14 @@ def serialize_course_document(document: CourseDocument, rows: list,
     stage 1) insert the missing ';' -- or, after a lone
     trailing backslash, a line break -- where a rewrite, a
     delete, or a reorder would otherwise let an
-    unterminated directive absorb the text after it; where
-    the following text still recovery-closes it, nothing
-    is inserted and the exact parameter stands. An
-    unchanged document triggers no repair and round-trips
-    byte-identical, BOM included.
+    unterminated directive absorb the text after it; a
+    directive that stood unterminated at end of file is
+    terminated after the trailing line break it already
+    carries, so its exact parameter stands, and where the
+    following text still recovery-closes a hash-closed
+    directive, nothing is inserted. An unchanged document
+    triggers no repair and round-trips byte-identical,
+    BOM included.
     """
     out, _placed = _repaired_joined(
         document, rows, title, details)
@@ -5073,16 +5169,26 @@ def effect_warning(document: CourseDocument, rows: list,
     return QueueIssue("effect", "confirm", message)
 
 
-def _backstop_remedy(name: str, index: int) -> str:
+def _backstop_remedy(name: str, index: int,
+                     append: bool = False) -> str:
     """The remedy a backstop refusal names (Proposal 0043).
 
-    Only remedies that exist for that parameter: editing
-    the field for a title or details value, removing and
-    re-adding the chart (or keeping an entry after it) for
-    a selector, which has no editable field in the queue,
-    and keeping or restoring an entry after it for any
-    other parameter.
+    Only remedies that exist for that parameter on that
+    write route: editing the field for a title or details
+    value, removing and re-adding the chart (or keeping an
+    entry after it, or moving the chart just added above
+    it) for a selector, which has no editable field in the
+    queue, and keeping or restoring an entry after it for
+    any other parameter. Append can do none of those to
+    the target file -- appending is itself the entry after
+    it -- so its remedy is terminating the directive in
+    the course file first, before any trailing comment,
+    where appended bytes cannot reach (Revision 2).
     """
+    if append:
+        return ("Add the missing ';' after that directive "
+                "in the course file (before any trailing "
+                "comment on its line), then append again.")
     if name == "COURSE":
         return "Edit the course title, then save again."
     if name in ("COURSETRANSLIT", "SCRIPTER", "DESCRIPTION",
@@ -5091,10 +5197,11 @@ def _backstop_remedy(name: str, index: int) -> str:
         return ("Edit that field in Course details, then "
                 "save again.")
     if name == "SONG" and index == 0:
-        return ("Remove and re-add that chart, or keep "
-                "another entry after it, then save again.")
-    return ("Keep or restore an entry after it, then save "
-            "again.")
+        return ("Remove and re-add that chart, keep another "
+                "entry after it, or move the chart you added "
+                "above it, then save again.")
+    return ("Keep or restore an entry after it, or move "
+            "the chart you added above it, then save again.")
 
 
 def _intended_directive(name, params, record=None, raw="",
@@ -5346,15 +5453,19 @@ def _difficulty_fallback_equivalent(intended: str,
         not _METER_SINGLE.match(word)
 
 
-def _verify_intended(intended, text: str, confirmed=()):
+def _verify_intended(intended, text: str, confirmed=(),
+                     append: bool = False):
     """Compare an intended reading against bytes' reading.
 
     Returns None when they agree, or a refusal explanation
     naming a remedy that exists for the parameter that
     differs. A difference on the exact confirmed list
     (stage 2's warning/append confirmations) passes; any
-    other unsurfaced difference refuses.
+    other unsurfaced difference refuses. The refusal
+    names the write route it blocks: append remedies
+    differ from save remedies (Revision 2).
     """
+    verb = "Appending" if append else "Saving"
     reread = []
     for directive in _scan_directives(text):
         reread.append((
@@ -5379,16 +5490,16 @@ def _verify_intended(intended, text: str, confirmed=()):
                 if index > 0 and name in reread_names[index + 1:]:
                     culprit = intended_names[index - 1]
                 return (
-                    "Saving would change how the game reads "
+                    f"{verb} would change how the game reads "
                     f"this course: the #{name} directive "
                     "would be lost or read as something else. "
                     "Nothing was written. "
-                    + _backstop_remedy(culprit, 0))
+                    + _backstop_remedy(culprit, 0, append))
         return (
-            "Saving would change how the game reads this "
+            f"{verb} would change how the game reads this "
             "course: an extra directive would appear. "
             "Nothing was written. "
-            + _backstop_remedy(reread_names[-1], 0))
+            + _backstop_remedy(reread_names[-1], 0, append))
     for item, (name, params) in zip(intended, reread):
         wanted = list(item["params"])
         if name == "SONG":
@@ -5422,11 +5533,11 @@ def _verify_intended(intended, text: str, confirmed=()):
                 if (name, index, value, got) in confirmed:
                     continue
                 return (
-                    "Saving would change how the game reads "
+                    f"{verb} would change how the game reads "
                     f"this course: the #{name} value would "
                     f"read as {got!r} instead of {value!r}. "
                     "Nothing was written. "
-                    + _backstop_remedy(name, index))
+                    + _backstop_remedy(name, index, append))
             if got == want:
                 continue
             # Recovery trimming trailing whitespace the
@@ -5453,11 +5564,11 @@ def _verify_intended(intended, text: str, confirmed=()):
             if (name, index, want, got) in confirmed:
                 continue
             return (
-                "Saving would change how the game reads "
+                f"{verb} would change how the game reads "
                 f"this course: the #{name} value would "
                 f"read as {got!r} instead of {want!r}. "
                 "Nothing was written. "
-                + _backstop_remedy(name, index))
+                + _backstop_remedy(name, index, append))
     return None
 
 
@@ -5512,7 +5623,8 @@ def verify_course_append(existing: bytes, addition: bytes,
             raw=existing_text[directive.start:directive.end]))
     intended.extend(_fresh_intended_directives(rows, "", None)[1:])
     text = existing_text + addition.decode("utf-8-sig")
-    return _verify_intended(intended, text, confirmed)
+    return _verify_intended(
+        intended, text, confirmed, append=True)
 
 
 def write_course_bytes_atomically(data: bytes, path: str) -> None:

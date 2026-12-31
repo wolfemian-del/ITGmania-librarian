@@ -1569,10 +1569,12 @@ class CourseDetailsTests(unittest.TestCase):
         self.assertEqual(
             out, "#COURSE:T;\n#LIVES:2;\n#GAINSECONDS:60;\n"
                  "#SONG:P/A:Hard:;\n")
-        # Header-only unterminated title does not fuse.
+        # Header-only unterminated title does not fuse: the
+        # inserted details terminate it at its exact end
+        # (Proposal 0043 stage 1, Revision 2).
         self.assertEqual(
             self.serialize("#COURSE:T", data.CourseDetails(lives=2)),
-            "#COURSE:T\n#LIVES:2;\n")
+            "#COURSE:T;\n#LIVES:2;\n")
         # Leading #MODS chunk: inserts land after it, before entry.
         out = self.serialize(
             "#MODS:TIME=1;\n#COURSE:T;\n#SONG:P/A:Hard:;\n",
@@ -4217,11 +4219,14 @@ class ScannerFidelityStage1Tests(unittest.TestCase):
         self.assertIn("Course details", refusal)
 
     def test_trailing_parameter_repairs_exact(self):
-        # Medium<LF> and Medium //c at end of file, moved
-        # last / neighbour deleted: repair reads exactly
-        # Medium; reordered before another entry, recovery
-        # preserves it with no ';' inserted.
-        for tail in (b"Medium\n", b"Medium //c"):
+        # Medium<LF> and Medium //c at end of file, reordered
+        # before another entry: the ';' lands after the line
+        # break the directive already carries (before the
+        # open comment), so the exact opened parameter --
+        # line break, or space before the comment -- stands
+        # instead of recovery trimming it (Revision 2).
+        for tail, exact in ((b"Medium\n", "Medium\n"),
+                            (b"Medium //c", "Medium ")):
             raw = (b"#COURSE:T;\n#SONG:Pack/Beta:Medium:;\n"
                    b"#SONG:Pack/Alpha:" + tail)
             document, rows = self.open(raw)
@@ -4231,7 +4236,7 @@ class ScannerFidelityStage1Tests(unittest.TestCase):
             reparsed, nodes = data.parse_course_document(out)
             alpha = [node for node in nodes
                      if node.path == "Pack/Alpha"][0]
-            self.assertEqual(alpha.exact_difficulty, "Medium")
+            self.assertEqual(alpha.exact_difficulty, exact)
         # The backslash shape reordered before another
         # entry inserts no ';' and preserves Medium\ by
         # recovery; boundary-lost transitions repair after
@@ -4495,11 +4500,12 @@ class ScannerFidelityStage1Tests(unittest.TestCase):
 
     def test_selector_and_criteria_held_exact(self):
         # A selector ending in a backslash and line break
-        # is dropped by the game as opened; adding a chart
-        # after it recovery-trims the line break and the
-        # selector would resolve. The save route refuses
-        # exactly as the append route does -- the stored
-        # node's stripped path must not mask the change.
+        # is dropped by the game as opened. Adding a chart
+        # after it terminates it after that line break, so
+        # the exact selector stands and the entry stays
+        # dropped -- recovery trimming alone would have
+        # switched it on, and the stored node's stripped
+        # path must not mask either reading (Revision 2).
         added = {"Course path": "Pack/New",
                  "Difficulty": "Hard", "Pack": "Pack",
                  "Title": "New", "Type": "", "Meter": "",
@@ -4509,54 +4515,155 @@ class ScannerFidelityStage1Tests(unittest.TestCase):
             b"#SONG:P/s0\\\n")
         self.assertEqual(
             rows[1]["_course_entry"].exact_path, "P/s0\\\n")
-        _out, refusal = self.verify(document, rows + [added])
-        self.assertIsNotNone(refusal)
-        self.assertIn("Remove and re-add that chart", refusal)
+        out, refusal = self.verify(document, rows + [added])
+        self.assertIsNone(refusal)
+        self.assertIn(b"#SONG:P/s0\\\n;#SONG:Pack/New", out)
         _out, refusal = self.verify(document, rows)
         self.assertIsNone(refusal)
         # A lone-space selector is unresolved as opened and
         # exact-empty (invalid-entry) once recovery trims
         # it: adding after it, moving it first, and
-        # duplicating it all refuse; untouched it saves.
+        # duplicating it all terminate it at its exact end
+        # instead, and untouched it saves byte-identical.
         document, rows = self.open(
             b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n#SONG: ")
         self.assertEqual(self.classes(rows)[1], "unresolved")
         for edited in (rows + [added], list(reversed(rows))):
-            _out, refusal = self.verify(document, edited)
-            self.assertIsNotNone(refusal)
+            out, refusal = self.verify(document, edited)
+            self.assertIsNone(refusal)
+            self.assertIn(b"#SONG: ;", out)
         copy = dict(rows[1])
         copy["_course_entry"] = dataclasses.replace(
             rows[1]["_course_entry"], entry_id=99,
             following_hash=None, generated=True)
-        _out, refusal = self.verify(document, rows + [copy])
-        self.assertIsNotNone(refusal)
+        out, refusal = self.verify(document, rows + [copy])
+        self.assertIsNone(refusal)
+        self.assertEqual(
+            out,
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+            b"#SONG: ;\n#SONG: ")
         _out, refusal = self.verify(document, rows)
         self.assertIsNone(refusal)
         existing = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
                     b"#SONG: ")
         addition = data.course_append_bytes(
             existing, data.course_song_lines([added]))
-        self.assertIsNotNone(data.verify_course_append(
+        self.assertEqual(
+            addition, b";\n#SONG:Pack/New:Hard:;\n")
+        self.assertIsNone(data.verify_course_append(
             existing, addition, [added]))
         # A criteria parameter's trailing line break is
         # load-bearing the same way: SORT=BEST,1,<LF> is
         # dropped as opened and loadable once trimmed, so
-        # appending and adding a chart both refuse, while
-        # the untouched file saves byte-identical.
+        # appending and adding a chart terminate it after
+        # the line break and it stays dropped, while the
+        # untouched file saves byte-identical.
         existing = (b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
                     b"#SONGSELECT:SORT=BEST,1,\n")
         addition = data.course_append_bytes(
             existing, data.course_song_lines([added]))
-        self.assertIsNotNone(data.verify_course_append(
+        self.assertEqual(
+            addition, b";\n#SONG:Pack/New:Hard:;\n")
+        self.assertIsNone(data.verify_course_append(
             existing, addition, [added]))
         document, rows = self.open(existing)
         self.assertEqual(
             self.classes(rows), ["unresolved", "invalid-criteria"])
-        _out, refusal = self.verify(document, rows + [added])
-        self.assertIsNotNone(refusal)
+        out, refusal = self.verify(document, rows + [added])
+        self.assertIsNone(refusal)
+        self.assertIn(
+            b"#SONGSELECT:SORT=BEST,1,\n;#SONG:Pack/New", out)
+        _reparsed, nodes = data.parse_course_document(out)
+        self.assertEqual(
+            data.resolve_course_entries(nodes, [])[1]
+            ["_course_entry"].classification,
+            "invalid-criteria")
         out, refusal = self.verify(document, rows)
         self.assertIsNone(refusal)
         self.assertEqual(out, existing)
+
+    def test_eof_unterminated_last_line_repairs_after_break(self):
+        # Revision 2 (Claude's Revision 1 lane): a last line
+        # with no ';' refused ordinary add, duplicate,
+        # reorder, and append, because recovery trimmed the
+        # trailing line break out of the parameter -- a
+        # protective refusal where trimming would switch a
+        # dropped entry on, an unnecessary one where the
+        # game reads both spellings alike. Terminating
+        # after the line break preserves the exact
+        # parameter, so every route saves and nothing
+        # switches on or off.
+        added = {"Course path": "Pack/New",
+                 "Difficulty": "Hard", "Pack": "Pack",
+                 "Title": "New", "Type": "", "Meter": "",
+                 "Time": ""}
+        tails = (
+            b"#SONG:P/a\n", b"#SONG:P/*\n", b"#SONG:BEST1\n",
+            b"#SONGSELECT:METER=10\n",
+            b"#SONGSELECT:GROUP=P:DIFFICULTY=Hard\n",
+            b"#SONG:P/a \n", b"#SONG:P/a:Hard\n",
+            b"#SONG:P/a", b"#SONG:P/a ",
+            b"#SONG:P/a\r\n", b"#SONG:P/a\r",
+            b"#SONG:P/a\n\n  ")
+        for tail in tails:
+            with self.subTest(tail=tail):
+                raw = b"#COURSE:T;\n" + tail
+                document, rows = self.open(raw)
+                out, refusal = self.verify(document, rows)
+                self.assertIsNone(refusal)
+                self.assertEqual(out, raw)
+                out, refusal = self.verify(
+                    document, rows + [added])
+                self.assertIsNone(refusal)
+                self.assertTrue(
+                    out.startswith(raw + b";"), out)
+                copy = dict(rows[0])
+                copy["_course_entry"] = dataclasses.replace(
+                    rows[0]["_course_entry"], entry_id=99,
+                    following_hash=None, generated=True)
+                out, refusal = self.verify(
+                    document, [rows[0], copy])
+                self.assertIsNone(refusal)
+                self.assertTrue(
+                    out.startswith(raw + b";"), out)
+                addition = data.course_append_bytes(
+                    raw, data.course_song_lines([added]))
+                self.assertTrue(
+                    addition.startswith(b";"), addition)
+                self.assertIsNone(data.verify_course_append(
+                    raw, addition, [added]))
+        # Reorder: the end-of-file entry moved before a
+        # terminated one keeps its exact parameter.
+        document, rows = self.open(
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+            b"#SONG:P/a\n")
+        out, refusal = self.verify(
+            document, list(reversed(rows)))
+        self.assertIsNone(refusal)
+        self.assertEqual(
+            out,
+            b"#COURSE:T;\n#SONG:P/a\n;"
+            b"#SONG:Pack/Alpha:Hard:;\n")
+        # A directive ending inside an open comment is
+        # terminated before the comment on save; appended
+        # bytes cannot reach there, so append refuses with
+        # the remedy that exists on that route.
+        raw = b"#COURSE:T;\n#SONG:P/a //note"
+        document, rows = self.open(raw)
+        out, refusal = self.verify(document, rows + [added])
+        self.assertIsNone(refusal)
+        self.assertIn(b"#SONG:P/a ;//note\n#SONG:Pack/New", out)
+        addition = data.course_append_bytes(
+            raw, data.course_song_lines([added]))
+        refusal = data.verify_course_append(
+            raw, addition, [added])
+        self.assertIsNotNone(refusal)
+        self.assertIn("Appending would change", refusal)
+        self.assertIn(
+            "Add the missing ';' after that directive "
+            "in the course file", refusal)
+        self.assertNotIn("save again", refusal)
+        self.assertNotIn("keep another entry", refusal)
 
     def test_spanning_directive_untouched_round_trip(self):
         # A directive whose value runs past its piece --

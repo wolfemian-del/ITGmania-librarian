@@ -2101,12 +2101,16 @@ class CourseBuilderOpenEditTests(unittest.TestCase):
             self.assertLess(out.index(b"noshowcourse"),
                             out.index(b"showcourse"))
 
-    def test_duplicate_unterminated_criteria_classifies_trimmed(self):
-        # Proposal 0039 stage 1: an end-of-file unterminated
+    def test_duplicate_unterminated_criteria_keeps_eof_reading(self):
+        # Proposal 0039 stage 1 as revised by Proposal 0043
+        # stage 1 Revision 2: an end-of-file unterminated
         # criteria entry loads as opened (no trim at EOF),
-        # but its duplicate is classified as the repaired
-        # serialization reads — trimmed, so invalid — at
-        # duplicate time, and neither moves on reload.
+        # and its duplicate is terminated after the trailing
+        # line break, preserving the exact parameter, so the
+        # copy keeps the opened classification -- neither
+        # moves on reload. A hash-closed original's copy
+        # recovery-trims like the original and classifies
+        # with the trim.
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "mine.crs"
             path.write_bytes(
@@ -2124,14 +2128,22 @@ class CourseBuilderOpenEditTests(unittest.TestCase):
             self.assertEqual(
                 [row["_course_entry"].classification
                  for row in builder.entries],
-                ["resolved", "criteria", "invalid-criteria"])
+                ["resolved", "criteria", "criteria"])
+            out = library_course.serialize_course_document(
+                builder._document, builder.entries,
+                builder.title_var.get())
+            self.assertEqual(
+                out,
+                b"#COURSE:Mine;\n#SONG:Pack/Alpha:Hard:;\n"
+                b"#SONGSELECT:GROUP=,\n;"
+                b"#SONGSELECT:GROUP=,\n")
             builder.tree.selection.return_value = ()
             with patch.object(course_builder, "messagebox", Mock()):
                 builder.on_library_reloaded()
             self.assertEqual(
                 [row["_course_entry"].classification
                  for row in builder.entries],
-                ["resolved", "criteria", "invalid-criteria"])
+                ["resolved", "criteria", "criteria"])
             status_calls = [
                 call.args[0] for call in
                 builder._dialog_status_var.set.call_args_list
@@ -2139,6 +2151,24 @@ class CourseBuilderOpenEditTests(unittest.TestCase):
             self.assertFalse(any(
                 "newly unresolved" in text
                 for text in status_calls))
+            # Hash-closed: the copy trims like the original.
+            path.write_bytes(
+                b"#COURSE:Mine;\n#SONGSELECT:GROUP=,\n"
+                b"#SONG:Pack/Alpha:Hard:;\n")
+            builder = self._builder()
+            self._open(builder, path)
+            self.assertEqual(
+                builder.entries[0]["_course_entry"].classification,
+                "invalid-criteria")
+            builder.tree = Mock()
+            builder.tree.get_children.return_value = ()
+            builder.tree.selection.return_value = ("0",)
+            builder.duplicate_entries()
+            self.assertEqual(
+                [row["_course_entry"].classification
+                 for row in builder.entries],
+                ["invalid-criteria", "invalid-criteria",
+                 "resolved"])
 
     def test_reload_with_document_asks_about_node_less_rows_only(self):
         with tempfile.TemporaryDirectory() as directory:

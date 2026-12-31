@@ -2726,18 +2726,22 @@ class CourseBuilder:
                 # The copy is independent, under a fresh entry_id,
                 # even when byte-identical (Proposal 0036).
                 # A criteria copy is classified as its repaired
-                # serialization reads: the serializer always
-                # repairs a duplicate's missing ';', so an
-                # unterminated copy validates with the trim
-                # whatever the original's closure, and cannot
-                # move on reload (Proposal 0039 stage 1).
+                # serialization reads, and cannot move on
+                # reload (Proposal 0039 stage 1). A copy of a
+                # hash-closed original recovery-trims like the
+                # original, so it validates with the trim; a
+                # copy of an end-of-file original is repaired
+                # after its trailing line break, preserving
+                # the exact parameter, so it keeps the
+                # original's classification and closure
+                # (Proposal 0043 stage 1, Revision 2).
                 extra = {}
-                if node.kind == "songselect":
+                if node.kind == "songselect" \
+                        and node.closed_by_hash:
                     extra = {
                         "classification": criteria_classification(
-                            node.raw,
-                            closed_by_hash=node.unterminated),
-                        "closed_by_hash": node.unterminated,
+                            node.raw, closed_by_hash=True),
+                        "closed_by_hash": True,
                     }
                 copied["_course_entry"] = dataclasses.replace(
                     node, entry_id=self._fresh_identity(),
