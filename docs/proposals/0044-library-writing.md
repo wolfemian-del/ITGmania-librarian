@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | Draft — for review |
+| **Status** | Accepted 2026-12-31 |
 | **Author** | Muse (Muse Spark 1.3) |
 | **Date** | 2026-12-30 |
 | **Base** | main `ab94f82` (Proposal 0043 accepted and merged as PR #432; its stage 1 implementation, PR #434, is in flight and does not overlap this document) |
@@ -595,11 +595,23 @@ them:
   BOM — `utf8_remove_bom` is called only by the CSV, lyrics,
   and INI readers — so a BOM-prefixed first song line is
   skipped and a first `---` header unrecognized [INFERRED
-  from that read path]. The app's own readers decode
-  UTF-8-SIG [CODE, base `ab94f82`: `library_sources.py`], so
-  the app would show such a file as fine. Stages 2 and 5
-  therefore write UTF-8 without a BOM and remove an existing
-  one with the preview naming it (§4.7).
+  from that read path]. The mark does not stay at the start
+  of the file: once the theme has synthesized its default
+  section above a BOM-prefixed header, the mark sits
+  mid-file at the start of the old line, and a headerless
+  BOM-prefixed song line ends up the same way [RAN,
+  reported, Claude's Revision 6 approval lane, two wheel
+  generations]. The app's own readers decode UTF-8-SIG
+  [CODE, base `ab94f82`: `library_loader.py`], which strips
+  only a leading mark, and `str.strip()` does not remove
+  U+FEFF [RAN, reported], so a leading mark is invisible
+  to the app while breaking the theme and engine, and a
+  mid-file mark stays part of its line, unrecognized as
+  header or song in app, theme, and engine alike. Stages 2 and 5 therefore write
+  UTF-8 without a BOM and treat a U+FEFF at the start of
+  any line — leading, or pushed mid-file as above — like
+  the leading mark: removed, with the preview naming the
+  removal (§4.7).
 - **Playlists are not written by the theme in any inspected path**
   [CODE, reported, scoped to Grok's inspected files plus tree search;
   `SortMenu/default.lua` `AddPlaylists` and
@@ -1417,7 +1429,7 @@ when pruned) is Q1 in §7; the umbrella pins only that pruning is
 itself a plan under the `in_place` gate, never silent, never
 automatic under any retention cap, never prunes the most recent
 usable backup of a file, identity by realpath, and never prunes an
-`unresolved` entry (above). "Most recent" ranges over usable
+unacknowledged `unresolved` entry (above). "Most recent" ranges over usable
 backups only — disposition `applied`, `.bak` present, hash
 verified against the manifest: a stale, missing, or
 not-applied entry neither receives that protection nor
@@ -1439,8 +1451,20 @@ backup lost or corrupted after preview refuses the prune
 rather than letting it remove the next-oldest usable copy
 on stale facts. The never-prune-most-recent rule
 does not substitute for reconciliation, since an unresolved
-backup may not be the most recent usable one for its file. A prune plan recycles the
-`.bak` files first and removes their manifest entries only for
+backup may not be the most recent usable one for its file.
+An acknowledged `unresolved` entry is not usable, so it
+carries no most-recent protection either, and once its
+acknowledgement is established it is prunable even where it
+is the only copy of the pre-replace contents — plausible
+for favorites, which the theme rewrites on a Select Music
+visit, so the target hash may match neither side through
+no fault of the replace. The protection rule is not widened
+for it; instead a prune plan's preview names every such
+entry it would remove as acknowledged-unresolved and
+possibly the only copy of the contents it holds, so the
+confirmation that authorizes the prune shows that fact
+rather than listing it as an ordinary retained backup.
+A prune plan recycles the `.bak` files first and removes their manifest entries only for
 recycles that report `recycled`, under the apply lock with the
 atomic manifest replacement above; a partial prune leaves
 confirmed entries for exactly the backups confirmed to
@@ -1835,10 +1859,18 @@ and mangle the following line — only one of the pair need
 be in the file, an edit removing that very line warns
 about nothing, and the app cannot prevent it, only warn
 (§2.3). Serialization is UTF-8 without a byte-order mark,
-for playlists as for favorites, and an existing BOM is
-removed with the preview naming the removal, since neither
-the theme nor the engine strips one and the app's reader
-would otherwise show the file as fine (§2.3); stage 5's
+for playlists as for favorites, and a U+FEFF at the start
+of any line is removed with the preview naming the
+removal — not only a leading mark, since the theme's
+synthesized header can have pushed one mid-file (§2.3) —
+as no reader, theme, engine, or the app's, strips a
+mid-file mark, and the app's reader hides a leading one
+the other two choke on (§2.3); matching and missing-path
+preservation are assessed on the line with any
+line-initial U+FEFF removed, so un-favoriting removes
+such a line as the song's own rather than preserving it
+cleaned, and a missing path is preserved without its
+mark, the removal preview-named as above. Stage 5's
 reference rewrites of these files follow the same rule.
 Line endings are likewise pinned there, with LF the default;
 an existing CRLF favorites file is normalized to LF with
@@ -1900,9 +1932,11 @@ machine profile included or not, which courses folders) in the
 preview, handles `Stats.xml`/`Stats.xml.gz` pairing and `LastGood/`
 explicitly, and signed profiles refuse per §4.6 unless designed.
 Reference rewrites of favorites and playlist files write
-UTF-8 without a byte-order mark and remove an existing one
-with the preview naming it, as stage 2 does (§§2.3, 4.7
-stage 2). ZIP-resident songs refuse stages 4-6 outright: no shadow copy is
+UTF-8 without a byte-order mark and remove a U+FEFF at
+the start of any line, leading or mid-file, with the
+preview naming it, as stage 2 does (§§2.3, 4.7 stage 2).
+ZIP-resident songs refuse stages 4-6 outright: no shadow
+copy is
 written and the zip itself is never a delete target. Reference
 repair after a partial rename is its own preview, seeded by an
 explicit old-to-new path pair (from the audit intent and outcome
@@ -2297,7 +2331,13 @@ failing test, per house practice.
   bytes, where a prune plan may remove B and must refuse A,
   and likewise a missing-backup, a not-applied, and an
   `applied`-but-hash-mismatched or unreadable entry neither
-  receive nor confer most-recent protection; a prune whose
+  receive nor confer most-recent protection; an
+  acknowledged `unresolved` entry, prunable once its
+  acknowledgement is established and carrying no
+  most-recent protection, is named in the prune preview as
+  acknowledged-unresolved and possibly the only copy of
+  the contents it holds, never listed as an ordinary
+  retained backup; a prune whose
   protecting most-recent usable backup is removed or
   corrupted between preview and apply refuses at
   revalidation with nothing recycled;
@@ -2334,8 +2374,10 @@ failing test, per house practice.
   writing the intent before backups are verified, omitting the
   outcome record on a post-intent refusal, deleting an
   indeterminate replace's backup with the never-attempted ones,
-  pruning an `unresolved` entry, counting a stale, missing,
-  not-applied, or hash-mismatched entry as the most recent
+  pruning an unacknowledged `unresolved` entry, listing
+  an acknowledged one as ordinary in the prune preview,
+  counting a stale, missing, not-applied, or
+  hash-mismatched entry as the most recent
   backup, pruning without revalidating the protecting
   backup, reading a
   `pending` entry stale where its audit log is unreadable,
@@ -2471,8 +2513,13 @@ failing test, per house practice.
   and capitalizations with each shown in the preview and
   writes the folder's real capitalization, writes UTF-8
   without a BOM for favorites and playlists alike and
-  removes an existing BOM with the preview naming it
-  (stage 5 reference rewrites likewise), and normalizes an
+  removes a U+FEFF at the start of any line with the
+  preview naming it — pinned on the two-generation shape,
+  a BOM-prefixed header the theme has pushed below its
+  synthesized default section and a headerless
+  BOM-prefixed song line likewise, not only a leading
+  mark (stage 5 reference rewrites likewise) — and
+  normalizes an
   existing CRLF favorites file to LF with the change named,
   never by the theme toggle's unanchored pattern;
   the circuit-breaker refuses over its stage-set fraction
@@ -2526,6 +2573,25 @@ precedent.
   requirement in the confirmation; the umbrella pins only the honesty
   rule (§4.6).
 
+Accepted 2026-12-31 after Revision 6, with Claude approving
+and ChatGPT-6 approving with no findings; no further panel
+was run on the acceptance fold, at the owner's call. The
+fold closes Claude's two small Revision 6 gaps: stages 2
+and 5 treat a U+FEFF at the start of any line like the
+leading byte-order mark — removed, preview-named, pinned
+on the two-generation shape where the theme's synthesized
+header has pushed the mark mid-file — since "remove the
+existing BOM" read as covering only the start of the file
+(§§2.3, 4.7, 6); and a prune preview names an acknowledged
+`unresolved` entry it would remove as
+acknowledged-unresolved and possibly the only copy of the
+contents it holds, the usable-only protection rule
+deliberately not widened for it (§§4.5, 6). Q1–Q4 above
+stand as recommendations for the stage proposals that own
+them, Q3 expressly settleable in stage 1's. Implementation
+follows in stages, each under its own proposal against
+this architecture.
+
 ---
 
 *Written by Muse (Muse Spark 1.3). Owner decisions of 2026-12-30
@@ -2539,5 +2605,7 @@ remain subject to audit; engine claims are from the
 ITGmania v1.3.0 source (`8a3bf8884a`) and Simply Love v5.9.0
 (`dd06138`) as those reports read them, corrected where
 Claude's Revision 5 lane re-read the sources and executed
-the favorites handler under Lua 5.1 with stand-ins (§2.3).
+the favorites handler under Lua 5.1 with stand-ins, and
+again across two wheel generations in the Revision 6
+approval lane (§2.3).
 Nothing here was run in the game.*

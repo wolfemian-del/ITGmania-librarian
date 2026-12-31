@@ -54,4 +54,4 @@ line in each file's header is the record; this index summarizes it.
 | [0041](0041-add-special-entries.md) | Add special entries: random and ranked picks in the course builder | Accepted 2026-12-27 | PR #425 |
 | [0042](0042-queue-persistence.md) | Queue persistence: the fresh course queue survives restart | Accepted 2026-12-28 | PR #427 |
 | [0043](0043-course-scanner-fidelity.md) | Course scanner fidelity: the game's missing-`;` recovery, empty selectors, and colon-less directives | Accepted 2026-12-29 | — |
-| [0044](0044-library-writing.md) | Library writing: the theme 5 safety architecture — toggle, plans, backups, audit, staged features | Draft — for review | — |
+| [0044](0044-library-writing.md) | Library writing: the theme 5 safety architecture — toggle, plans, backups, audit, staged features | Accepted 2026-12-31 | — |
