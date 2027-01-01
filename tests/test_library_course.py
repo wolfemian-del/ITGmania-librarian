@@ -4865,7 +4865,11 @@ class ScannerFidelityStage1Tests(unittest.TestCase):
                 index += 1
                 params = []
                 current = ""
-                field_blank = False
+                # The opening '#' adds nothing to the
+                # buffer, so the field starts blank and a
+                # second '#' there starts a new value
+                # ('##COURSE', PR #437 Revision 1 panel).
+                field_blank = True
                 in_comment = False
                 while index < length:
                     char = text[index]
@@ -4959,13 +4963,38 @@ class ScannerFidelityStage1Tests(unittest.TestCase):
         for text in agreement:
             with self.subTest(text=text):
                 self.assertEqual(scanned(text), engine(text))
+        recognised = {"SONG", "SONGSELECT", "COURSE",
+                      "LIVES"}
+        # A doubled '#': the first opens a value with an
+        # empty name parameter, which the scanner drops
+        # as it drops every unknown directive, and the
+        # second starts the real directive -- colon-less
+        # recovery included. Inside a non-blank unknown
+        # field the second '#' is field text and the
+        # name stays hidden, in both readers.
+        for text in (
+                "##COURSE\n#SONG:Pack/Beta:Hard:;\n",
+                "#COURSE:T;\n##COURSE\n"
+                "#SONG:Pack/Beta:Hard:;\n",
+                "# #LIVES\n#SONG:Pack/Beta:Hard:;\n",
+                "x##MODS\n#SONG:Pack/Beta:Hard:;\n",
+                ":##SONG\n#SONG:Pack/Beta:Hard:;\n",
+                "###LIVES:4;\n#SONG:Pack/Beta:Hard:;\n",
+                "#NOTE old ##COURSE\n"
+                "#SONG:Pack/Beta:Hard:;\n",
+                "#NOTE old\n##COURSE\n"
+                "#SONG:Pack/Beta:Hard:;\n"):
+            with self.subTest(text=text):
+                self.assertEqual(
+                    scanned(text),
+                    [value for value in engine(text)
+                     if value[0] in recognised
+                     or value[0] == "MODS"])
         # A colon-less name inside an earlier unrecognised
         # '#...' field is part of that unknown value in
         # both readers; a line break or ':' before it
         # recovery-closes the unknown value and both
         # recognise it.
-        recognised = {"SONG", "SONGSELECT", "COURSE",
-                      "LIVES"}
         for text in (
                 "#NOTE old #COURSE\n"
                 "#SONG:Pack/Beta:Hard:;\n",
@@ -5629,3 +5658,188 @@ class ScannerFidelityStage2Tests(unittest.TestCase):
         out, refusal = self.verify(
             document, edited, confirmed=())
         self.assertIsNotNone(refusal)
+
+    def test_doubled_hash_recognises_second_directive(self):
+        # PR #437 Revision 1 panel: ReadBuf's first '#'
+        # only opens a value and adds nothing to its
+        # buffer, so a second '#' while the field is
+        # still blank starts the real directive. The
+        # title the game reads from '##COURSE' is the
+        # empty one, and renaming writes into that
+        # directive, not the earlier #COURSE:T;.
+        document, rows = self.assert_round_trip(
+            b"#COURSE:T;\n##COURSE\n"
+            b"#SONG:Pack/Alpha:Hard:;\n")
+        self.assertEqual(document.title, "")
+        out, refusal = self.verify(document, rows, title="New")
+        self.assertIsNone(refusal)
+        self.assertEqual(
+            out,
+            b"#COURSE:T;\n##COURSE:New;\n"
+            b"#SONG:Pack/Alpha:Hard:;\n")
+        for raw, title, lives, entries in (
+                (b"##COURSE\n#SONG:Pack/Alpha:Hard:;\n",
+                 "", 0, 1),
+                (b"#COURSE:T;\n# #LIVES\n"
+                 b"#SONG:Pack/Alpha:Hard:;\n", "T", 0, 1),
+                (b"#COURSE:T;\nx##MODS\n"
+                 b"#SONG:Pack/Alpha:Hard:;\n", "T", 0, 1),
+                (b"#COURSE:T;\n:##SONG\n"
+                 b"#SONG:Pack/Alpha:Hard:;\n", "T", 0, 2),
+                (b"#COURSE:T;\n###LIVES:4;\n"
+                 b"#SONG:Pack/Alpha:Hard:;\n", "T", 4, 1)):
+            with self.subTest(raw=raw):
+                document, rows = self.assert_round_trip(raw)
+                self.assertEqual(document.title, title)
+                self.assertEqual(document.details.lives, lives)
+                self.assertEqual(len(rows), entries)
+        # Inside a non-blank unknown field the second
+        # '#' is field text: the name stays hidden, as
+        # the single-'#' shape does (Revision 1).
+        document, _rows = self.assert_round_trip(
+            b"#COURSE:Real;\n#NOTE old ##COURSE\n"
+            b"#SONG:Pack/Alpha:Hard:;\n")
+        self.assertEqual(document.title, "Real")
+
+    def test_criteria_numeric_trim_load_drop_shapes(self):
+        # PR #437 Revision 1 panel: a space is not an
+        # empty split piece, so trimming it can switch
+        # a criteria entry on or off. Those appends ask;
+        # a trim that keeps the classification and the
+        # parsed numbers ('METER=9 ', 'METER=0- ',
+        # 'GAINSECONDS=30 ') still prompts for nothing.
+        added = [{"Course path": "Pack/Gamma",
+                  "Difficulty": "Hard"}]
+        for tail in (b"#SONGSELECT:GAINSECONDS= //note",
+                     b"#SONGSELECT:METER= //note",
+                     b"#SONGSELECT:BPMRANGE= //note",
+                     b"#SONGSELECT:DURATION= //note",
+                     b"#SONGSELECT:METER=1- //note",
+                     b"#SONGSELECT:METER=9- //note"):
+            existing = (b"#COURSE:T;\n"
+                        b"#SONG:Pack/Alpha:Hard:;\n" + tail)
+            with self.subTest(tail=tail):
+                candidate = data.course_append_candidate(
+                    existing, added)
+                self.assertIsNotNone(candidate.confirmation)
+                self.assertIn(
+                    "#SONGSELECT value",
+                    candidate.confirmation)
+                self.assertIsNone(data.verify_course_append(
+                    existing, candidate.addition, added,
+                    confirmed=candidate.confirmed))
+                self.assertIsNotNone(
+                    data.verify_course_append(
+                        existing, candidate.addition, added))
+        # Both guards are required: where another field
+        # already drops the entry, the classification is
+        # the same before and after, but the parsed
+        # numbers differ and the trim is not suppressed.
+        item = data._intended_directive(
+            "SONGSELECT", ["SORT=BAD,1", "METER=1- "])
+        self.assertFalse(data._criteria_numeric_trim_inert(
+            1, "METER=1- ", "METER=1-", item))
+        for tail in (b"#SONGSELECT:METER=9 //note",
+                     b"#SONGSELECT:METER=0- //note",
+                     b"#SONGSELECT:GAINSECONDS=30 //note",
+                     b"#SONGSELECT:BPMRANGE=120-180 //note"):
+            existing = (b"#COURSE:T;\n"
+                        b"#SONG:Pack/Alpha:Hard:;\n" + tail)
+            with self.subTest(tail=tail):
+                candidate = data.course_append_candidate(
+                    existing, added)
+                self.assertIsNone(candidate.confirmation)
+
+    def test_append_no_loadable_entry_trailing_risk(self):
+        # PR #437 Revision 1 panel: with no loadable
+        # entry, a colon-form #MODS or #GAINSECONDS
+        # before the last dropped entry is still pending
+        # and the appended chart would become the first
+        # loaded entry and inherit it, so the append
+        # refuses wherever the directive sits. A loadable
+        # entry after it consumes it as before.
+        added = [{"Course path": "Pack/Gamma",
+                  "Difficulty": "Hard"}]
+        for mid in (b"#MODS:TIME=0:LEN=10:MODS=reverse;\n",
+                    b"#GAINSECONDS:30;\n"):
+            for tail in (b"#SONG", b"#SONG;\n", b"#SONG:;\n",
+                         b"#SONGSELECT:;\n"):
+                existing = b"#COURSE:T;\n" + mid + tail
+                with self.subTest(mid=mid, tail=tail):
+                    with self.assertRaisesRegex(
+                            ValueError, "ends with"):
+                        data.course_append_candidate(
+                            existing, added)
+        candidate = data.course_append_candidate(
+            b"#COURSE:T;\n"
+            b"#MODS:TIME=0:LEN=10:MODS=reverse;\n"
+            b"#SONG\n#SONG:Pack/Alpha:Hard:;\n", added)
+        self.assertIsNone(candidate.confirmation)
+
+    def test_meter_other_difficulty_slots_are_real(self):
+        # PR #437 Revision 1 panel: the game applies
+        # every #METER slot, not only the Regular one
+        # the dialog displays, so gaining or losing a
+        # Beginner/Easy/Difficult/Challenge/Edit meter
+        # is named, while an untrimmed-name or unknown
+        # shape the game ignores stays inert.
+        intended = [
+            data._intended_directive("COURSE", ["T"]),
+            data._intended_directive(
+                "SONG", ["Pack/Alpha", "Hard", ""]),
+            data._intended_directive(
+                "SONG", ["Pack/Beta", "Medium", ""]),
+        ]
+        for slot in ("Beginner", "Easy", "Difficult",
+                     "Challenge", "Edit"):
+            text = ("#COURSE:T;\n"
+                    "#SONG:Pack/Alpha:Hard:;\n"
+                    f"#METER:{slot}:14\n"
+                    "#SONG:Pack/Beta:Medium:;\n")
+            with self.subTest(slot=slot):
+                differences = data._reading_differences(
+                    intended, text)
+                self.assertEqual(len(differences), 1)
+                self.assertIn(
+                    f"{slot} custom meter to 14",
+                    differences[0].description)
+        for shape in ("#METER: Regular:5\n",
+                      "#METER:Banana:5\n",
+                      "#METER:Difficult:14:x\n"):
+            text = ("#COURSE:T;\n"
+                    "#SONG:Pack/Alpha:Hard:;\n" + shape
+                    + "#SONG:Pack/Beta:Medium:;\n")
+            with self.subTest(shape=shape):
+                self.assertEqual(
+                    data._reading_differences(intended, text),
+                    [])
+        # A later copy overrides only its own slot.
+        intended = [
+            data._intended_directive("COURSE", ["T"]),
+            data._intended_directive(
+                "METER", ["Difficult", "14"]),
+            data._intended_directive("METER", ["9"]),
+            data._intended_directive(
+                "SONG", ["Pack/Alpha", "Hard", ""]),
+        ]
+        differences = data._reading_differences(
+            intended,
+            "#COURSE:T;\n#METER:9;\n"
+            "#SONG:Pack/Alpha:Hard:;\n")
+        self.assertEqual(len(differences), 1)
+        self.assertIn("would be lost",
+                      differences[0].description)
+        # The value-difference level: trimming the slot
+        # name's trailing space switches the slot on,
+        # though both spellings read as the integer 0;
+        # trimming the value's does not.
+        item = data._intended_directive(
+            "METER", ["Difficult ", "14"])
+        self.assertIsNotNone(
+            data._value_difference_description(
+                "METER", 0, "Difficult ", "Difficult", item))
+        item = data._intended_directive(
+            "METER", ["Difficult", "14 "])
+        self.assertIsNone(
+            data._value_difference_description(
+                "METER", 1, "14 ", "14", item))

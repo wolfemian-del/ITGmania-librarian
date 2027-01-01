@@ -2222,10 +2222,12 @@ def course_trailing_risk(text: str) -> str | None:
     #MODS or #GAINSECONDS is dropped by the game, so the
     appended chart would inherit the timed mods or time
     bonus silently if it counted as the last entry
-    (PR #437 panel). With no loadable entry at all, the
-    last entry of any kind is the boundary, so a colon
-    form after a dropped entry is still a risk while one
-    before it keeps its first-entry meaning.
+    (PR #437 panel). With no loadable entry at all, any
+    colon form is a risk wherever it sits: nothing the
+    game loads consumes it, so the appended chart becomes
+    the first loaded entry and inherits it, even where a
+    dropped entry follows the directive (PR #437
+    Revision 1 panel).
     """
     directives = _scan_directives(text)
     entries = [d for d in directives
@@ -2233,9 +2235,10 @@ def course_trailing_risk(text: str) -> str | None:
     if not entries:
         return None
     loadable = [d for d in entries if _entry_loadable(text, d)]
-    boundary = loadable[-1] if loadable else entries[-1]
+    boundary = loadable[-1] if loadable else None
     for directive in directives:
-        if directive.start <= boundary.start:
+        if boundary is not None and \
+                directive.start <= boundary.start:
             continue
         if directive.name in ("MODS", "GAINSECONDS") and \
                 text[directive.value_start - 1] == ":":
@@ -2666,7 +2669,14 @@ def _scan_directives(text: str) -> list[_Directive]:
     tracked with the same transitions as a recognised
     value, so a line break or a ':' before the name
     recovery-closes the unknown value and the name is
-    recognised, as the game recognises it. The two line rules differ,
+    recognised, as the game recognises it. A '#' with
+    no name characters adds nothing to the game's
+    buffer, so where the field is still blank the next
+    '#' is still its first non-blank character and
+    starts a new value: '##COURSE', '# #LIVES', and
+    their kin recognise the second directive, where
+    treating the first '#' as field text hid it
+    (PR #437 Revision 1 panel). The two line rules differ,
     as in the game: that recovery treats both '\r' and '\n' as a
     line start, but a comment ends only at '\n', so a CR-only
     file's comment swallows the rest of the file here exactly as
@@ -2712,8 +2722,14 @@ def _scan_directives(text: str) -> list[_Directive]:
                 text[name_end].isalnum() or text[name_end] == "_"):
             name_end += 1
         if name_end == index + 1:
+            # ReadBuf's first '#' only opens a value and
+            # adds nothing to its buffer, so a second '#'
+            # met while the field is still blank starts
+            # the real value ('##COURSE'); inside a
+            # non-blank unknown field it is field text
+            # and the field stays non-blank.
             if open_blank is None or open_blank:
-                open_blank = False
+                open_blank = True
             index += 1
             continue
         name = text[index + 1:name_end].upper()
@@ -5901,20 +5917,37 @@ _FREE_TEXT_LABELS = {
 }
 
 
-def _meter_value(params):
-    """A #METER directive's custom meter, or None.
+# The #METER difficulty slots the game applies
+# (Proposal 0037): Beginner/Easy/Regular/Difficult/
+# Challenge/Edit, compared untrimmed and
+# case-insensitively. The details dialog displays only
+# Regular, but a difference that gains or loses another
+# slot's meter is a real change the confirmation must
+# name, not a no-effect (PR #437 Revision 1 panel).
+_METER_SLOTS = frozenset({
+    "beginner", "easy", "regular", "difficult",
+    "challenge", "edit"})
+
+
+def _meter_slot_value(params):
+    """A #METER directive's (slot, custom meter), or None.
 
     None where the game ignores the directive: no
     parameters at all (a bare #METER, which the details
-    reader likewise skips), a non-Regular two-field
-    shape, or more fields than the strict recognition
-    allows.
+    reader likewise skips), a two-field shape whose
+    first field is not a slot name exactly (untrimmed,
+    so '#METER: Regular:5;' is ignored, as the strict
+    recognition the details reader uses), or more
+    fields than that recognition allows. A one-field
+    shape is the Regular slot, whatever its text.
     """
     if len(params) == 1:
-        return max(engine_string_to_int(params[0]), 0)
+        return ("regular",
+                max(engine_string_to_int(params[0]), 0))
     if len(params) == 2 and \
-            params[0].strip().casefold() == "regular":
-        return max(engine_string_to_int(params[1]), 0)
+            params[0].casefold() in _METER_SLOTS:
+        return (params[0].casefold(),
+                max(engine_string_to_int(params[1]), 0))
     return None
 
 
@@ -6012,24 +6045,30 @@ def _extra_directive_description(name: str, params,
         return (f"a #{name} directive would become active "
                 f"and change the {label} to {value!r}")
     if name == "METER":
-        value = _meter_value(params)
-        if value is None:
+        slot_value = _meter_slot_value(params)
+        if slot_value is None:
             return None
+        slot, value = slot_value
         prior = None
         for position, (other, other_params) in enumerate(reread):
             if other != "METER":
                 continue
-            other_value = _meter_value(other_params)
-            if other_value is None:
+            other_slot_value = _meter_slot_value(other_params)
+            if other_slot_value is None or \
+                    other_slot_value[0] != slot:
                 continue
             if position > index:
                 return None
             if position < index:
-                prior = other_value
+                prior = other_slot_value[1]
         if value == prior:
             return None
+        if slot == "regular":
+            return ("a #METER directive would become active "
+                    f"and set the custom meter to {value}")
         return ("a #METER directive would become active and "
-                f"set the custom meter to {value}")
+                f"set the {slot.capitalize()} custom meter "
+                f"to {value}")
     if name == "REPEAT":
         value = bool(params) and \
             "yes" in params[0].casefold()
@@ -6064,12 +6103,23 @@ def _missing_directive_description(name: str, params,
     if name == "MODS" and not any(
             param.strip(" \t\r\n") for param in params):
         return None
-    if name == "METER" and _meter_value(params) is None:
-        return None
+    if name == "METER":
+        slot_value = _meter_slot_value(params)
+        if slot_value is None:
+            return None
+        # Last wins per slot, not per directive: a later
+        # Regular copy does not override a lost Difficult
+        # one, and the reverse.
+        if any(item["name"] == "METER" and
+               _meter_slot_value(item["params"]) is not None
+               and _meter_slot_value(item["params"])[0]
+               == slot_value[0]
+               for item in intended[index + 1:]):
+            return None
     if name == "REPEAT" and not (
             params and "yes" in params[0].casefold()):
         return None
-    if name in _FREE_TEXT_LABELS or name in ("LIVES", "METER"):
+    if name in _FREE_TEXT_LABELS or name == "LIVES":
         if any(item["name"] == name
                for item in intended[index + 1:]):
             return None
@@ -6078,6 +6128,64 @@ def _missing_directive_description(name: str, params,
             "MODS"):
         return None
     return f"the #{name} directive would be lost"
+
+
+def _criteria_numeric_trim_inert(index: int, want: str,
+                                 got: str, item) -> bool:
+    """Whether trimming a numeric criteria field is inert.
+
+    Trailing whitespace alone does not prove it: the
+    engine's split discards empty pieces but a space is
+    not empty, so 'GAINSECONDS= ' loads where
+    'GAINSECONDS=' is dropped, 'METER= ' loads a 0..0
+    range where 'METER=' is dropped, and 'METER=1- '
+    is dropped (1 to 0) where 'METER=1-' loads 1..1
+    (PR #437 Revision 1 panel). The trim is inert only
+    where the whole entry's classification is the same
+    before and after and the field's parsed numbers are
+    equal -- the range's low and high as the engine
+    reads them (first and last non-empty piece), the
+    gain as its StringToInt value -- so 'METER=9 ' to
+    'METER=9' still prompts for nothing.
+    """
+    if want.rstrip(" \t\r\n") != got.rstrip(" \t\r\n"):
+        return False
+
+    def field_and_numbers(param):
+        parts = _split_minding_escaped(param, "=")
+        if not parts:
+            return "", None
+        field = _ascii_upper(parts[0].strip(" \t\r\n"))
+        value = parts[1] if len(parts) > 1 else ""
+        if field == "GAINSECONDS":
+            return field, (engine_string_to_int(value),)
+        if field in _CRITERIA_RANGE_NAMES:
+            pieces = [piece for piece in value.split("-")
+                      if piece]
+            if not pieces:
+                return field, None
+            return field, (
+                engine_string_to_float(pieces[0]),
+                engine_string_to_float(pieces[-1]))
+        return field, None
+
+    want_field, want_numbers = field_and_numbers(want)
+    got_field, got_numbers = field_and_numbers(got)
+    if want_field not in _CRITERIA_RANGE_NAMES and \
+            want_field != "GAINSECONDS":
+        return False
+    if want_field != got_field or \
+            want_numbers != got_numbers:
+        return False
+    params = list(item.get("params", []))
+    if index >= len(params):
+        params.extend([""] * (index + 1 - len(params)))
+    before = list(params)
+    before[index] = want
+    after = list(params)
+    after[index] = got
+    return _reread_entry_loadable("SONGSELECT", before) == \
+        _reread_entry_loadable("SONGSELECT", after)
 
 
 def _value_difference_description(name: str, index: int,
@@ -6090,27 +6198,43 @@ def _value_difference_description(name: str, index: int,
     a difficulty trimmed from 'Hard ' to 'Hard' selects
     the Hard chart where the game fell back to a meter
     range, while a numeric criteria field trimmed of
-    trailing whitespace ('METER=9 ' to 'METER=9') and a
-    difficulty neither spelling of which the game
-    recognises change nothing and prompt for nothing.
+    trailing whitespace where the entry's classification
+    and the field's parsed numbers are unchanged
+    ('METER=9 ' to 'METER=9', but not 'METER=1- ' to
+    'METER=1-') and a difficulty neither spelling of
+    which the game recognises change nothing and prompt
+    for nothing.
     Where the trim is an open comment's, the remedy the
     confirmation previously dropped is named.
     """
-    if name == "SONGSELECT":
-        field = want.split("=", 1)[0].strip().upper() \
-            if "=" in want else ""
-        if field in ("METER", "BPMRANGE", "DURATION",
-                     "GAINSECONDS") and \
-                want.rstrip(" \t\r\n") == got.rstrip(" \t\r\n"):
-            return None
+    if name == "SONGSELECT" and \
+            _criteria_numeric_trim_inert(
+                index, want, got, item):
+        return None
     if name == "GAINSECONDS" and \
             engine_string_to_float(want) == \
             engine_string_to_float(got):
         return None
-    if name in ("LIVES", "METER") and \
+    if name == "LIVES" and \
             engine_string_to_int(want) == \
             engine_string_to_int(got):
         return None
+    if name == "METER":
+        # Judged on the whole directive's slot and value,
+        # not the changed parameter's integer reading:
+        # 'Difficult ' to 'Difficult' in the first field
+        # switches a slot the game ignored to one it
+        # applies, though both spellings read as 0.
+        params = list(item.get("params", []))
+        if index >= len(params):
+            params.extend([""] * (index + 1 - len(params)))
+        before = list(params)
+        before[index] = want
+        after = list(params)
+        after[index] = got
+        if _meter_slot_value(before) == \
+                _meter_slot_value(after):
+            return None
     if name == "REPEAT" and \
             ("yes" in want.casefold()) == \
             ("yes" in got.casefold()):

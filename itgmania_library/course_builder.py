@@ -4458,30 +4458,53 @@ class CourseBuilder:
         # would write a reading nobody confirmed
         # (PR #437 panel). Re-read and require exact
         # equality, aborting to retry rather than
-        # silently appending onto a different file.
+        # silently appending onto a different file. The
+        # final check and the append share one handle
+        # (PR #437 Revision 1 panel): closing and
+        # reopening by path would let the path resolve
+        # to a different file between the comparison and
+        # the write. One handle narrows that race -- the
+        # bytes compared are the bytes of the file the
+        # addition lands in -- but without locking it
+        # cannot exclude a concurrent writer changing
+        # that same file between the read and the write.
         try:
-            with open(path, "rb") as handle:
-                current = handle.read()
+            handle = open(path, "r+b")
         except OSError as exc:
+            # Opening read/write is the append attempt
+            # itself: a read-only target fails here, where
+            # the old separate append open reported it.
             messagebox.showerror(
-                "Could not read course", str(exc),
+                "Could not append to course", str(exc),
                 parent=self.window)
             return
-        if current != existing:
-            messagebox.showwarning(
-                "Course changed on disk",
-                f"{os.path.basename(path)} changed on disk "
-                "while the append was being confirmed, so "
-                "nothing was appended. Append again to "
-                "confirm against the current file.",
-                parent=self.window)
-            return
-        try:
-            with open(path, "ab") as handle:
+        with handle:
+            try:
+                current = handle.read()
+            except OSError as exc:
+                messagebox.showerror(
+                    "Could not read course", str(exc),
+                    parent=self.window)
+                return
+            if current != existing:
+                messagebox.showwarning(
+                    "Course changed on disk",
+                    f"{os.path.basename(path)} changed on "
+                    "disk while the append was being "
+                    "confirmed, so nothing was appended. "
+                    "Append again to confirm against the "
+                    "current file.",
+                    parent=self.window)
+                return
+            try:
+                handle.seek(0, os.SEEK_END)
                 handle.write(addition)
-        except OSError as exc:
-            messagebox.showerror("Could not append to course", str(exc), parent=self.window)
-            return
+                handle.flush()
+            except OSError as exc:
+                messagebox.showerror(
+                    "Could not append to course", str(exc),
+                    parent=self.window)
+                return
 
         self._status.set(f"Appended {len(self.entries)} charts to {path}")
         # Append consumes nothing and reports nothing for an

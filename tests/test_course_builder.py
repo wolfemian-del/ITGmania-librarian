@@ -7075,3 +7075,95 @@ class ScannerFidelityStage2BuilderTests(unittest.TestCase):
             warnings = [call[0][0] for call in
                         mock_mb.showwarning.call_args_list]
             self.assertIn("Course changed on disk", warnings)
+
+    def test_append_final_check_and_write_share_one_handle(self):
+        # PR #437 Revision 1 panel: the final changed-
+        # target check and the append itself go through
+        # one handle, so the path cannot resolve to a
+        # different file between the comparison and the
+        # write. A close-and-reopen implementation opens
+        # the target three times (read, re-read, append)
+        # and fails this pin.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "target.crs"
+            original = (b"#COURSE:Target;\n"
+                        b"#SONG:Pack/Beta:Medium:;\n")
+            path.write_bytes(original)
+            builder = self._builder([dict(_open_library()[0])])
+            mock_fd = Mock(
+                askopenfilename=Mock(return_value=str(path)))
+            mock_mb = Mock()
+            mock_mb.askyesno.return_value = True
+            modes = []
+            real_open = open
+
+            def recording_open(file, mode="r", *args, **kwargs):
+                if str(file) == str(path):
+                    modes.append(mode)
+                return real_open(file, mode, *args, **kwargs)
+
+            with patch.object(course_builder, "filedialog",
+                              mock_fd), \
+                    patch.object(course_builder, "messagebox",
+                                 mock_mb), \
+                    patch("builtins.open", recording_open):
+                builder.append_to_existing()
+            self.assertEqual(modes, ["rb", "r+b"])
+            self.assertEqual(
+                path.read_bytes(),
+                original + b"#SONG:Pack/Alpha:Hard:;\n")
+
+    def test_confirmed_activation_save_as_rereads_queue(self):
+        # PR #437 Revision 1 panel: the confirmed-save
+        # re-read also runs on the Save-as path, not
+        # only on Save. The activated entry is visible
+        # in the queue afterwards, the new path is
+        # current, the original file is untouched, and
+        # moving the entry and saving again keeps it a
+        # real entry with no prompt.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mine.crs"
+            original = (b"#COURSE:Mine;\n"
+                        b"#SONG:Pack/Alpha:Hard:;\n"
+                        b"#SONG:Pack/Beta:Medium:; #SONGSELECT\n")
+            path.write_bytes(original)
+            copy = Path(directory) / "copy.crs"
+            builder = self._builder()
+            self._open(builder, path)
+            builder.entries = list(reversed(builder.entries))
+            mock_fd = Mock(
+                asksaveasfilename=Mock(
+                    return_value=str(copy)))
+            mock_mb = Mock()
+            mock_mb.askyesno.return_value = True
+            with patch.object(course_builder, "filedialog",
+                              mock_fd), \
+                    patch.object(course_builder, "messagebox",
+                                 mock_mb):
+                builder.save_as()
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(
+                copy.read_bytes(),
+                b"#COURSE:Mine;\n"
+                b"#SONG:Pack/Beta:Medium:; #SONGSELECT\n"
+                b"#SONG:Pack/Alpha:Hard:;\n")
+            self.assertEqual(builder._current_path, str(copy))
+            self.assertEqual(
+                [row["_course_entry"].classification
+                 for row in builder.entries],
+                ["resolved", "criteria", "resolved"])
+            builder.entries = [builder.entries[0],
+                               builder.entries[2],
+                               builder.entries[1]]
+            mock_mb = Mock()
+            mock_mb.askyesno.return_value = False
+            with patch.object(course_builder, "messagebox",
+                              mock_mb):
+                builder.save_course()
+            mock_mb.askyesno.assert_not_called()
+            self.assertEqual(
+                [row["_course_entry"].classification
+                 for row in builder.entries],
+                ["resolved", "resolved", "criteria"])
+            self.assertIn(b"#SONGSELECT", copy.read_bytes())
+            self.assertEqual(path.read_bytes(), original)
