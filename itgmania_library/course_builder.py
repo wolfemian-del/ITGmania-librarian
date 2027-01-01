@@ -33,7 +33,7 @@ from itgmania_library.library_course import (
     adjust_effect_baseline,
     adjust_entry_effect_baseline,
     chart_identity,
-    course_append_bytes,
+    course_append_candidate,
     course_library_index,
     course_queue_record,
     course_song_lines,
@@ -239,6 +239,10 @@ class CourseBuilder:
         self._effect_baseline_rows = None
         self._effect_baseline_details = None
         self._effect_baseline_applies = []
+        # Exact prospective-vs-intended differences the user
+        # confirmed at validate, handed to the backstop
+        # (Proposal 0043 stage 2); reset on every validate.
+        self._confirmed_differences = ()
         self._next_identity = 0
         # Course details state (Proposal 0037): one value beside
         # the title, seeded at open, default for a fresh course.
@@ -819,6 +823,40 @@ class CourseBuilder:
         else:
             self._clear_effect_baseline()
         self._update_heading_and_save_button()
+
+    def _reload_confirmed_save(self, data):
+        """Re-read a just-saved file into the queue.
+
+        Only after a confirmed reading difference
+        (Proposal 0043 stage 2, PR #437 panel): the saved
+        reading is then not the queue that was shown -- an
+        inert directive a reorder activated is a real
+        entry now, a lost entry is gone, a trimmed
+        difficulty reads as trimmed -- so the queue,
+        document, details, and title are re-seeded from
+        the exact bytes written, as opening the file
+        would seed them. Without this the activated entry
+        stayed invisible and moving the entry back made
+        it inert again with no prompt. Returns False,
+        leaving the queue as it was, if the bytes do not
+        re-read as a course; the write already succeeded,
+        so a re-read failure must not fail the save.
+        """
+        if not getattr(self, "_confirmed_differences", ()):
+            return False
+        try:
+            document, nodes = parse_course_document(data)
+        except (UnicodeError, ValueError):
+            return False
+        self._document = document
+        self._details = document.details
+        self.entries = resolve_course_entries(
+            nodes, self._library_rows())
+        self._last_removal = None
+        self._next_identity = max(
+            [node.entry_id for node in nodes], default=-1) + 1
+        self._set_title_programmatic(document.title)
+        return True
 
     def _detach_document(self):
         self._document = None
@@ -2515,7 +2553,8 @@ class CourseBuilder:
                 and getattr(self, "_effect_baseline", None) is not None:
             warning = effect_warning(
                 self._document, self.entries, self._effect_baseline,
-                getattr(self, "_details", None))
+                getattr(self, "_details", None),
+                title=self._title_text())
             if warning is not None:
                 # First among confirms, so the four-line cap cannot
                 # hide it behind "and N more" (Proposal 0036).
@@ -2830,14 +2869,26 @@ class CourseBuilder:
         a stated decision), an unsafe edited title, unsafe concrete
         entries. Opened entries and an unedited title are exempt —
         their text already sits in a file the game reads. The
-        mixed-type, ambiguous, and effect confirmations fire only
-        when the entry sequence changed from the open/save baseline,
-        unless prompt_always (append, which writes into a file whose
-        contents it does not model). Append validation
-        (append=True) skips the restored-details check below:
-        appending never writes the details, so a leading-'#'
-        value that would block a save must not block it.
+        mixed-type, ambiguous, and baseline effect confirmations
+        fire only when the entry sequence changed from the
+        open/save baseline, unless prompt_always (append, which
+        writes into a file whose contents it does not model);
+        the prospective-vs-intended comparison (Proposal 0043
+        stage 2) runs on a title- or details-only save too, so
+        a difference such a save surfaces is confirmable here
+        rather than refused unconfirmably at the backstop, and
+        confirming it stores the exact difference list the
+        backstop checks. Append validation
+        (append=True) skips the restored-details check below
+        and the open document's effect warning entirely:
+        appending never writes the details or that file,
+        so a leading-'#' value or an inert trailing
+        directive in the open course that would prompt on
+        save must not block or prompt on append (PR #437
+        panel); the append candidate's own confirmation
+        covers the target file.
         """
+        self._confirmed_differences = ()
         error = None
         if not self.entries:
             error = "Add at least one chart to the course."
@@ -2885,7 +2936,31 @@ class CourseBuilder:
             messagebox.showerror("Course problem", error, parent=self.window)
             return False
 
-        if not prompt_always and not self._entries_changed():
+        entries_changed = self._entries_changed()
+        anyway = ("Append the charts anyway?" if append
+                  else "Save the course anyway?")
+        warning = None
+        if not append \
+                and getattr(self, "_document", None) is not None \
+                and getattr(self, "_effect_baseline", None) \
+                is not None:
+            warning = effect_warning(
+                self._document, self.entries,
+                self._effect_baseline,
+                getattr(self, "_details", None),
+                title=title if title is not None
+                else self._title_text(),
+                include_baseline=bool(
+                    prompt_always or entries_changed))
+        if not prompt_always and not entries_changed:
+            if warning is not None:
+                if not messagebox.askyesno(
+                        "Course effect changed",
+                        warning.message
+                        + "\n\nSave the course anyway?",
+                        parent=self.window):
+                    return False
+                self._confirmed_differences = warning.confirmed
             return True
 
         types = mixed_chart_types(self.entries)
@@ -2894,7 +2969,7 @@ class CourseBuilder:
                 "This course contains multiple chart types:\n\n" + "\n".join(types) +
                 "\n\nA .CRS entry stores the song and difficulty, not its specific chart type. "
                 "ITGmania may resolve an entry to a different chart type when the course is played.\n\n"
-                "Save the course anyway?"
+                + anyway
             )
             if not messagebox.askyesno("Mixed chart types", description, parent=self.window):
                 return False
@@ -2921,21 +2996,19 @@ class CourseBuilder:
                 "A .CRS entry stores the song and difficulty, not the chart type or which "
                 "Edit chart. More than one chart in the library matches each of these "
                 "entries, so the entry does not say which chart was picked:\n\n" + listing +
-                "\n\nSave the course anyway?"
+                "\n\n" + anyway
             )
             if not messagebox.askyesno("Ambiguous chart entries", description, parent=self.window):
                 return False
 
-        if getattr(self, "_document", None) is not None \
-                and getattr(self, "_effect_baseline", None) is not None:
-            warning = effect_warning(
-                self._document, self.entries, self._effect_baseline,
-                getattr(self, "_details", None))
-            if warning is not None and not messagebox.askyesno(
+        if warning is not None:
+            if not messagebox.askyesno(
                     "Course effect changed",
-                    warning.message + "\n\nSave the course anyway?",
+                    warning.message
+                    + "\n\nSave the course anyway?",
                     parent=self.window):
                 return False
+            self._confirmed_differences = warning.confirmed
         return True
 
     def _title_changed(self, title):
@@ -4110,7 +4183,9 @@ class CourseBuilder:
         refusal = verify_course_write(
             data, getattr(self, "_document", None),
             self.entries, title,
-            getattr(self, "_details", None))
+            getattr(self, "_details", None),
+            confirmed=getattr(
+                self, "_confirmed_differences", ()))
         if refusal is not None:
             messagebox.showerror(
                 "Could not save course", refusal,
@@ -4122,6 +4197,7 @@ class CourseBuilder:
             messagebox.showerror(
                 "Could not save course", str(exc), parent=self.window)
             return
+        self._reload_confirmed_save(data)
         self._assign_queue_ids()
         self._rebaseline(data, path)
         self.refresh_queue()
@@ -4201,7 +4277,9 @@ class CourseBuilder:
         refusal = verify_course_write(
             data, getattr(self, "_document", None),
             self.entries, title,
-            getattr(self, "_details", None))
+            getattr(self, "_details", None),
+            confirmed=getattr(
+                self, "_confirmed_differences", ()))
         if refusal is not None:
             messagebox.showerror(
                 "Could not save course", refusal,
@@ -4222,10 +4300,12 @@ class CourseBuilder:
         self._cancel_title_debounce()
         self._queue_held = False
         clear_error = ""
-        if getattr(self, "_document", None) is None:
+        was_fresh = getattr(self, "_document", None) is None
+        if was_fresh:
             clear_error = self._explicit_clear_queue()
         folded = False
-        if getattr(self, "_document", None) is None:
+        reloaded = self._reload_confirmed_save(data)
+        if was_fresh and not reloaded:
             document, _nodes = parse_course_document(data)
             self._document = document
             # Save-new position-0 fold (Proposal 0038): the
@@ -4314,7 +4394,9 @@ class CourseBuilder:
             getattr(self, "_details", CourseDetails())
             != CourseDetails()
             or document_has_anchored_gain(
-                getattr(self, "_document", None)))
+                getattr(self, "_document", None),
+                self.entries, self._title_text(),
+                getattr(self, "_details", None)))
         if details_lost:
             if not messagebox.askyesno(
                     "Details will not be appended",
@@ -4334,29 +4416,95 @@ class CourseBuilder:
             messagebox.showerror("Could not read course", str(exc), parent=self.window)
             return
         try:
-            addition = course_append_bytes(existing, course_song_lines(self.entries))
+            # Prospective output (Proposal 0043 stage 2):
+            # the candidate object carries the exact
+            # addition bytes and any activation the append
+            # would cause; confirmation is asked against
+            # it, and that same addition -- never rebuilt
+            # or reserialized -- is what is verified and
+            # written. Declining discards it.
+            candidate = course_append_candidate(
+                existing, self.entries)
         except UnicodeError as exc:
-            messagebox.showerror("Could not read course", f"The course could not be read as UTF-8.\n\n{exc}",
-                                 parent=self.window)
+            messagebox.showerror(
+                "Could not read course",
+                "The course could not be read as "
+                f"UTF-8.\n\n{exc}",
+                parent=self.window)
             return
         except ValueError as exc:
             title = "Cannot append safely" if "ends with #" in str(exc) else "Not a readable course"
             messagebox.showwarning(title, str(exc), parent=self.window)
             return
-
+        if candidate.confirmation is not None and \
+                not messagebox.askyesno(
+                    "Course reading would change",
+                    candidate.confirmation
+                    + "\n\nAppend the charts anyway?",
+                    parent=self.window):
+            return
+        addition = candidate.addition
         refusal = verify_course_append(
-            existing, addition, self.entries)
+            existing, addition, list(candidate.rows),
+            confirmed=candidate.confirmed)
         if refusal is not None:
             messagebox.showwarning(
                 "Cannot append safely", refusal,
                 parent=self.window)
             return
+        # The candidate was confirmed against the bytes
+        # read above; if the target changed during the
+        # dialogs, appending the stale candidate onto it
+        # would write a reading nobody confirmed
+        # (PR #437 panel). Re-read and require exact
+        # equality, aborting to retry rather than
+        # silently appending onto a different file. The
+        # final check and the append share one handle
+        # (PR #437 Revision 1 panel): closing and
+        # reopening by path would let the path resolve
+        # to a different file between the comparison and
+        # the write. One handle narrows that race -- the
+        # bytes compared are the bytes of the file the
+        # addition lands in -- but without locking it
+        # cannot exclude a concurrent writer changing
+        # that same file between the read and the write.
         try:
-            with open(path, "ab") as handle:
-                handle.write(addition)
+            handle = open(path, "r+b")
         except OSError as exc:
-            messagebox.showerror("Could not append to course", str(exc), parent=self.window)
+            # Opening read/write is the append attempt
+            # itself: a read-only target fails here, where
+            # the old separate append open reported it.
+            messagebox.showerror(
+                "Could not append to course", str(exc),
+                parent=self.window)
             return
+        with handle:
+            try:
+                current = handle.read()
+            except OSError as exc:
+                messagebox.showerror(
+                    "Could not read course", str(exc),
+                    parent=self.window)
+                return
+            if current != existing:
+                messagebox.showwarning(
+                    "Course changed on disk",
+                    f"{os.path.basename(path)} changed on "
+                    "disk while the append was being "
+                    "confirmed, so nothing was appended. "
+                    "Append again to confirm against the "
+                    "current file.",
+                    parent=self.window)
+                return
+            try:
+                handle.seek(0, os.SEEK_END)
+                handle.write(addition)
+                handle.flush()
+            except OSError as exc:
+                messagebox.showerror(
+                    "Could not append to course", str(exc),
+                    parent=self.window)
+                return
 
         self._status.set(f"Appended {len(self.entries)} charts to {path}")
         # Append consumes nothing and reports nothing for an

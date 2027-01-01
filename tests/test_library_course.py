@@ -6,6 +6,39 @@ from collections import namedtuple
 from itgmania_library import library_course as data
 
 
+def _partition_text(document, nodes):
+    """The partition pieces concatenated in file order.
+
+    Anchored segments and prefix chunks carry their source
+    offset; entry raw/suffix pieces fill the gaps between
+    them in entry order. Asserting this equals the input
+    pins the exact byte sequence, where a length sum
+    alone would pass a partition that duplicated one
+    piece and dropped another of the same length
+    (PR #437 panel).
+    """
+    known = [(segment.order, segment.text)
+             for segment in document.anchored]
+    for node in nodes:
+        known.extend(node.prefix)
+    known.sort(key=lambda piece: piece[0])
+    pieces = []
+    cursor = 0
+    entries = iter(nodes)
+    for offset, text in known:
+        while cursor < offset:
+            node = next(entries)
+            pieces.append(node.raw)
+            pieces.append(node.suffix)
+            cursor += len(node.raw) + len(node.suffix)
+        pieces.append(text)
+        cursor += len(text)
+    for node in entries:
+        pieces.append(node.raw)
+        pieces.append(node.suffix)
+    return "".join(pieces)
+
+
 class CourseModelTests(unittest.TestCase):
     def test_course_song_line_formats_path_and_difficulty(self):
         self.assertEqual(
@@ -572,14 +605,9 @@ class CourseDocumentRoundTripTests(unittest.TestCase):
                b"#GAINSECONDS:60;\n#SONG:Pack/Alpha:Hard:; // a\n"
                b"#LIVES:4;\n#SONG:Pack/Beta:Medium:;\n#UNKNOWN:z;\n")
         document, nodes = data.parse_course_document(raw)
-        pieces = [segment.text for segment in document.anchored]
-        for node in nodes:
-            pieces.extend(chunk for _order, chunk in node.prefix)
-            pieces.append(node.raw)
-            pieces.append(node.suffix)
         self.assertEqual(
-            sum(len(piece) for piece in pieces),
-            len(raw.decode("utf-8")))
+            _partition_text(document, nodes),
+            raw.decode("utf-8"))
 
     def test_non_utf8_and_missing_course_are_refused(self):
         with self.assertRaises(UnicodeDecodeError):
@@ -3930,16 +3958,13 @@ class ScannerFidelityStage1Tests(unittest.TestCase):
         document, rows = self.open(raw)
         self.assertEqual(self.serialize(document, rows), raw)
         # Partition reassembly: anchored segments, prefix
-        # chunks, raw, and suffix account for every byte.
-        pieces = [segment.text for segment in document.anchored]
-        for row in rows:
-            node = row["_course_entry"]
-            pieces.extend(chunk for _order, chunk in node.prefix)
-            pieces.append(node.raw)
-            pieces.append(node.suffix)
+        # chunks, raw, and suffix concatenate to the exact
+        # input byte sequence, in file order.
         self.assertEqual(
-            sum(len(piece) for piece in pieces),
-            len(raw.decode("utf-8")))
+            _partition_text(
+                document,
+                [row["_course_entry"] for row in rows]),
+            raw.decode("utf-8").removeprefix("\ufeff"))
         return document, rows
 
     def test_five_shapes_read_as_the_game_reads(self):
@@ -4817,9 +4842,10 @@ class ScannerFidelityStage1Tests(unittest.TestCase):
         # trimming the last parameter), kept in the test so
         # the targeted scanner's fidelity claim is measured
         # rather than asserted. Agreement corpus first;
-        # the section 4.4 bound family and stage 1's
-        # colon-less shapes are enumerated asserted
-        # divergences with their exact shapes.
+        # the section 4.4 bound family is enumerated as
+        # asserted divergences with its exact shapes;
+        # stage 2's colon-less shapes are in the agreement
+        # corpus.
         def engine(text):
             values = []
             index = 0
@@ -4839,7 +4865,11 @@ class ScannerFidelityStage1Tests(unittest.TestCase):
                 index += 1
                 params = []
                 current = ""
-                field_blank = False
+                # The opening '#' adds nothing to the
+                # buffer, so the field starts blank and a
+                # second '#' there starts a new value
+                # ('##COURSE', PR #437 Revision 1 panel).
+                field_blank = True
                 in_comment = False
                 while index < length:
                     char = text[index]
@@ -4910,17 +4940,89 @@ class ScannerFidelityStage1Tests(unittest.TestCase):
                     f"#{name}:{field}:Hard:;\n")
             agreement.append(f"#{name};\n#SONG:Pack/Beta:Hard:;\n")
             agreement.append(f"#{name}:a:b:c;\n")
+        # Colon-less shapes (stage 2): recovery, bare EOF,
+        # and comment-to-EOF agree, for unknown names too,
+        # where the name starts at a clean boundary -- the
+        # game is not already inside an unknown value.
+        # Inside one, the name is part of that value and
+        # neither reader sees it (PR #437 panel), pinned
+        # below on the recognised names, since the
+        # transcription also keeps the unknown directive
+        # itself where the scanner drops it.
+        for name in ("SONG", "SONGSELECT", "COURSE", "LIVES",
+                     "GAINSECONDS", "MODS", "FOO"):
+            agreement.append(
+                f"#{name}\n#SONG:Pack/Beta:Hard:;\n")
+            agreement.append(
+                f"#{name} \t\r\n//note\n\n"
+                "#SONG:Pack/Beta:Hard:;\n")
+            agreement.append(f"#{name}")
+            agreement.append(f"#{name}//note")
+            agreement.append(
+                f"#{name}//note\n#SONG:Pack/Beta:Hard:;\n")
         for text in agreement:
             with self.subTest(text=text):
                 self.assertEqual(scanned(text), engine(text))
+        recognised = {"SONG", "SONGSELECT", "COURSE",
+                      "LIVES"}
+        # A doubled '#': the first opens a value with an
+        # empty name parameter, which the scanner drops
+        # as it drops every unknown directive, and the
+        # second starts the real directive -- colon-less
+        # recovery included. Inside a non-blank unknown
+        # field the second '#' is field text and the
+        # name stays hidden, in both readers.
+        for text in (
+                "##COURSE\n#SONG:Pack/Beta:Hard:;\n",
+                "#COURSE:T;\n##COURSE\n"
+                "#SONG:Pack/Beta:Hard:;\n",
+                "# #LIVES\n#SONG:Pack/Beta:Hard:;\n",
+                "x##MODS\n#SONG:Pack/Beta:Hard:;\n",
+                ":##SONG\n#SONG:Pack/Beta:Hard:;\n",
+                "###LIVES:4;\n#SONG:Pack/Beta:Hard:;\n",
+                "#NOTE old ##COURSE\n"
+                "#SONG:Pack/Beta:Hard:;\n",
+                "#NOTE old\n##COURSE\n"
+                "#SONG:Pack/Beta:Hard:;\n"):
+            with self.subTest(text=text):
+                self.assertEqual(
+                    scanned(text),
+                    [value for value in engine(text)
+                     if value[0] in recognised
+                     or value[0] == "MODS"])
+        # A colon-less name inside an earlier unrecognised
+        # '#...' field is part of that unknown value in
+        # both readers; a line break or ':' before it
+        # recovery-closes the unknown value and both
+        # recognise it.
+        for text in (
+                "#NOTE old #COURSE\n"
+                "#SONG:Pack/Beta:Hard:;\n",
+                "#NOTE no #LIVES\n"
+                "#SONG:Pack/Beta:Hard:;\n",
+                "#NOTE x #SONGSELECT",
+                "#NOTE old\n#COURSE\n"
+                "#SONG:Pack/Beta:Hard:;\n",
+                "#NOTE old: #COURSE\n"
+                "#SONG:Pack/Beta:Hard:;\n"):
+            with self.subTest(text=text):
+                self.assertEqual(
+                    scanned(text),
+                    [value for value in engine(text)
+                     if value[0] in recognised])
         # Asserted divergences: the outside-value bound
-        # family, plus colon-less shapes stage 2 will move
-        # into the agreement corpus.
+        # family. The four colon-less near-misses differ
+        # only in that the transcription keeps the unknown
+        # directive the untrimmed name parameter reads as,
+        # where the scanner drops it -- the trailing-space
+        # and trailing-break shapes swallow nothing, as
+        # nothing follows them; the other two swallow the
+        # song in the game and load it here.
         divergences = [
-            # Colon-less recovery and bare EOF (stage 2).
-            "#SONGSELECT\n#SONG:Pack/Beta:Hard:;\n",
-            "#SONGSELECT",
-            "#SONGSELECT//note",
+            "#SONGSELECT foo\n#SONG:Pack/Beta:Hard:;\n",
+            "#SONGSELECT ",
+            "#SONGSELECT\n",
+            "#SONGSELECT\\\n#SONG:Pack/Beta:Hard:;\n",
             # Outside a value: no unescaping there.
             "\\#SONG:Pack/Beta:Hard:;\n",
             "#SONG#SONG:Pack/Beta:Hard:;\n",
@@ -4931,3 +5033,813 @@ class ScannerFidelityStage1Tests(unittest.TestCase):
         for text in divergences:
             with self.subTest(text=text):
                 self.assertNotEqual(scanned(text), engine(text))
+
+
+class ScannerFidelityStage2Tests(unittest.TestCase):
+    """Proposal 0043 stage 2: general colon-less recovery
+    and its rescanning, snapshot, warning, and append
+    consumers."""
+
+    def open(self, raw, library=()):
+        document, nodes = data.parse_course_document(raw)
+        return document, data.resolve_course_entries(
+            nodes, list(library))
+
+    def classes(self, rows):
+        return [row["_course_entry"].classification
+                for row in rows]
+
+    def serialize(self, document, rows, title=None, details=None):
+        return data.serialize_course_document(
+            document, rows,
+            document.title if title is None else title,
+            document.details if details is None else details)
+
+    def verify(self, document, rows, title=None, details=None,
+               confirmed=()):
+        title = document.title if title is None else title
+        details = document.details if details is None else details
+        out = self.serialize(document, rows, title, details)
+        return out, data.verify_course_write(
+            out, document, rows, title, details,
+            confirmed=confirmed)
+
+    def assert_round_trip(self, raw, library=()):
+        document, rows = self.open(raw, library)
+        self.assertEqual(self.serialize(document, rows), raw)
+        self.assertEqual(
+            _partition_text(
+                document,
+                [row["_course_entry"] for row in rows]),
+            raw.decode("utf-8").removeprefix("\ufeff"))
+        return document, rows
+
+    def test_colon_less_fixture_table(self):
+        # Recovery shapes: spaces, tabs, comment, CR, CRLF,
+        # comment-terminating newline, blank lines and
+        # multiple comments, unrecognised following '#'.
+        recoveries = [
+            b"#SONGSELECT\n#SONG:Pack/Alpha:Hard:;\n",
+            b"#SONGSELECT \t \n#SONG:Pack/Alpha:Hard:;\n",
+            b"#SONGSELECT //note\n#SONG:Pack/Alpha:Hard:;\n",
+            b"#SONGSELECT//note\n#SONG:Pack/Alpha:Hard:;\n",
+            b"#SONGSELECT\r#SONG:Pack/Alpha:Hard:;\n",
+            b"#SONGSELECT\r\n#SONG:Pack/Alpha:Hard:;\n",
+            b"#SONGSELECT\n\n//one\n//two\n"
+            b"#SONG:Pack/Alpha:Hard:;\n",
+            b"#SONGSELECT\n#foo bar\n"
+            b"#SONG:Pack/Alpha:Hard:;\n",
+        ]
+        for tail in recoveries:
+            with self.subTest(tail=tail):
+                _document, rows = self.assert_round_trip(
+                    b"#COURSE:T;\n" + tail)
+                self.assertEqual(self.classes(rows)[0], "criteria")
+                self.assertEqual(
+                    rows[-1]["_course_entry"].path, "Pack/Alpha")
+        # Bare EOF and comment-to-EOF load; the terminated
+        # shape is unchanged.
+        for tail in (b"#SONGSELECT", b"#SONGSELECT//note",
+                     b"#SONGSELECT;\n"):
+            with self.subTest(tail=tail):
+                _document, rows = self.assert_round_trip(
+                    b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+                    + tail)
+                self.assertEqual(
+                    self.classes(rows), ["unresolved", "criteria"])
+        # Near-misses do not load, as in the game.
+        near_misses = [
+            # Name parameter untrimmed in the middle.
+            (b"#SONGSELECT foo\n#SONG:Pack/Alpha:Hard:;\n", 1),
+            # One line: no line break, no recovery; the song
+            # still loads here (the outside-value bound).
+            (b"#SONGSELECT #SONG:Pack/Alpha:Hard:;\n", 1),
+            # Escaped line break leaves a backslash in the
+            # trimmed name.
+            (b"#SONGSELECT\\\n#SONG:Pack/Alpha:Hard:;\n", 1),
+            (b"#SONG :Pack/Alpha:Hard:;\n"
+             b"#SONG:Pack/Beta:Medium:;\n", 1),
+        ]
+        for tail, entries in near_misses:
+            with self.subTest(tail=tail):
+                _document, rows = self.assert_round_trip(
+                    b"#COURSE:T;\n" + tail)
+                self.assertEqual(len(rows), entries)
+                self.assertNotIn("criteria", self.classes(rows))
+        # Trailing space or line break at EOF does not load:
+        # nothing trims the name parameter there.
+        for tail in (b"#SONGSELECT ", b"#SONGSELECT\n",
+                     b"#SONGSELECT //note"):
+            with self.subTest(tail=tail):
+                _document, rows = self.assert_round_trip(
+                    b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+                    + tail)
+                self.assertEqual(self.classes(rows), ["unresolved"])
+
+    def test_colon_less_consumers_general(self):
+        # Q2 general: lives/title/gain/description
+        # occurrences, rewrite inserting the colon directly
+        # after the name; colon-less #METER still ignored;
+        # colon-less #SONG is invalid-entry, no special case.
+        document, rows = self.assert_round_trip(
+            b"#COURSE:T;\n#LIVES //note\n"
+            b"#SONG:Pack/Alpha:Hard:;\n")
+        self.assertEqual(document.details.lives, 0)
+        out, refusal = self.verify(
+            document, rows,
+            details=dataclasses.replace(
+                document.details, lives=3))
+        self.assertIsNone(refusal)
+        self.assertIn(b"#LIVES:3; //note\n", out)
+        document, rows = self.assert_round_trip(
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+            b"#LIVES//note:")
+        out, refusal = self.verify(
+            document, rows,
+            details=dataclasses.replace(
+                document.details, lives=3))
+        self.assertIsNone(refusal)
+        self.assertTrue(out.endswith(b"#LIVES:3;//note:"))
+        document, rows = self.assert_round_trip(
+            b"#COURSE //note\n#SONG:Pack/Alpha:Hard:;\n")
+        self.assertEqual(document.title, "")
+        out, refusal = self.verify(document, rows, title="New")
+        self.assertIsNone(refusal)
+        self.assertEqual(
+            out, b"#COURSE:New; //note\n"
+                 b"#SONG:Pack/Alpha:Hard:;\n")
+        document, rows = self.assert_round_trip(
+            b"#COURSE:T;\n#GAINSECONDS\n"
+            b"#SONG:Pack/Alpha:Hard:;\n")
+        self.assertEqual(document.details.gain, 0.0)
+        self.assertTrue(data.document_has_anchored_gain(
+            document, rows, document.title, document.details))
+        out, refusal = self.verify(
+            document, rows,
+            details=dataclasses.replace(
+                document.details, gain=30.0))
+        self.assertIsNone(refusal)
+        self.assertIn(b"#GAINSECONDS:30;\n", out)
+        document, rows = self.assert_round_trip(
+            b"#COURSE:T;\n#DESCRIPTION\n"
+            b"#SONG:Pack/Alpha:Hard:;\n")
+        out, refusal = self.verify(
+            document, rows,
+            details=dataclasses.replace(
+                document.details, description="Hi"))
+        self.assertIsNone(refusal)
+        self.assertIn(b"#DESCRIPTION:Hi;\n", out)
+        document, _rows = self.assert_round_trip(
+            b"#COURSE:T;\n#METER\n#SONG:Pack/Alpha:Hard:;\n")
+        self.assertIsNone(document.details.meter)
+        self.assertEqual(document.occurrences, ())
+        _document, rows = self.assert_round_trip(
+            b"#COURSE:T;\n#SONG //note: x\n"
+            b"#SONG:Pack/Alpha:Hard:;\n")
+        self.assertEqual(
+            self.classes(rows), ["invalid-entry", "unresolved"])
+
+    def test_criteria_recovery_parse_resolve_duplicate(self):
+        document, rows = self.assert_round_trip(
+            b"#COURSE:T;\n#SONGSELECT //note\n"
+            b"#SONG:Pack/Alpha:Hard:;\n")
+        self.assertEqual(self.classes(rows)[0], "criteria")
+        copy = dict(rows[0])
+        copy["_course_entry"] = dataclasses.replace(
+            rows[0]["_course_entry"], entry_id=99,
+            following_hash=None, generated=True,
+            classification=data.criteria_classification(
+                rows[0]["_course_entry"].raw,
+                closed_by_hash=True),
+            closed_by_hash=True)
+        self.assertEqual(
+            copy["_course_entry"].classification, "criteria")
+        edited = [rows[0], copy] + rows[1:]
+        out, refusal = self.verify(document, edited)
+        self.assertIsNone(refusal)
+        self.assertEqual(
+            out,
+            b"#COURSE:T;\n#SONGSELECT //note\n"
+            b"#SONGSELECT //note\n#SONG:Pack/Alpha:Hard:;\n")
+
+    def test_snapshot_colon_less_and_mods(self):
+        # Colon-less lives/gain reset a prior value in the
+        # joined-output snapshot.
+        document, rows = self.open(
+            b"#COURSE:T;\n#LIVES:4;\n#SONG:Pack/Alpha:Hard:;\n"
+            b"#LIVES\n#SONG:Pack/Beta:Medium:;\n", _library())
+        _snapshot, course_type = data.effect_snapshot(
+            document, rows)
+        self.assertEqual(course_type, "Nonstop")
+        document, rows = self.open(
+            b"#COURSE:T;\n#GAINSECONDS:30;\n"
+            b"#SONG:Pack/Alpha:Hard:;\n#GAINSECONDS\n"
+            b"#SONG:Pack/Beta:Medium:;\n", _library())
+        snapshot, course_type = data.effect_snapshot(
+            document, rows)
+        self.assertEqual(snapshot[("entry", 0)][0], 30.0)
+        self.assertEqual(snapshot[("entry", 1)][0], 0.0)
+        self.assertEqual(course_type, "Survival")
+        # Pending mods are consumed by a criteria entry and
+        # pass through invalid and unresolved entries.
+        document, rows = self.open(
+            b"#COURSE:T;\n#MODS:TIME=1:LEN=2:MODS=x;\n"
+            b"#SONGSELECT\n#SONG:Pack/Alpha:Hard:;\n",
+            _library())
+        snapshot, _type = data.effect_snapshot(document, rows)
+        self.assertNotEqual(snapshot[("entry", 0)][1], ())
+        self.assertEqual(snapshot[("entry", 1)][1], ())
+        document, rows = self.open(
+            b"#COURSE:T;\n#MODS:TIME=1:LEN=2:MODS=x;\n"
+            b"#SONG\n#SONG:Pack/Missing:Hard:;\n"
+            b"#SONG:Pack/Alpha:Hard:;\n", _library())
+        snapshot, _type = data.effect_snapshot(document, rows)
+        self.assertNotEqual(snapshot[("entry", 2)][1], ())
+        # Every all-empty #MODS shape contributes no pending
+        # attack and no effect difference on reorder, while
+        # staying preserved text.
+        for mods in (b"#MODS\n", b"#MODS;\n", b"#MODS:;\n",
+                     b"#MODS::;\n"):
+            with self.subTest(mods=mods):
+                document, rows = self.assert_round_trip(
+                    b"#COURSE:T;\n" + mods
+                    + b"#SONG:Pack/Alpha:Hard:;\n"
+                      b"#SONG:Pack/Beta:Medium:;\n")
+                baseline = data.effect_snapshot(document, rows)
+                edited = list(reversed(rows))
+                self.assertEqual(
+                    data.effect_snapshot(document, edited)[0]
+                    [("entry", 0)][1], ())
+                self.assertIsNone(data.effect_warning(
+                    document, edited, baseline))
+                self.assertIn(mods, self.serialize(
+                    document, edited))
+
+    def test_delete_after_bare_directive_repairs(self):
+        # Deleting the song after a bare #LIVES: the repair
+        # terminates it after its name, lives/course type
+        # are preserved, and no warning fires.
+        document, rows = self.open(
+            b"#COURSE:T;\n#LIVES:4;\n#SONG:Pack/Alpha:Hard:;\n"
+            b"#LIVES\n#SONG:Pack/Beta:Medium:;\n", _library())
+        baseline = data.effect_snapshot(document, rows)
+        edited = rows[:1]
+        out, refusal = self.verify(document, edited)
+        self.assertIsNone(refusal)
+        self.assertTrue(out.endswith(b"#LIVES;\n"))
+        self.assertEqual(
+            data.effect_snapshot(document, edited)[1],
+            baseline[1])
+        self.assertIsNone(data.effect_warning(
+            document, edited, baseline))
+        # Deleting either song around a bare #COURSE
+        # reopens as a readable empty title.
+        document, rows = self.open(
+            b"#SONG:Pack/Alpha:Hard:;\n#COURSE\n"
+            b"#SONG:Pack/Beta:Medium:;\n")
+        for edited in (rows[:1], rows[1:]):
+            out, refusal = self.verify(document, edited)
+            self.assertIsNone(refusal)
+            reparsed, _nodes = data.parse_course_document(out)
+            self.assertEqual(reparsed.title, "")
+            self.assertIn(b"#COURSE;\n", out)
+
+    def test_reorder_activation_warning_and_confirmation(self):
+        # An inert trailing #SONGSELECT in an entry's suffix
+        # activates on reorder: the joined snapshot shows
+        # the extra record, the warning names it against
+        # the intended reading, confirming authorises
+        # exactly it at the backstop.
+        document, rows = self.open(
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+            b"#SONG:Pack/Beta:Medium:; #SONGSELECT\n",
+            _library())
+        baseline = data.effect_snapshot(document, rows)
+        edited = list(reversed(rows))
+        snapshot, _type = data.effect_snapshot(document, edited)
+        self.assertTrue(any(
+            identity[0] == "extra" for identity in snapshot))
+        warning = data.effect_warning(document, edited, baseline)
+        self.assertIsNotNone(warning)
+        self.assertIn(
+            "An extra criteria entry would appear",
+            warning.message)
+        _out, refusal = self.verify(document, edited)
+        self.assertIsNotNone(refusal)
+        _out, refusal = self.verify(
+            document, edited, confirmed=warning.confirmed)
+        self.assertIsNone(refusal)
+        # An unlisted difference still refuses: confirming
+        # the extra entry does not authorise a changed
+        # title value in the same write.
+        out = self.serialize(document, edited, title="New")
+        refusal = data.verify_course_write(
+            out.replace(b"#COURSE:New;", b"#COURSE:Other;"),
+            document, edited, "New", document.details,
+            confirmed=warning.confirmed)
+        self.assertIsNotNone(refusal)
+        # Inert #LIVES activation names the reset and the
+        # course-type change.
+        document, rows = self.open(
+            b"#COURSE:T;\n#LIVES:4;\n#SONG:Pack/Alpha:Hard:;\n"
+            b"#SONG:Pack/Beta:Medium:; #LIVES\n", _library())
+        baseline = data.effect_snapshot(document, rows)
+        warning = data.effect_warning(
+            document, list(reversed(rows)), baseline)
+        self.assertIn("reset lives to 0", warning.message)
+        self.assertIn(
+            "Course type changed from Oni to Nonstop",
+            warning.message)
+
+    def test_deliberate_edits_raise_no_new_warning(self):
+        document, rows = self.open(
+            b"#COURSE:T;\n#LIVES:4;\n#SONG:Pack/Alpha:Hard:;\n"
+            b"#SONG:Pack/Beta:Medium:;\n", _library())
+        baseline = data.effect_snapshot(document, rows)
+        added = {"Course path": "Pack/Gamma",
+                 "Difficulty": "Hard", "Pack": "Pack",
+                 "Title": "Gamma", "Type": "", "Meter": "",
+                 "Time": ""}
+        self.assertIsNone(data.effect_warning(
+            document, rows + [added], baseline))
+        self.assertIsNone(data.effect_warning(
+            document, rows[:1], baseline))
+        self.assertIsNone(data.effect_warning(
+            document, rows, baseline, title="New"))
+        self.assertIsNone(data.effect_warning(
+            document, rows, baseline,
+            dataclasses.replace(document.details, lives=3)))
+        # A delete that changes gain/course type still
+        # fires the retained baseline warning.
+        document, rows = self.open(
+            b"#COURSE:T;\n#GAINSECONDS:30;\n"
+            b"#SONG:Pack/Alpha:Hard:;\n"
+            b"#GAINSECONDS:0;\n#SONG:Pack/Beta:Medium:;\n",
+            _library())
+        baseline = data.effect_snapshot(document, rows)
+        warning = data.effect_warning(
+            document, list(reversed(rows)), baseline)
+        self.assertIsNotNone(warning)
+        self.assertIn("Time bonus changed", warning.message)
+
+    def test_free_text_difference_is_confirmable(self):
+        # Stage 1 refused this at the backstop; stage 2
+        # surfaces it for confirmation on the exact list.
+        document, rows = self.open(
+            b"#SONG:Pack/Alpha:Hard:;\n#COURSE:Title\\\n"
+            b"#SONG:Pack/Beta:Medium:;\n")
+        baseline = data.effect_snapshot(document, rows)
+        edited = rows[:1]
+        warning = data.effect_warning(document, edited, baseline)
+        self.assertIsNotNone(warning)
+        self.assertIn("course title (#COURSE)", warning.message)
+        _out, refusal = self.verify(document, edited)
+        self.assertIsNotNone(refusal)
+        _out, refusal = self.verify(
+            document, edited, confirmed=warning.confirmed)
+        self.assertIsNone(refusal)
+
+    def test_third_field_bare_song_preserves_comment(self):
+        document, rows = self.open(
+            b"#COURSE:T;\n#SONG //keep me\n"
+            b"#SONG:Pack/Alpha:Hard:;\n")
+        node = rows[0]["_course_entry"]
+        settings = dataclasses.replace(
+            node.parsed_settings, secret="show")
+        result = data._rewrite_third_field(node, settings)
+        self.assertIn("//keep me", result)
+        self.assertTrue(
+            data._third_field_matches(
+                result, settings, ("//keep me",)))
+        self.assertFalse(
+            data._third_field_matches(
+                "#SONG:::showcourse;", settings,
+                ("//keep me",)))
+        edited = [dict(rows[0], _entry_settings=settings),
+                  rows[1]]
+        _out, refusal = self.verify(document, edited)
+        self.assertIsNone(refusal)
+
+    def test_append_activation_confirmation(self):
+        added = [{"Course path": "Pack/Gamma",
+                  "Difficulty": "Hard"}]
+        existing = (b"#COURSE:T;\n#LIVES:4;\n"
+                    b"#SONG:Pack/Alpha:Hard:;\n#LIVES\n")
+        candidate = data.course_append_candidate(existing, added)
+        self.assertEqual(
+            candidate.confirmation,
+            "Appending would change how the game reads the "
+            "existing course: a trailing #LIVES directive "
+            "would become active and reset lives to 0. "
+            "Course type would change from Oni to Nonstop.")
+        self.assertEqual(
+            candidate.candidate, existing + candidate.addition)
+        self.assertIsNone(data.verify_course_append(
+            existing, candidate.addition, added,
+            confirmed=candidate.confirmed))
+        self.assertIsNotNone(data.verify_course_append(
+            existing, candidate.addition, added))
+        # A trailing bare #DESCRIPTION clearing a real
+        # description activates on the same terms; a bare
+        # #REPEAT (no yes), a bare #DESCRIPTION with
+        # nothing to clear, a bare #METER the game
+        # ignores, and a bare #MODS with no attacks change
+        # nothing and prompt for nothing (PR #437 panel).
+        candidate = data.course_append_candidate(
+            b"#COURSE:T;\n#DESCRIPTION:Keep;\n"
+            b"#SONG:Pack/Alpha:Hard:;\n#DESCRIPTION\n",
+            added)
+        self.assertIn(
+            "clear the description", candidate.confirmation)
+        for tail in (b"#DESCRIPTION\n", b"#REPEAT\n",
+                     b"#METER\n", b"#MODS\n",
+                     b"#GAINSECONDS\n"):
+            candidate = data.course_append_candidate(
+                b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n" + tail,
+                added)
+            self.assertIsNone(candidate.confirmation)
+        # The trailing colon-form risk refusal keeps
+        # precedence over activation confirmation.
+        with self.assertRaisesRegex(ValueError, "ends with"):
+            data.course_append_candidate(
+                b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+                b"#GAINSECONDS:30;\n#LIVES\n", added)
+
+    def test_append_eligibility_judged_pre_append(self):
+        added = [{"Course path": "Pack/Gamma",
+                  "Difficulty": "Hard"}]
+        # Ineligible before the append stays refused, even
+        # though the appended text would activate the bare
+        # trailing directive into eligibility.
+        for existing in (
+                b"#SONG:Pack/Alpha:Hard:;\n#COURSE\n",
+                b"#COURSE:T;\n#SONG\n",
+                b"#COURSE:T;\n#SONGSELECT\n"):
+            with self.subTest(existing=existing):
+                with self.assertRaisesRegex(
+                        ValueError, "#COURSE"):
+                    data.course_append_candidate(existing, added)
+        # Eligible through recognised colon-less directives:
+        # the append asks about the trailing activation,
+        # and confirming writes the confirmed candidate.
+        existing = (b"#COURSE\n#LIVES:4;\n"
+                    b"#SONG:Pack/Alpha:Hard:;\n#LIVES\n")
+        candidate = data.course_append_candidate(existing, added)
+        self.assertIn("reset lives to 0", candidate.confirmation)
+        self.assertEqual(
+            candidate.candidate,
+            existing + b"#SONG:Pack/Gamma:Hard:;\n")
+        existing = (b"#COURSE:T;\n#SONGSELECT\n"
+                    b"#SONG:Pack/Alpha:Hard:;\n")
+        candidate = data.course_append_candidate(existing, added)
+        self.assertIsNone(candidate.confirmation)
+        # A bare-EOF criteria entry counts as an entry and
+        # is terminated exactly as opened.
+        existing = b"#COURSE:T;\n#SONGSELECT"
+        candidate = data.course_append_candidate(existing, added)
+        self.assertIsNone(candidate.confirmation)
+        self.assertTrue(
+            candidate.candidate.startswith(
+                b"#COURSE:T;\n#SONGSELECT;\n"))
+
+    def test_append_trailing_risk_skips_dropped_entries(self):
+        # PR #437 panel: a colon-form #MODS or
+        # #GAINSECONDS before a dropped entry (bare #SONG,
+        # #SONG:;, #SONGSELECT:;) is still trailing -- the
+        # game drops that entry, so the appended chart
+        # would inherit the timed mods or time bonus
+        # silently if the dropped entry counted as last.
+        added = [{"Course path": "Pack/Gamma",
+                  "Difficulty": "Hard"}]
+        for mid in (b"#MODS:TIME=0:LEN=10:MODS=reverse;\n",
+                    b"#GAINSECONDS:30;\n"):
+            for tail in (b"#SONG", b"#SONG;\n", b"#SONG:;\n",
+                         b"#SONGSELECT:;\n"):
+                existing = (b"#COURSE:T;\n"
+                            b"#SONG:Pack/Alpha:Hard:;\n"
+                            + mid + tail)
+                with self.subTest(mid=mid, tail=tail):
+                    with self.assertRaisesRegex(
+                            ValueError, "ends with"):
+                        data.course_append_candidate(
+                            existing, added)
+        # A loadable criteria entry after the colon form
+        # consumes it: no trailing risk.
+        candidate = data.course_append_candidate(
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+            b"#MODS:TIME=0:LEN=10:MODS=reverse;\n"
+            b"#SONGSELECT", added)
+        self.assertIsNone(candidate.confirmation)
+
+    def test_colon_less_inside_unknown_value_not_recognised(self):
+        # PR #437 panel: '#NOTE old #COURSE' is one unknown
+        # value to the game; the app must not read a title,
+        # lives, or criteria entry out of it, and editing
+        # the real title must not write into it.
+        document, rows = self.assert_round_trip(
+            b"#COURSE:Real;\n#NOTE old #COURSE\n"
+            b"#SONG:Pack/Alpha:Hard:;\n")
+        self.assertEqual(document.title, "Real")
+        out = self.serialize(document, rows, title="New")
+        self.assertIn(b"#COURSE:New;", out)
+        self.assertIn(b"#NOTE old #COURSE\n", out)
+        self.assertNotIn(b"#COURSE:New", out.split(
+            b"#NOTE old ", 1)[1])
+        document, _rows = self.assert_round_trip(
+            b"#COURSE:T;\n#LIVES:4;\n#NOTE no #LIVES\n"
+            b"#SONG:Pack/Alpha:Hard:;\n")
+        self.assertEqual(document.details.lives, 4)
+        _document, rows = self.assert_round_trip(
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+            b"#NOTE x #SONGSELECT")
+        self.assertEqual(len(rows), 1)
+        # A line break or ':' before the name
+        # recovery-closes the unknown value, and the
+        # colon-less name is recognised, as in the game.
+        for raw in (b"#COURSE:Real;\n#NOTE old\n#COURSE\n"
+                    b"#SONG:Pack/Alpha:Hard:;\n",
+                    b"#COURSE:Real;\n#NOTE old: #COURSE\n"
+                    b"#SONG:Pack/Alpha:Hard:;\n"):
+            document, _rows = self.assert_round_trip(raw)
+            self.assertEqual(document.title, "")
+
+    def test_delete_bare_entry_keeps_comments_under_it(self):
+        # PR #437 panel: blank and comment lines under a
+        # bare entry are text between entries and travel
+        # with the following entry, as after the
+        # terminated shape; deleting the bare entry keeps
+        # them, and a reorder moves them with the
+        # following song, not with the bare entry.
+        document, rows = self.assert_round_trip(
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+            b"#SONGSELECT\n// keep me\n\n"
+            b"#SONG:Pack/Beta:Medium:;\n", _library())
+        kept = [rows[0], rows[2]]
+        self.assertEqual(
+            self.serialize(document, kept),
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+            b"// keep me\n\n#SONG:Pack/Beta:Medium:;\n")
+        moved = [rows[2], rows[1], rows[0]]
+        out = self.serialize(document, moved)
+        self.assertLess(
+            out.index(b"// keep me"),
+            out.index(b"#SONG:Pack/Beta"))
+        self.assertLess(
+            out.index(b"#SONG:Pack/Beta"),
+            out.index(b"#SONGSELECT"))
+        _out, refusal = self.verify(document, moved)
+        self.assertIsNone(refusal)
+
+    def test_confirmation_messages_name_real_change(self):
+        # PR #437 panel: the open-comment difficulty trim
+        # names the song, the chart consequence, and the
+        # ';'-before-the-comment remedy; a numeric
+        # criteria trim that changes nothing prompts for
+        # nothing; an activated bare #COURSE a later
+        # #COURSE:Final; overrides does not claim to
+        # clear the title.
+        added = [{"Course path": "Pack/Gamma",
+                  "Difficulty": "Hard"}]
+        candidate = data.course_append_candidate(
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard //note",
+            added)
+        self.assertIn(
+            "difficulty for 'Pack/Alpha'",
+            candidate.confirmation)
+        self.assertIn(
+            "falling back to a meter range",
+            candidate.confirmation)
+        self.assertIn(
+            "adding ';' before the comment",
+            candidate.confirmation)
+        candidate = data.course_append_candidate(
+            b"#COURSE:T;\n#SONGSELECT:METER=9 //note",
+            added)
+        self.assertIsNone(candidate.confirmation)
+        intended = [
+            data._intended_directive("COURSE", ["Src"]),
+            data._intended_directive(
+                "SONG", ["Pack/Alpha", "Hard", ""]),
+            data._intended_directive("COURSE", ["Final"]),
+        ]
+        differences = data._reading_differences(
+            intended,
+            "#COURSE:Src;\n#SONG:Pack/Alpha:Hard:;\n"
+            "#COURSE\n#COURSE:Final;\n")
+        self.assertEqual(differences, [])
+
+    def test_incomplete_confirmed_list_still_refuses(self):
+        # The confirmed list authorises exactly the
+        # differences it names: a prospective list that
+        # omits a difference the backstop sees -- here the
+        # write carries an entry the warning never saw,
+        # as a queue mutated during confirmation would
+        # produce -- refuses on the unlisted difference.
+        document, rows = self.open(
+            b"#COURSE:T;\n#SONG:Pack/Alpha:Hard:;\n"
+            b"#SONG:Pack/Beta:Medium:; #SONGSELECT\n",
+            _library())
+        baseline = data.effect_snapshot(document, rows)
+        edited = list(reversed(rows))
+        warning = data.effect_warning(
+            document, edited, baseline)
+        self.assertTrue(warning.confirmed)
+        added = {"Course path": "Pack/Gamma",
+                 "Difficulty": "Hard", "Pack": "Pack",
+                 "Title": "Gamma", "Type": "", "Meter": "",
+                 "Time": ""}
+        out = self.serialize(document, edited + [added])
+        refusal = data.verify_course_write(
+            out, document, edited, document.title,
+            document.details, confirmed=warning.confirmed)
+        self.assertIsNotNone(refusal)
+        # And dropping the one listed difference from the
+        # confirmed list refuses the same write.
+        out, refusal = self.verify(
+            document, edited, confirmed=())
+        self.assertIsNotNone(refusal)
+
+    def test_doubled_hash_recognises_second_directive(self):
+        # PR #437 Revision 1 panel: ReadBuf's first '#'
+        # only opens a value and adds nothing to its
+        # buffer, so a second '#' while the field is
+        # still blank starts the real directive. The
+        # title the game reads from '##COURSE' is the
+        # empty one, and renaming writes into that
+        # directive, not the earlier #COURSE:T;.
+        document, rows = self.assert_round_trip(
+            b"#COURSE:T;\n##COURSE\n"
+            b"#SONG:Pack/Alpha:Hard:;\n")
+        self.assertEqual(document.title, "")
+        out, refusal = self.verify(document, rows, title="New")
+        self.assertIsNone(refusal)
+        self.assertEqual(
+            out,
+            b"#COURSE:T;\n##COURSE:New;\n"
+            b"#SONG:Pack/Alpha:Hard:;\n")
+        for raw, title, lives, entries in (
+                (b"##COURSE\n#SONG:Pack/Alpha:Hard:;\n",
+                 "", 0, 1),
+                (b"#COURSE:T;\n# #LIVES\n"
+                 b"#SONG:Pack/Alpha:Hard:;\n", "T", 0, 1),
+                (b"#COURSE:T;\nx##MODS\n"
+                 b"#SONG:Pack/Alpha:Hard:;\n", "T", 0, 1),
+                (b"#COURSE:T;\n:##SONG\n"
+                 b"#SONG:Pack/Alpha:Hard:;\n", "T", 0, 2),
+                (b"#COURSE:T;\n###LIVES:4;\n"
+                 b"#SONG:Pack/Alpha:Hard:;\n", "T", 4, 1)):
+            with self.subTest(raw=raw):
+                document, rows = self.assert_round_trip(raw)
+                self.assertEqual(document.title, title)
+                self.assertEqual(document.details.lives, lives)
+                self.assertEqual(len(rows), entries)
+        # Inside a non-blank unknown field the second
+        # '#' is field text: the name stays hidden, as
+        # the single-'#' shape does (Revision 1).
+        document, _rows = self.assert_round_trip(
+            b"#COURSE:Real;\n#NOTE old ##COURSE\n"
+            b"#SONG:Pack/Alpha:Hard:;\n")
+        self.assertEqual(document.title, "Real")
+
+    def test_criteria_numeric_trim_load_drop_shapes(self):
+        # PR #437 Revision 1 panel: a space is not an
+        # empty split piece, so trimming it can switch
+        # a criteria entry on or off. Those appends ask;
+        # a trim that keeps the classification and the
+        # parsed numbers ('METER=9 ', 'METER=0- ',
+        # 'GAINSECONDS=30 ') still prompts for nothing.
+        added = [{"Course path": "Pack/Gamma",
+                  "Difficulty": "Hard"}]
+        for tail in (b"#SONGSELECT:GAINSECONDS= //note",
+                     b"#SONGSELECT:METER= //note",
+                     b"#SONGSELECT:BPMRANGE= //note",
+                     b"#SONGSELECT:DURATION= //note",
+                     b"#SONGSELECT:METER=1- //note",
+                     b"#SONGSELECT:METER=9- //note"):
+            existing = (b"#COURSE:T;\n"
+                        b"#SONG:Pack/Alpha:Hard:;\n" + tail)
+            with self.subTest(tail=tail):
+                candidate = data.course_append_candidate(
+                    existing, added)
+                self.assertIsNotNone(candidate.confirmation)
+                self.assertIn(
+                    "#SONGSELECT value",
+                    candidate.confirmation)
+                self.assertIsNone(data.verify_course_append(
+                    existing, candidate.addition, added,
+                    confirmed=candidate.confirmed))
+                self.assertIsNotNone(
+                    data.verify_course_append(
+                        existing, candidate.addition, added))
+        # Both guards are required: where another field
+        # already drops the entry, the classification is
+        # the same before and after, but the parsed
+        # numbers differ and the trim is not suppressed.
+        item = data._intended_directive(
+            "SONGSELECT", ["SORT=BAD,1", "METER=1- "])
+        self.assertFalse(data._criteria_numeric_trim_inert(
+            1, "METER=1- ", "METER=1-", item))
+        for tail in (b"#SONGSELECT:METER=9 //note",
+                     b"#SONGSELECT:METER=0- //note",
+                     b"#SONGSELECT:GAINSECONDS=30 //note",
+                     b"#SONGSELECT:BPMRANGE=120-180 //note"):
+            existing = (b"#COURSE:T;\n"
+                        b"#SONG:Pack/Alpha:Hard:;\n" + tail)
+            with self.subTest(tail=tail):
+                candidate = data.course_append_candidate(
+                    existing, added)
+                self.assertIsNone(candidate.confirmation)
+
+    def test_append_no_loadable_entry_trailing_risk(self):
+        # PR #437 Revision 1 panel: with no loadable
+        # entry, a colon-form #MODS or #GAINSECONDS
+        # before the last dropped entry is still pending
+        # and the appended chart would become the first
+        # loaded entry and inherit it, so the append
+        # refuses wherever the directive sits. A loadable
+        # entry after it consumes it as before.
+        added = [{"Course path": "Pack/Gamma",
+                  "Difficulty": "Hard"}]
+        for mid in (b"#MODS:TIME=0:LEN=10:MODS=reverse;\n",
+                    b"#GAINSECONDS:30;\n"):
+            for tail in (b"#SONG", b"#SONG;\n", b"#SONG:;\n",
+                         b"#SONGSELECT:;\n"):
+                existing = b"#COURSE:T;\n" + mid + tail
+                with self.subTest(mid=mid, tail=tail):
+                    with self.assertRaisesRegex(
+                            ValueError, "ends with"):
+                        data.course_append_candidate(
+                            existing, added)
+        candidate = data.course_append_candidate(
+            b"#COURSE:T;\n"
+            b"#MODS:TIME=0:LEN=10:MODS=reverse;\n"
+            b"#SONG\n#SONG:Pack/Alpha:Hard:;\n", added)
+        self.assertIsNone(candidate.confirmation)
+
+    def test_meter_other_difficulty_slots_are_real(self):
+        # PR #437 Revision 1 panel: the game applies
+        # every #METER slot, not only the Regular one
+        # the dialog displays, so gaining or losing a
+        # Beginner/Easy/Difficult/Challenge/Edit meter
+        # is named, while an untrimmed-name or unknown
+        # shape the game ignores stays inert.
+        intended = [
+            data._intended_directive("COURSE", ["T"]),
+            data._intended_directive(
+                "SONG", ["Pack/Alpha", "Hard", ""]),
+            data._intended_directive(
+                "SONG", ["Pack/Beta", "Medium", ""]),
+        ]
+        for slot in ("Beginner", "Easy", "Difficult",
+                     "Challenge", "Edit"):
+            text = ("#COURSE:T;\n"
+                    "#SONG:Pack/Alpha:Hard:;\n"
+                    f"#METER:{slot}:14\n"
+                    "#SONG:Pack/Beta:Medium:;\n")
+            with self.subTest(slot=slot):
+                differences = data._reading_differences(
+                    intended, text)
+                self.assertEqual(len(differences), 1)
+                self.assertIn(
+                    f"{slot} custom meter to 14",
+                    differences[0].description)
+        for shape in ("#METER: Regular:5\n",
+                      "#METER:Banana:5\n",
+                      "#METER:Difficult:14:x\n"):
+            text = ("#COURSE:T;\n"
+                    "#SONG:Pack/Alpha:Hard:;\n" + shape
+                    + "#SONG:Pack/Beta:Medium:;\n")
+            with self.subTest(shape=shape):
+                self.assertEqual(
+                    data._reading_differences(intended, text),
+                    [])
+        # A later copy overrides only its own slot.
+        intended = [
+            data._intended_directive("COURSE", ["T"]),
+            data._intended_directive(
+                "METER", ["Difficult", "14"]),
+            data._intended_directive("METER", ["9"]),
+            data._intended_directive(
+                "SONG", ["Pack/Alpha", "Hard", ""]),
+        ]
+        differences = data._reading_differences(
+            intended,
+            "#COURSE:T;\n#METER:9;\n"
+            "#SONG:Pack/Alpha:Hard:;\n")
+        self.assertEqual(len(differences), 1)
+        self.assertIn("would be lost",
+                      differences[0].description)
+        # The value-difference level: trimming the slot
+        # name's trailing space switches the slot on,
+        # though both spellings read as the integer 0;
+        # trimming the value's does not.
+        item = data._intended_directive(
+            "METER", ["Difficult ", "14"])
+        self.assertIsNotNone(
+            data._value_difference_description(
+                "METER", 0, "Difficult ", "Difficult", item))
+        item = data._intended_directive(
+            "METER", ["Difficult", "14 "])
+        self.assertIsNone(
+            data._value_difference_description(
+                "METER", 1, "14 ", "14", item))
