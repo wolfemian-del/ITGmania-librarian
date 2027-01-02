@@ -55,3 +55,4 @@ line in each file's header is the record; this index summarizes it.
 | [0042](0042-queue-persistence.md) | Queue persistence: the fresh course queue survives restart | Accepted 2026-12-28 | PR #427 |
 | [0043](0043-course-scanner-fidelity.md) | Course scanner fidelity: the game's missing-`;` recovery, empty selectors, and colon-less directives | Accepted 2026-12-29 | — |
 | [0044](0044-library-writing.md) | Library writing: the theme 5 safety architecture — toggle, plans, backups, audit, staged features | Accepted 2026-12-31 | — |
+| [0045](0045-theme5-stage1-diagnostics-and-infrastructure.md) | Theme 5 stage 1: read-only diagnostics and the library-writing infrastructure | Proposed 2027-01-01 | — |
