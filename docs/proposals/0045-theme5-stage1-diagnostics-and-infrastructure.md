@@ -225,10 +225,12 @@ folded into "orphan". Concretely (§4.6): an orphan verdict requires a
 readable, undamaged cache file whose `#SONGFILENAME` names a
 well-formed `Pack/Song` that is absent from every filesystem root
 *and* from every readable Packages archive, with every configured root
-present. Anything short of that — unreadable, damaged, missing or
-unrecognized identity, a missing root, an unreadable archive, a folder
-that exists but cannot be listed — is a different row that stage 3 may
-not seed from. The rejected alternative, a binary orphan/not-orphan
+present, every root listable, the INI files read, no second cache
+file claiming the identity, and no present song sharing its mangled
+cache filename. Anything short of that — unreadable, damaged, missing
+or unrecognized identity, a missing or unlistable root, an unreadable
+INI or archive, a folder that exists but cannot be listed — is a
+different row that stage 3 may not seed from. The rejected alternative, a binary orphan/not-orphan
 scan with warnings in prose, is how a missing mount becomes a mass
 deletion; 0044 §2.2 already established that orphan detection, not
 deletion, is the dangerous part, and this proposal spends its
@@ -422,8 +424,18 @@ missing file merges as no record. For an unrelated save, the on-disk
 `library_writing` record — or its absence — overrides whatever the
 shell's dict carries, so saving a filter in one window can never
 re-enable writing another window turned off, and the shell's held
-copy is refreshed from the merged result. Other keys keep today's
-last-writer-wins behaviour between instances; that race is 0044
+copy is refreshed from the merged result. Other keys merge by changed key, not whole dict: the store diffs the
+caller's dict against its own baseline, applies only keys whose value
+changed (and keys the caller newly presents) onto the re-read disk
+dict, and leaves every unchanged key at its on-disk value, so a
+window with no local edits writes nothing and cannot overwrite
+another window's newer path or filter with its stale copy — comparing
+the caller against disk instead would turn that no-op into exactly
+that overwrite. A key present in the baseline and absent from the
+caller's dict is a deletion only for keys the shell's rebuild is
+known to drop deliberately; unknown keys on disk are preserved, as
+the carry-through precedent requires. Two instances changing the
+*same* key still race last-writer-wins; that narrower race is 0044
 §4.8's named bound, not claimed away. The equality dedup compares the
 merged dict against the re-read disk dict, not only the in-memory
 baseline, and a `force` parameter bypasses it for the reset and for
@@ -489,13 +501,24 @@ expected current identity, recycle path, move path), app-state
 sub-operations of the two kinds (manifest-entry removal as plan work,
 backup disposition/cleanup as restorative accounting), targets in
 configured spelling, counts and engine-visible consequences in user
-terms, and preconditions. Each operation carries a *shape* from 0044
-§4.2's normative table — playlist-file, cache-file, song-root-file,
-simfile, backup-file, pack-directory, course-entry-file, and the rest
-of the table's rows as an enumerated vocabulary — and the write layer,
-never the feature, maps shape to exactly one risk class, one
-confinement root, and one target-shape allowlist, enforcing all three
-at plan build and again at revalidation. A plan's required-class set
+terms, and preconditions. Each operation carries a *target kind* from
+an enumerated vocabulary — playlist-file, favorites-file, cache-file,
+song-root-file (with its file subtype where §4.2 distinguishes one:
+simfile, audio, banner/other), backup-file, pack-directory,
+song-directory, course-entry-file, stats-payload — and the write
+layer, never the feature, maps the pair *(operation kind, target
+kind)* to exactly one risk class, one confinement root, and one
+target-shape allowlist, enforcing all three at plan build and again
+at revalidation. The pair, not the shape alone, is the key, because
+0044 §4.2's table is operation-dependent: creating or replacing a
+playlist or favorites file is `profile_text` while recycling a
+playlist file is `in_place`; creating a banner or Pack.ini is
+`additive`, replacing or recycling one is `in_place`, and creating,
+replacing, or recycling a simfile or audio file is `structural`
+since it removes the song in effect; a stage 4 title or artist edit
+is a simfile *replace* and must not demand move permissions, and
+disabling `in_place` must block a playlist recycle. A pair with no
+row in §4.2's table is invalid at build, never defaulted. A plan's required-class set
 is the union of its operations' classes, plus the containing gate for
 a sub-operation-only plan, exactly as §4.2 states; there is no
 highest-class shortcut. Overlapping operations are invalid at build
@@ -551,7 +574,20 @@ to the method (a method argument, not a ninth constructor input), so
 the Library writing dialog can open and a toggle commit while a plan
 applies; the dialog shows the running plan with its holder while it
 does, and acknowledgement and lock-removal actions are disabled with
-that reason until the lock is free. **Exit during apply refuses**: `_close_app` checks first,
+that reason while a holder is shown to be running. A lock left by a
+crash — the unmatched-intent-plus-lock-file combination a crash after
+the intent append leaves — must not deadlock its own recovery: the
+dialog reads the holder's PID, hostname, and start time, and where
+the hostname is this machine and no live process matches that PID
+and start time, it offers one confirmed recovery action that
+re-checks the lock file's contents are unchanged, removes the lock,
+and then offers acknowledgement of the dangling intent, in that
+order, so a crash between the two leaves the intent dangling without
+a lock and acknowledgement simply offered again. Where the PID is
+live, or the hostname is another machine and liveness cannot be
+told, removal requires an explicit confirmation naming the holder
+and the risk that a plan may still be applying; it is never silent
+and never automatic. **Exit during apply refuses**: `_close_app` checks first,
 before the course-builder prompt and before any geometry or settings
 save, and if a plan is applying it names the plan and leaves the app
 exactly as it was. The alternative 0044 allows — request a stop at
@@ -654,8 +690,10 @@ once backups exist or a sub-operation is due, no cleanup happens
 except under a complete readable intent naming it. Dangling intents
 surface in the Library writing dialog and at the next apply's
 confirmation, naming plan, targets, and sub-operation entries; while
-the apply lock is held an unmatched intent is shown as the running
-plan, holder named, with no acknowledgement or lock removal offered.
+the apply lock is held by a holder shown to be running, an unmatched
+intent is shown as the running plan, holder named, with no
+acknowledgement or lock removal offered, and a crashed holder's lock
+recovers by §4.4's confirmed path instead of deadlocking.
 The one backup-store *action* stage 1 builds is acknowledgement of a
 dangling intent, because surfacing without a remedy would strand the
 user; hash reconciliation and pruning are pinned by §4.5 and built
@@ -723,18 +761,45 @@ install root from `find_install_songs_dir` over the saved setting
 courses-directory setting — with each path's provenance, so the
 report header names what was actually scanned and an install Songs
 directory the user set explicitly is told apart from one discovery
-found. The scan derives everything else fresh: song roots, root mounts, and Packages directories through
+found. Provenance must carry the *saved setting itself*, not only
+the discovered result: [CODE] `find_install_songs_dir` in
+`library_media.py` accepts only an existing directory and falls back
+to discovery when the saved path is missing, so passing its result
+alone would let an unplugged drive holding the explicitly set Songs
+folder vanish from the scan and its caches read as orphans. The scan
+therefore receives the raw saved install-Songs setting beside the
+discovered pair; a saved setting naming a Songs folder that does not
+currently exist (or an exe whose sibling Songs folder does not) is a
+configured missing root and refuses under §4.7, whatever discovery
+found instead. The scan derives everything else fresh: song roots, root mounts, and Packages directories through
 `library_media.py` (so a `Preferences.ini` edit since the last load
 is honoured), the courses folder through `resolve_courses_dir`, the
-profile directory as the `Stats.xml` parent. One derivation change is
-needed: which roots the user configured and which are derived
-defaults decides the missing-root refusal (§4.7), and `song_roots`
-does not record it. `library_media.py` gains `song_root_mounts`,
-returning each root with its source (`additional-song-folders`,
-`additional-folders`, `user-data`, `install`) and whether it is
-explicitly configured, in the same priority order from the same
-shared derivation; `song_roots` becomes a wrapper returning the paths
-alone, so no existing consumer changes and the two cannot drift.
+profile directory as the `Stats.xml` parent. Two derivation changes
+are needed. First, which roots the user configured and which are
+derived defaults decides the missing-root refusal (§4.7), and
+`song_roots` does not record it: `library_media.py` gains
+`song_root_mounts`, returning each root with its source
+(`additional-song-folders`, `additional-folders`, `user-data`,
+`install`), whether it is explicitly configured, and — for an
+`additional-folders` root — its parent mount, in the same priority
+order from the same shared derivation; `song_roots` becomes a
+wrapper returning the paths alone, so no existing consumer changes
+and the two cannot drift. Second, whether the INI files the roots
+come from could be read at all: [CODE] `_read_ini_options` in
+`library_media.py` returns `{}` alike for a missing file and for a
+read or decode failure, so a temporarily unreadable
+`Preferences.ini` or install `Static.ini` would hide every root it
+declares before the missing-root rule ever runs. The derivation
+gains a read-status beside the options — absent, read, or
+present-but-unreadable — and §4.7 refuses presence verdicts on the
+third, naming the file. Where the install root is unknown by
+provenance but an install Songs directory was found, the Packages
+search additionally covers the `Packages` folder beside that Songs
+directory as a candidate, named as a candidate in the inventory
+rather than claimed as an install root, so a custom installation's
+archives are not silently outside the ZIP rule; Revision 1 flags
+this candidate rule for the panel, the alternative being to treat
+an unknown install root as ZIP-contents-unknown outright.
 
 Enumeration, in order, each step reporting progress and checking for
 cancellation between items:
@@ -750,17 +815,37 @@ cancellation between items:
    formats 0044 §2.2 names in priority order — and, for the ghost
    distinction, whether music is present (§4.7). Directory links are
    followed, since a junctioned pack is ordinary in a Windows
-   library, with the link recorded as evidence and a realpath visited
-   set per root guarding cycles. A pack or song folder that cannot be
-   listed is recorded unreadable, never treated as empty. Files
+   library, with the link recorded as evidence and a descent-chain
+   guard — a folder is skipped only when its realpath is already an
+   ancestor on the current descent, the rule [CODE]
+   `_walk_packages_dir` in `library_archives.py` already uses — so
+   two pack junctions with different virtual names pointing at one
+   directory are both enumerated under their own names, and the
+   second alias's songs are never skipped into looking orphaned. A
+   pack or song folder that cannot be listed is recorded unreadable,
+   never treated as empty, and copies are kept as a list per
+   casefolded virtual path with every spelling retained, never
+   merged into one entry that hides a case-only twin. Files
    directly in a root or a pack are not songs and are counted, not
    rowed. Hidden folders are enumerated like any other; the app has
    no engine rule for hiding song folders to borrow, and inventing
    one could hide exactly the folder a cache file names.
 3. **Packages archives.** `find_package_archives` over
-   `packages_dirs`, each surviving archive's index read; an archive
-   whose index cannot be read is recorded by name, because it decides
-   the ZIP rule (§4.7). Archive contents are listed, never extracted.
+   `packages_dirs` plus the candidate folder of the paragraph above,
+   each surviving archive's index read; an archive whose index
+   cannot be read is recorded by name, because it decides the ZIP
+   rule (§4.7). The walk's failures are evidence too: [CODE]
+   `_walk_packages_dir` in `library_archives.py` silently skips a
+   failed `scandir`, a failed metadata read, and a failed resolve,
+   including in nested folders, so the scan uses a
+   failure-reporting form of the walk that returns every skip with
+   its path — a nested archive the walk could not reach makes ZIP
+   contents unknown, never absent. A Packages directory confirmed
+   absent, by contrast, is searched-and-empty: [CODE] `packages_dirs`
+   in `library_media.py` returns derived paths whether or not they
+   exist, and an ordinary install without a Packages folder must
+   not mark every absent song unknown. Archive contents are listed,
+   never extracted.
 4. **Cache files.** The flat cache folder, one `scandir`, the game's
    `new.*.new` write-temp names skipped exactly as the loader skips
    them, non-regular entries counted. Each file's identity is read by
@@ -814,12 +899,27 @@ or unlistable refuses classification, because an unplugged drive
 looks exactly like a deleted library (0044 §2.2). Which roots count
 as configured is the decision: a root named in `Preferences.ini`
 (additional song folders, additional folders) or the install Songs
-directory set in settings, when missing, refuses; a derived default
-(the user-data `Songs`, a discovered install `Songs`) when missing is
-reported in the inventory and does not refuse, since a portable
-install legitimately has no user-data `Songs` and refusing forever
-would make the report useless there — unless *every* root is missing,
-which refuses, there being no mount model to classify against. The
+directory set in settings — including a saved setting whose folder
+discovery could not find, §4.6 — when missing, refuses; a derived
+default (the user-data `Songs`, a discovered install `Songs`) when
+*confirmed absent* is reported in the inventory and does not refuse,
+since a portable install legitimately has no user-data `Songs` and
+refusing forever would make the report useless there — unless
+*every* root is missing, which refuses, there being no mount model
+to classify against. Confirmed absence is the only exemption: a
+derived root that is present but unlistable — a permission or I/O
+error — refuses like a configured one, because unreadability does
+not establish the absence the portable-install exemption rests on.
+An `additional-folders` root is judged at its parent mount: the
+parent missing or unlistable refuses, since the user configured it;
+the parent present and listable with its `Songs` child confirmed
+absent is a themes-or-Packages-only mount, reported and not
+refusing, lest such a mount block every verdict indefinitely; the
+child present but unlistable refuses. Revision 1 flags this
+parent-judged rule for the panel beside Q2. A present-but-unreadable
+`Preferences.ini` or `Static.ini` (§4.6) refuses presence verdicts
+outright, naming the file: the roots it declares are unknown, which
+is a missing mount model, not an empty one. The
 cache directory itself missing or unlistable refuses the whole scan
 with the reason named, since root derivation hangs off it. Refusal
 withholds every presence-dependent verdict — orphan, ghost,
@@ -840,18 +940,25 @@ rest of the report stands.
 **The ZIP rule.** While issue #348's mount modelling is incomplete, a
 song inside a Packages ZIP is present for classification purposes if
 the archive listing shows it, and unclassifiable if the listing
-cannot be trusted. Concretely: a `Pack/Song` absent from every
-filesystem root is looked up in the surviving archives' listings
-(`Songs/Pack/Song`, case-insensitive per component, as
-`PackageArchives.listing` already answers). Found, with a simfile
-name inside, the song is *present in ZIP*: its cache file is not an
-orphan, references to it are not broken, and the row names the
-archive. Not found, and every surviving archive's index read
-successfully and every Packages directory listed successfully, the
-absence is established and classification proceeds. Any archive index
-unreadable, or a Packages directory unlistable, and every
-filesystem-absent identity is *unclassified — ZIP contents unknown*,
-naming the archive that could not be read. The asymmetry is the
+cannot be trusted. Concretely: a `Pack/Song` with no simfile-bearing copy on any
+filesystem root — absent entirely, or present only as a ghost folder
+without a simfile, which must not hide a playable ZIP copy — is
+looked up in the surviving archives' listings (`Songs/Pack/Song`,
+case-insensitive per component, as `PackageArchives.listing` already
+answers), and a song with a filesystem copy is looked up too, so the
+filesystem-plus-ZIP duplicate below is actually found. Found, with a
+simfile name inside, the song is *present in ZIP*, a verdict row in
+the cache table below naming the archive and whether the match is
+exact-case or case-only: its cache file is not an orphan and not a
+ghost, references to it are not broken, and a ghost folder standing
+beside it is named as evidence. Not found, and every surviving
+archive's index read successfully, every Packages directory either
+listed successfully or confirmed absent, and the archive walk
+reported no skipped folder or entry, the absence is established and
+classification proceeds. Any archive index unreadable, a Packages
+directory present but unlistable, or a walk skip anywhere under one,
+and every identity not established present is *unclassified — ZIP
+contents unknown*, naming what could not be read. The asymmetry is the
 point: a false "present" merely suppresses an orphan row, while a
 false "absent" manufactures one, so listing failures fall toward
 present-or-unknown, never toward orphan. The simpler alternative —
@@ -891,11 +998,35 @@ row:
    verbatim; never an orphan, since what it names cannot be
    established.
 5. *Unclassified* — identity well-formed, but classification is
-   refused: a configured root missing, ZIP contents unknown, or the
-   named pack or song folder present but unlistable. The reason is
-   the row.
+   refused: a configured root missing, a root present but
+   unlistable, an INI file present but unreadable, ZIP contents
+   unknown, or the named pack or song folder present but unlistable.
+   The reason is the row.
+5a. *Duplicate cache files* — a second cache file claims the same
+   identity, exact-case or casefolded. Each file of the pair carries
+   this verdict and is rowed, cross-referencing the other, so two
+   healthy files claiming one absent song each have a verdict
+   instead of falling through the table; neither is seedable while
+   the other stands, since which file the game reads is not
+   established by anything the scan can see.
+5b. *Shared cache filename* — the identity's song is absent, but a
+   present song's virtual path mangles to the same cache filename
+   under the engine's rule (the deleted `Songs/A_B/C` whose shared
+   `Songs_A_B_C` file still carries its identity while
+   `Songs/A/B_C` stands and uses that file). The file may be the
+   present song's live cache under a stale identity, so it is never
+   seedable; the row names both paths. The mangle is computed from
+   virtual paths to detect the sharing, never derived from the
+   filename.
+5c. *Present in ZIP* — no simfile-bearing filesystem copy, but an
+   archive listing shows the song with a simfile inside (§4.7's ZIP
+   rule). Rowed, naming the archive, exact-case or case-only match,
+   and any ghost folder standing beside it; never an orphan, never
+   seedable. A case-only ZIP match is this verdict with the spelling
+   difference named, not the case-variant verdict below, which is
+   about a folder the user can rename.
 6. *Ghost* — the named song folder is present in some root but holds
-   no simfile. The cache describes a song the folder no longer
+   no simfile, and no archive shows it with one. The cache describes a song the folder no longer
    contains; evidence states whether music remains (the cache's
    `#MUSIC` file present in the folder, or failing that an audio file
    by extension) because 0044 §2.2's terrain splits there — music
@@ -918,9 +1049,10 @@ row:
    and omits the song from the wheel (issue #401). Report-only; the
    fix is in the song folder, not the cache.
 9. *Orphan* — identity well-formed, song absent from every root and
-   every readable archive, all configured roots present, and no
-   second cache file claiming the same identity (the duplicate pair
-   below is never seedable). This row, and only this row, is marked
+   every readable archive, all configured roots present and every
+   root listable, the INI files read, the archive walk complete, no
+   second cache file claiming the same identity, and no present
+   song sharing its mangled cache filename. This row, and only this row, is marked
    stage-3-seedable, carrying the cache
    path, the identity in its exact capitals, the title if read, file
    size and modification time, and the scan's root inventory, so a
@@ -931,12 +1063,9 @@ row:
     Counted in the summary, not rowed; a report that lists every
     healthy song buries the rows that matter.
 
-Two cache files claiming one song identity — exact-case or
-casefolded — are each classified by the rules above and additionally
-rowed together as a duplicate (§4.7 below); neither is seedable while
-the other stands, since which file the game reads is not established
-by anything the scan can see, and stage 3 must refuse the pair or
-design for it explicitly.
+Stage 3 must refuse a duplicate-cache pair or design for it
+explicitly; the verdict above is what keeps either file out of its
+seed set meanwhile.
 
 Copies of one virtual folder across roots merge for presence, as
 the mount model merges them: a simfile in any copy makes the song
@@ -954,24 +1083,30 @@ virtual path a higher-priority root also claims is a duplicate row,
 below.
 
 **Duplicates**, structural only (§3): *duplicate virtual path* — the
-same casefolded `Pack/Song` folder in two or more roots, every copy
-listed in priority order with its simfile evidence, the
-highest-priority copy named as the one whose files the mount model
-favours [INFERRED from `song_roots`' ordering contract, which is
+same casefolded `Pack/Song` folder claimed by two or more copies,
+whether in two or more roots or as case-only twins under one root on
+a case-sensitive filesystem (`Songs/Pack/Song` beside
+`Songs/Pack/song`), every copy listed in priority order with its
+spelling and simfile evidence, the highest-priority copy named as
+the one whose files the mount model favours [INFERRED from
+`song_roots`' ordering contract in `library_media.py`, which is
 itself the app's reading of the engine's mount order]; copies
-differing only in capitals are the same row with the spellings shown,
-since on a case-sensitive filesystem they are two folders and score
-identity treats them as two songs. *Duplicate cache files* — two or
-more cache files claiming one identity, as above. *Cache collision*
-— two present songs whose virtual paths mangle to one cache filename
-under the engine's rule (separators to underscores, 0044 §2.2's
-`Songs/A_B/C` versus `Songs/A/B_C`): the row names both songs and
-which one's identity the shared cache file carries, or that no cache
-file carries either. The mangle is computed from the present songs'
-paths to *detect* the pair; no path is ever derived from a cache
-filename, and the shared file's own verdict comes from its identity
-alone — present for the song it names, with the other song's missing
-cache explained by the row rather than reported as damage. All
+differing only in capitals are the same row with the spellings
+shown, since score identity treats them as two songs. A song present
+both on the filesystem and in a ZIP is the same row with the archive
+named as a copy, the filesystem copy named as the one the app can
+see. *Duplicate cache files* — two or more cache files claiming one
+identity, verdict 5a above. *Cache collision* — two present songs
+whose virtual paths mangle to one cache filename under the engine's
+rule (separators to underscores, 0044 §2.2's `Songs/A_B/C` versus
+`Songs/A/B_C`): the row names both songs and which one's identity
+the shared cache file carries, or that no cache file carries
+either. The mangle is computed from the present songs' paths to
+*detect* the pair; no path is ever derived from a cache filename,
+and the shared file's own verdict comes from its identity alone —
+present for the song it names, with the other song's missing cache
+explained by the row rather than reported as damage; where the song
+it names is the deleted one, verdict 5b governs instead. All
 duplicate rows are report-only.
 
 **Consumers of the report** are named exhaustively: the diagnostics
@@ -991,17 +1126,26 @@ The present set references match against is the scan's own: songs
 with folder and simfile on the filesystem, plus present-in-ZIP songs,
 keyed casefolded with exact spellings kept. Ghost folders form a
 second set, and a song whose cache carries explicit `#HASMUSIC` zero
-forms a third: a reference matching only it is rowed as naming a
+forms a third, which takes precedence over the present set: such a
+song is in both — folder, simfile, and a cache saying no music — and
+a reference to it, exact spelling included, is rowed as naming a
 song the game omits, not as healthy and not as broken, since the
-folder stands and the fix is in it. A reference matching the present set exactly is healthy
-and unrowed; matching casefolded only is a *case-variant reference*
-row (it works — favorites and playlist matching are case-insensitive
-— with the favorites caveat that the theme's own toggle is
-case-sensitive, 0044 §2.3, so un-favoriting in game may leave the
-star); matching only a ghost is a *reference to ghost* row; matching
-nothing is *broken*. When classification is refused (§4.7), no
-reference verdicts are issued at all, for the same reason orphans are
-withheld. Every row names its source file, the line or entry as
+folder stands and the fix is in it. Otherwise a reference matching
+the present set exactly is healthy and unrowed; matching casefolded
+only is a *case-variant reference* row (it works — favorites and
+playlist matching are case-insensitive — with the favorites caveat
+that the theme's own toggle is case-sensitive, 0044 §2.3, so
+un-favoriting in game may leave the star); matching only a ghost is
+a *reference to ghost* row; matching nothing is *broken* — but only
+where absence is established. Where it is not — classification
+refused under §4.7, ZIP contents unknown, an unlistable pack or root
+that could hide the song, an unreadable INI — an unmatched reference
+is *unclassified*, naming the uncertainty, for favorites, playlists,
+and course entries alike, bare selectors and wildcards included: a
+song with no cache record sitting in an unreadable archive matches
+no set, and that lack of a match does not establish absence.
+Matched verdicts still issue under uncertainty, since a found song
+is found; only the absence-claiming verdicts wait. Every row names its source file, the line or entry as
 written, its section or course context, and how many times it occurs;
 duplicates of one broken line are one row with a count, since the fix
 is one edit. Scores in `Stats.xml` naming absent songs are
@@ -1013,16 +1157,23 @@ for a verdict no stage 1 consumer acts on.
 **Favorites** are re-read preserving order, sections, and duplicates —
 the loader's set discards all three — with the loader's line rules:
 stripped, blanks and `---` headers skipped as entries, the current
-section carried as context. Matching is the app's rule [CODE,
-`apply_favorite_flags`]: the stripped line casefolded against the
-present set, no separator normalization. Two near-miss shapes get
-their reason named rather than a bare "broken": a line that would
-match with backslashes normalized (`Pack\Song`) is broken with the
-evidence that the app and game match the forward-slash spelling; a
-`Pack/*` line is broken with the evidence that favorites has no
-wildcard — the game's wheel marker treats it as matching nothing —
-unlike playlists. A title-only or folder-only line is broken as
-written. An unreadable or badly encoded favorites file is a row
+section carried as context. Matching is the app's rule [CODE]
+`apply_favorite_flags` in `library_sources.py`: the stripped line
+casefolded against the present set, no separator normalization. Two
+near-miss shapes get their reason named rather than a bare "broken":
+a line that would match with backslashes normalized (`Pack\Song`) is
+broken with the evidence that the app and game match the
+forward-slash spelling; a `Pack/*` line is a *divergent wildcard*
+row, not simply broken — Proposal 0034 §2 records that the game's
+Favorites sort expands it through `SetPreferredSongs` while its
+wheel marker and the Librarian star find nothing for it, so the row
+states both halves and judges the pack by the sort's rule: pack
+present exact-case, the line works in the sort and marks nothing;
+pack absent, broken as a wildcard naming no pack; pack present only
+in different capitals, broken naming the real capitals. Revision 1
+flags this verdict for the panel, since calling a working sort line
+broken and calling it healthy are both half-wrong. A title-only or
+folder-only line is broken as written. An unreadable or badly encoded favorites file is a row
 saying so, distinct from an empty one, which the loader's
 reads-as-empty rule cannot express; a missing file is reported in the
 section summary as no favorites file, not as breakage.
@@ -1031,11 +1182,21 @@ section summary as no favorites file, not as breakage.
 loader reads it — each `.txt` file, suffix casefolded, an unreadable
 file mapped to `None`, a missing folder summarized as no playlists, an
 unlistable folder rowed as not scanned — through
-`parse_playlist_text`, records in file order, so the verdicts inherit Proposal 0034's grammar exactly: a
-song record's derived key (backslash-normalized, empty parts dropped,
-casefolded, surrounding spaces kept) against the present set, so a
-space-padded line is broken with the padding visible in the raw line
-as evidence, as it matches nothing in the game either. A wildcard
+`parse_playlist_text` in `library_sources.py`, records in file
+order, so the verdicts inherit Proposal 0034's grammar exactly: a
+song record's derived key (backslash-normalized, empty parts
+dropped, casefolded, surrounding spaces kept) against the present
+set, so a space-padded line is broken with the padding visible in
+the raw line as evidence, as it matches nothing in the game either
+[CODE] `parse_playlist_text` in `library_sources.py`, Proposal 0034
+§2. The case-variant check cannot use that derived key, which is
+already casefolded and has lost the spelling: the scan derives the
+record's written spelling from its raw line by the same
+normalization without the casefold — backslashes to slashes, empty
+parts dropped, spaces kept — and compares that against the present
+set's exact spellings, so a correctly spelled `Pack/Song` is healthy
+and only a genuinely differently-capitalized line is a case-variant
+row. A wildcard
 record matches its pack exact-case against present packs, as
 `playlist_membership` does: a pack present only in different capitals
 is a *broken wildcard* row naming the real capitals; a pack present
@@ -1051,9 +1212,20 @@ each readable file parsed with `parse_course_document`. Verdicts are
 at song level, which is what 0044 §4.7 asks for ("course entries
 naming absent songs"): a fixed selector (`Pack/Song`) matching the
 present set casefolded is healthy, case-variant and ghost rules as
-above; a bare selector (folder name alone) matching exactly one
-present song is healthy, matching several is an *ambiguous bare
-entry* information row naming the packs, matching none is broken; a
+above; a bare selector matching exactly one present song is
+healthy, matching several is an *ambiguous bare entry* information
+row naming the packs, matching none is broken — where matching is
+the builder's: [CODE] `course_library_index` in `library_course.py`
+indexes a bare selector against both the song folder name and the
+song's `Title`, so a title-only entry the builder resolves is
+healthy here too, not broken. The scan's titles come from the cache
+identities it already reads (`#TITLE`, §4.6); a present song with no
+cache naming it has no known title, so a bare selector matching no
+folder and no known title is unclassified rather than broken while
+any present song's title is unknown, and the course section states
+that bound. Revision 1 flags this title source for the panel, the
+alternative — reading each simfile's title — costing a parse §4.6
+declined; a
 selector naming a present song whose difficulty or meter range
 matches no chart is **not** flagged — that is chart-level verdict,
 the builder's validation preview already owns it for an open course,
@@ -1076,7 +1248,14 @@ selector kind (fixed, bare, random pick, criteria, invalid-entry,
 invalid-criteria) and normalized path — which both the builder's
 resolution and the scan consume, so the two cannot drift on what a
 random pick is. Unreadable, not-a-course, and not-utf8 course files
-are rows carrying `scan_courses`' status. Courses in other folders
+are rows carrying `scan_courses`' status, and the scan's own
+failures are rows too: [CODE] `scan_courses` in
+`library_course_management.py` reports a root it cannot list in
+`CourseScan.reason` and each group folder it cannot open in
+`skipped_groups`, so a root failure rows the course section as not
+scanned with that reason, and each skipped group is an unreadable
+row naming the group — a course scan that could not open a folder
+never presents as a clean bill with no broken entries. Courses in other folders
 the game may load are out of scope, as they are for Manage courses;
 the report names the one folder it scanned.
 
@@ -1106,14 +1285,21 @@ library reload change while a report is shown — the shell notifies
 the dialog on each, as it already re-derives favorites and playlists
 on those events — the report is marked stale in its header — kept readable, never presented as current, and
 not stage-3-seedable in that state, the same-sitting rule made
-visible. There are no action buttons on rows in stage 1: no delete,
+visible. The same guard covers a change *during* a scan: each run
+captures a generation token with the paths and profile it started
+on, every such change increments the generation, and a result
+arriving under an older generation is shown only as stale with its
+scan time, never as the current profile's report — switching from
+profile A to B mid-scan cannot present A's finished report as B's. There are no action buttons on rows in stage 1: no delete,
 no fix, no open-folder; the report is evidence, and the first action
 any row enables is stage 3's, under its own proposal.
 
 Export is **plain text**, through a save dialog defaulting to
 `library-diagnostics-YYYYMMDD-HHMMSS.txt`: the summary header, then
 each section's rows with full evidence, refusals included, UTF-8,
-written only to the path the user chooses. No log file is written
+written only to the path the user chooses and subject to §4.5's
+live-data destination guard, so the report cannot be saved over a
+playlist, `favorites.txt`, or any other live file. No log file is written
 into the library (0044 §4.7 stage 3), and nothing is exported
 automatically. CSV was considered and rejected — evidence is
 multi-line prose and the export's purpose is a human reading or
@@ -1138,7 +1324,20 @@ deletable in-app short of deleting the config directory; rotation is
 not implemented and would need the amendment 0044 §7 describes. What
 the UI exposes is a recent-activity list — time, plan identifier,
 outcome — plus dangling intents in full; raw records are the export's
-business, and the export warns that records contain paths. Growth
+business, and the export warns that records contain paths. Both exports — audit
+here, diagnostics in §4.9 — refuse a destination that is live data:
+the chosen path, compared by realpath (case-insensitively where the
+filesystem is), must not be or sit inside the profile directory, a
+song root, the cache directory, the courses folder, or the config
+directory's own live files and backup store (`settings.json`, the
+audit log, `backups/`), so saving a report over `favorites.txt`, a
+playlist, or the audit log itself is refused with the reason named
+even with library writing off; an ordinary existing file elsewhere
+keeps the save dialog's overwrite confirmation. This guard is a
+design choice Revision 1 flags for the panel: refusing whole
+directories is broader than refusing known filenames, and the
+alternative — a filename allowlist — is rejected because a playlist
+or course file can carry any name its folder gives it. Growth
 [INFERRED from the §4.5 schema]: an intent-plus-outcome pair for a
 one-operation plan is on the order of one to two kilobytes, dominated
 by target paths; a bulk plan's pair grows linearly with its target
@@ -1239,8 +1438,9 @@ user to ignore the rows that matter.
   wrapper; `read_cache_identity` is additive in `library_sources.py`.
 - Settings keys other than the new `library_writing` record, and the
   settings file's location. The save contract changes only as §4.3
-  names: lock, re-read, record merge, refusal on an unreadable file,
-  forced verified writes for toggle transactions.
+  names: lock, re-read, record merge, changed-key merge for other
+  keys, refusal on an unreadable file, forced verified writes for
+  toggle transactions.
 - The Proposal 0040 recycle sink's Windows contract and outcome
   vocabulary; the off-Windows adapter is pinned beside it, and bulk
   or folder recycling remains for stages 3 and 6 to design.
@@ -1295,10 +1495,14 @@ where the sandbox cannot reach it.
   bound through the lock's test seam, the shipped value asserted
   separately); nested saves in one instance do not deadlock; a toggle
   commit writes only the record, leaving another instance's other-key
-  change standing. Mutations: writing settings without the lock,
+  change standing; an unchanged window's save writes nothing and
+  leaves another window's newer path and filter standing, and a
+  window changing one key leaves the other's newer value for a
+  second key standing. Mutations: writing settings without the lock,
   resetting through the equality dedup unforced, merging an empty
-  dict after a failed re-read, and comparing the dedup only against
-  the in-memory baseline must each fail.
+  dict after a failed re-read, comparing the dedup only against
+  the in-memory baseline, and merging the caller's whole dict over
+  disk must each fail.
 - **Write-layer boundary:** the service constructed with exactly
   §4.9's eight inputs, exercised with fakes for each — gate state only
   from the fresh-gate reader (a generation change mid-apply stops the
@@ -1313,8 +1517,12 @@ where the sandbox cannot reach it.
   instead of the reader, deleting by another route, deciding
   availability by attempting a recycle, and revalidating against
   build-time mount facts must each fail.
-- **Gates and confinement:** every shape's class, root, and allowlist
-  match 0044 §4.2's table exactly; required-class set equals the union
+- **Gates and confinement:** every (operation kind, target kind)
+  pair's class, root, and allowlist match 0044 §4.2's table exactly —
+  playlist create/replace `profile_text` against playlist recycle
+  `in_place`, banner create `additive` against banner replace/recycle
+  `in_place`, simfile create/replace/recycle `structural`, a pair
+  with no table row invalid at build; required-class set equals the union
   plus the containing gate for a sub-operation-only plan, no more;
   target-shape negative fixtures per §4.2 (non-playlist profile file,
   `Editable.ini`/`Type.ini`/`LastGood/`, nested or non-regular
@@ -1339,7 +1547,11 @@ where the sandbox cannot reach it.
   recycle and its entry removal: partial, missing-backup entry left;
   restorative accounting closing in both); a second instance's apply
   refuses under the apply lock with the holder named, and the explicit
-  removal path unblocks after the dangling check; creating
+  removal path unblocks after the dangling check; a crashed holder's
+  lock plus unmatched intent recovers through the dialog — dead PID
+  on this host offering lock removal then acknowledgement, a live
+  PID refusing, a crash between removal and acknowledgement leaving
+  acknowledgement offered again; creating
   `Playlists/` and a first playlist inside it applies as one plan;
   exiting during an apply refuses with the plan named, asserted with
   a worker held between operations and no geometry or settings save
@@ -1402,44 +1614,72 @@ where the sandbox cannot reach it.
   and without a readable identity), missing-`#SONGFILENAME`, and
   unrecognized-identity cache files, none seedable; the `A_B/C`
   versus `A/B_C` collision pair classified by `#SONGFILENAME`, never
-  by filename, the shared file present for the song it names;
+  by filename, the shared file present for the song it names, and
+  the deleted-half shape — identity naming the gone song while its
+  mangle twin stands — rowed shared-filename, never seedable;
   case-variant cache identity in pack, song, and both components;
   duplicate virtual path across roots in priority order, case-only
-  folder pairs, duplicate cache files neither seedable; missing
+  folder pairs across roots and under one root, duplicate cache
+  files each carrying the duplicate verdict and neither seedable,
+  including two healthy files claiming one absent song; missing
   configured root refusing presence verdicts while still reporting
-  inventory and identity-independent rows, missing derived root not
-  refusing, all roots missing refusing, missing cache directory
-  refusing whole; ZIP-present song not orphaned and not broken,
-  unreadable archive making absent identities unclassified, no
-  archives leaving absence established; unlistable pack folder making
+  inventory and identity-independent rows, an explicitly saved
+  install Songs folder missing while discovery finds another still
+  refusing, missing derived root not refusing, a derived root
+  present but unlistable refusing, a themes-only AdditionalFolders
+  mount not refusing while its missing parent does, all roots
+  missing refusing, missing cache directory refusing whole, a
+  present-but-unreadable `Preferences.ini` and `Static.ini` each
+  refusing; two pack junctions aliasing one directory both
+  enumerated; ZIP-present song rowed present-in-ZIP exact-case and
+  case-only, not orphaned and not broken, a ghost folder not hiding
+  a ZIP copy, filesystem-plus-ZIP duplicate rowed, unreadable
+  archive and a nested archive-walk skip each making absent
+  identities unclassified, a confirmed-absent Packages folder and
+  no archives leaving absence established, a custom install's
+  sibling Packages candidate searched; unlistable pack folder making
   its songs unclassified, never orphaned; write-temp cache names
   skipped; a song folder with simfile and no cache counted, not
   rowed. Mutations: deriving a path from the cache filename (fails on
   the collision fixture), classifying through a missing root,
   treating an unreadable archive as absence, folding damaged into
-  orphan, and matching identity exact-case only (case-variant read as
-  orphan) must each fail.
+  orphan, matching identity exact-case only (case-variant read as
+  orphan), a root-wide visited set skipping the second alias, and
+  treating a confirmed-absent Packages folder as unknown must each
+  fail.
 - **Broken references:** favorites exact, case-variant, ghost,
-  backslash near-miss, `Pack/*`, title-only, duplicated line counted
-  once, section context carried, unreadable file rowed, missing file
-  summarized; playlists normalized-key match, space-padded line
-  broken with raw evidence, wildcard exact-case, case-variant pack
-  broken naming real capitals, empty wildcard informational,
-  unreadable playlist rowed; courses fixed, bare-unique,
-  bare-ambiguous, bare-absent, random and criteria exempt and
-  counted, invalid-entry and invalid-criteria malformed not broken,
+  no-music exact reference rowed omitted not healthy, backslash
+  near-miss, `Pack/*` divergent-wildcard with pack present, absent,
+  and case-variant, title-only, duplicated line counted once,
+  section context carried, unreadable file rowed, missing file
+  summarized; playlists normalized-key match, correctly spelled
+  line healthy and only a differently-capitalized line case-variant,
+  space-padded line broken with raw evidence, wildcard exact-case,
+  case-variant pack broken naming real capitals, empty wildcard
+  informational, unreadable playlist rowed; courses fixed,
+  bare-unique by folder and by title, bare-ambiguous, bare-absent,
+  bare unmatched with a title-unknown present song unclassified,
+  random and criteria exempt and counted, invalid-entry and
+  invalid-criteria malformed not broken,
   present-song-absent-difficulty not flagged with the bound stated,
-  unreadable course files rowed by status; refusal withholding all
-  reference verdicts. `classify_course_selector` extraction pinned by
+  unreadable course files rowed by status, a skipped course group
+  and an unlistable courses root each rowed; uncertainty —
+  refused classification, unknown ZIP contents, an unlistable pack —
+  making unmatched references of every source unclassified while
+  matched verdicts still issue. `classify_course_selector` extraction pinned by
   the builder's existing classification tests passing unchanged.
   Mutations: one shared matcher for favorites and playlists,
   wildcard matched casefolded, criteria rowed as broken, and
   difficulty-level flagging must each fail.
 - **Dialog, export, cost:** scan on demand only, never on Load;
   cancel discarding the partial scan and keeping the previous report
-  with its time; stale marking on path/profile/reload change;
-  export text carrying summary, refusals, and full evidence, written
-  only to the chosen path; diagnostics runnable with every gate off
+  with its time; stale marking on path/profile/reload change, and a
+  scan finishing after a mid-scan profile switch shown stale, never
+  as the new profile's current report; export text carrying summary,
+  refusals, and full evidence, written only to the chosen path, with
+  a destination inside the profile, a song root, the cache, the
+  courses folder, or the config live files refused for both the
+  diagnostics and audit exports; diagnostics runnable with every gate off
   and the toggle entry never disabling it; scan timing measured on a
   synthetic library at the owner's cache-file count and reported in
   the PR. Mutations: scanning at startup or on Load, exporting
@@ -1486,6 +1726,18 @@ checks for the owner, stated as such in each implementation PR.
   absence unflagged and the bound stated (§4.8). Recommendation as
   written; chart-level verdicts would need the full cache parse the
   scan declines to pay for.
+- **Q7.** Revision 1's flagged choices, each with its rejected
+  alternative in place: the export live-data guard refusing whole
+  directories (§4.5); the favorites `Pack/*` divergent-wildcard
+  verdict (§4.8); the themes-only `AdditionalFolders` parent-judged
+  root rule (§4.7, beside Q2); a confirmed-absent Packages folder
+  counting as searched-and-empty (§4.6); the sibling-`Packages`
+  candidate when the install root is unknown (§4.6); and bare course
+  selectors matching cache-known titles, unclassified while a
+  present song's title is unknown (§4.8). Recommendation as written
+  in each place; these are the choices Greptile's Revision 0 review
+  forced, and the panel is asked to judge them rather than
+  re-derive the holes.
 
 ---
 
